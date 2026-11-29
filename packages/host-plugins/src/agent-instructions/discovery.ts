@@ -47,6 +47,8 @@ export interface InstructionState {
   global?: InstructionFile;
   project: InstructionFile[];
   omitted: string[];
+  /** Effective model-visible digests, preserved when an unreadable scope differs from cache. */
+  applied?: Record<string, string | null>;
 }
 
 export const initialInstructions: InstructionState = { project: [], omitted: [] };
@@ -190,10 +192,16 @@ async function readScope(
   return { status: 'absent' };
 }
 
+type ScopedCandidate =
+  | { kind: 'file'; directory: string; file: InstructionFile }
+  | { kind: 'retained'; directory: string; path: string };
+
 function applyScopes(
   state: InstructionState,
   observations: ReadonlyMap<string, ScopeObservation>,
   maxBytes: number,
+  beforeProjectPaths: ReadonlySet<string>,
+  unavailableAppliedScopes: ReadonlyMap<string, string>,
 ): InstructionState {
   const files = new Map(state.project.map((file) => [file.directory, file]));
   const omitted = new Set(state.omitted);
@@ -208,22 +216,34 @@ function applyScopes(
       files.delete(directory);
     }
   }
-  const ordered = [...files.values()].sort(
+  const candidates: ScopedCandidate[] = [
+    ...[...files.values()].map<ScopedCandidate>((file) => ({
+      kind: 'file',
+      directory: file.directory,
+      file,
+    })),
+    ...[...unavailableAppliedScopes.entries()]
+      .filter(([directory]) => !files.has(directory))
+      .map<ScopedCandidate>(([directory, path]) => ({ kind: 'retained', directory, path })),
+  ];
+  const ordered = candidates.sort(
     (left, right) =>
       left.directory.split(sep).length - right.directory.split(sep).length ||
       left.directory.localeCompare(right.directory, 'en'),
   );
   const project: InstructionFile[] = [];
   const removalBytes = new Map(
-    state.project.map((file) => {
-      const path = instructionPath(state, file);
-      return [path, Buffer.byteLength(removalSection(path) + '\n\n')];
-    }),
+    [...beforeProjectPaths].map((path) => [path, Buffer.byteLength(removalSection(path) + '\n\n')]),
   );
   let remaining =
     contentsBudget(maxBytes) - [...removalBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
   const nearestFirst = ordered.reverse();
-  for (const [index, file] of nearestFirst.entries()) {
+  for (const [index, entry] of nearestFirst.entries()) {
+    if (entry.kind === 'retained') {
+      remaining += removalBytes.get(entry.path) ?? 0;
+      continue;
+    }
+    const { file } = entry;
     // Keeping the same source frees the space reserved for its removal.
     const available = remaining + (removalBytes.get(instructionPath(state, file)) ?? 0);
     const size = sectionBytes(state, file);
@@ -265,6 +285,9 @@ export async function refreshInstructions(
   const globalUpdate = await readScope(files, directory, true, maxSourceBytes, signal);
   const known =
     previous.root === root ? previous : { ...initialInstructions, instance: previous.instance };
+  const beforeGlobalPath = [...before.keys()].find((path) =>
+    filenames.some((filename) => path === `Host ${filename}`),
+  );
   const global =
     globalUpdate.status === 'unavailable'
       ? previous.global
@@ -272,6 +295,7 @@ export async function refreshInstructions(
           previous,
           globalUpdate.status === 'present' ? globalUpdate.file : undefined,
           maxBytes,
+          beforeGlobalPath,
         );
   const directories = new Set([
     ...ancestorChain(root, cwd),
@@ -282,11 +306,13 @@ export async function refreshInstructions(
 
   // A visible signal identifies a scope even if the saved discovery state predates it.
   const appliedScopes = new Map<string, string | undefined>();
+  const beforeProjectPaths = new Set<string>();
   for (const path of before.keys()) {
     if (filenames.some((filename) => path === `Host ${filename}`)) {
       appliedScopes.set(path, undefined);
       continue;
     }
+    beforeProjectPaths.add(path);
     const target = join(root, path);
     const scope = dirname(target);
     if (
@@ -306,14 +332,29 @@ export async function refreshInstructions(
       observed.set(scope, await readScope(files, scope, false, maxSourceBytes, signal));
     }
   }
-  const state = applyScopes({ ...known, root, global }, observed, maxBytes);
+  const unavailableAppliedScopes = new Map<string, string>();
+  for (const [path, scope] of appliedScopes) {
+    if (scope !== undefined && observed.get(scope)?.status === 'unavailable') {
+      unavailableAppliedScopes.set(scope, path);
+    }
+  }
+  const state = applyScopes(
+    { ...known, root, global },
+    observed,
+    maxBytes,
+    beforeProjectPaths,
+    unavailableAppliedScopes,
+  );
   const retainedScopes = new Set<string | undefined>();
   const after = new Map<string, InstructionVersion>();
 
   for (const [path, scope] of appliedScopes) {
     const observation = scope === undefined ? globalUpdate : observed.get(scope);
-    if (observation?.status === 'unavailable') {
-      // Keep what the model can already see until this scope can be read again.
+    if (
+      observation?.status === 'unavailable' &&
+      (scope === undefined || !state.omitted.includes(scope))
+    ) {
+      // Keep what the model can already see unless the budget evicted this scope.
       retainedScopes.add(scope);
       after.set(path, { digest: before.get(path) });
     }
@@ -323,7 +364,13 @@ export async function refreshInstructions(
       after.set(section.path, section);
     }
   }
-  return { state, changes: instructionChanges(before, after, state.omitted.length > 0) };
+  const applied = Object.fromEntries(
+    [...after].map(([path, { digest }]) => [path, digest ?? null]),
+  );
+  return {
+    state: { ...state, applied },
+    changes: instructionChanges(before, after, state.omitted.length > 0),
+  };
 }
 
 export async function discoverTouchedInstructions(
@@ -357,7 +404,7 @@ export async function discoverTouchedInstructions(
     previous,
     signal,
     options,
-    instructionVersions(previous),
+    appliedInstructionVersions(previous),
     { touched: directories },
   );
 }
@@ -398,12 +445,17 @@ function sectionBytes(state: InstructionState, file: InstructionFile, global = f
   return Buffer.byteLength(`${updateNotice}${instructionSection(state, file, global)}\n\n`);
 }
 
-function capGlobal(state: InstructionState, file: InstructionFile | undefined, budget: number) {
+function capGlobal(
+  state: InstructionState,
+  file: InstructionFile | undefined,
+  budget: number,
+  beforeGlobalPath?: string,
+) {
   if (!file) {
     return undefined;
   }
   file = retainTruncation(state.global, file);
-  const oldPath = state.global && instructionPath(state, state.global, true);
+  const oldPath = beforeGlobalPath ?? (state.global && instructionPath(state, state.global, true));
   const removalBudget =
     oldPath && oldPath !== instructionPath(state, file, true)
       ? Buffer.byteLength(removalSection(oldPath) + '\n\n')
@@ -470,6 +522,15 @@ function instructionSections(state: InstructionState): InstructionSection[] {
 
 export function instructionVersions(state: InstructionState): InstructionVersions {
   return new Map(instructionSections(state).map(({ path, digest }) => [path, digest]));
+}
+
+export function appliedInstructionVersions(state: InstructionState): InstructionVersions {
+  if (state.applied) {
+    return new Map(
+      Object.entries(state.applied).map(([path, digest]) => [path, digest ?? undefined]),
+    );
+  }
+  return instructionVersions(state);
 }
 
 export function visibleInstructionVersions(

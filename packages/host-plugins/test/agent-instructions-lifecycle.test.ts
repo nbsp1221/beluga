@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -12,6 +23,8 @@ import { instrument } from '@flue/runtime';
 import { trajectoryModelInputResponseSchema } from '@workspace/protocol/host';
 import * as v from 'valibot';
 import { type TestContext, expect, test, vi } from 'vitest';
+import { initialInstructions, refreshInstructions } from '../src/agent-instructions/discovery.js';
+import { read as readWorkspaceFile } from '../src/filesystem/read.js';
 import { allCapabilities, origin, readTrajectory, setupHarness } from './fixtures/harness.js';
 import { fixtureProvider } from './fixtures/model-provider.js';
 
@@ -420,8 +433,97 @@ test.for(['keep', 'edit', 'delete', 'unavailable'] as const)(
     );
     expect(signals.filter((text) => text.includes(removal))).toHaveLength(deleted ? 1 : 0);
     expect(scopeChanges).toEqual(deleted ? ['remove'] : file === 'edit' ? ['replace'] : []);
+
+    let recoveredChanges: string[] = [];
+    let recoveredNestedCount = 0;
+    if (unavailable) {
+      // Once read access returns with the older cached text, the next file read must replace B with A.
+      readSpy.mockRestore();
+      await writeFile(nestedFile, nested);
+      const recovered = await fixture.send('AUDIT_SEED_SCOPE');
+      await fixture.wait(recovered);
+      const afterRead = await verifyLastModel(fixture, recovered.submissionId);
+      recoveredChanges = afterRead.contexts
+        .filter(({ modelRequestId }) => modelRequestId === afterRead.model.id)
+        .flatMap(({ changes }) => changes)
+        .filter(({ path }) => path === 'docs/AGENTS.md')
+        .map(({ action }) => action);
+      recoveredNestedCount = afterRead.signals.filter((text) => text.includes(nested)).length;
+    }
+    expect(recoveredChanges).toEqual(unavailable ? ['replace'] : []);
+    expect(recoveredNestedCount).toBe(unavailable ? 2 : 0);
   },
 );
+
+test('evicts an unreadable broader instruction when a nested rule fills the size limit', async (context) => {
+  const harness = await setupHarness(context, allCapabilities);
+  const rootRule = join(harness.project, 'AGENTS.md');
+  const nestedRule = join(harness.project, 'docs', 'AGENTS.md');
+  await writeFile(rootRule, `ROOT_BUDGET_RULE\n${'r'.repeat(40_000)}`);
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset(['file.read', 'agent-instructions']);
+  const session = await harness.create(workspace.id, preset.id);
+
+  const [, initialInput] = await harness.turn(session.id, 'Start in root');
+  expect(encode(initialInput)).toContain('ROOT_BUDGET_RULE');
+
+  await writeFile(nestedRule, `NESTED_BUDGET_RULE\n${'n'.repeat(40_000)}`);
+  const files = harness.getRuntime().get('workspaceFiles');
+  const originalRead = files.read;
+  const readSpy = vi.spyOn(files, 'read').mockImplementation((target, options) => {
+    if (target.absolutePath === rootRule) {
+      throw new Error('Temporary permission failure reading root instructions');
+    }
+    return originalRead(target, options);
+  });
+  context.onTestFinished(() => readSpy.mockRestore());
+
+  const [, nestedInput] = await harness.turn(session.id, 'docs/notes.txt');
+  expect(nestedInput.workspaceInstructions).toContain('Instructions removed: "AGENTS.md"');
+  expect(nestedInput.workspaceInstructions).toContain('NESTED_BUDGET_RULE');
+
+  const trace = await readTrajectory(
+    harness.fetch(origin + '/api/conversations/' + session.id + '/trajectory'),
+  );
+  const changes = trace
+    .at(-1)
+    ?.records.filter((record) => record.kind === 'context')
+    .flatMap((record) => record.changes);
+  expect(changes).toEqual([
+    { action: 'remove', path: 'AGENTS.md' },
+    { action: 'add', path: 'docs/AGENTS.md' },
+  ]);
+});
+
+test('keeps a recovery replacement signal within the byte limit when removing a recovered path', async ({
+  onTestFinished,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-instruction-budget-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const globalDir = join(root, 'global');
+  const nestedName = 'segment-'.repeat(20);
+  const nestedDir = join(root, nestedName);
+  await mkdir(globalDir, { recursive: true });
+  await mkdir(nestedDir, { recursive: true });
+  await writeFile(join(nestedDir, 'AGENTS.override.md'), 'o'.repeat(70_000));
+
+  const previousPath = `${nestedName}/AGENTS.md`;
+  const result = await refreshInstructions(
+    { realpath, stat, read: readWorkspaceFile },
+    globalDir,
+    root,
+    root,
+    { ...initialInstructions, root },
+    undefined,
+    {},
+    new Map([[previousPath, 'previous-digest']]),
+  );
+
+  assert(result.changes, 'Expected a replacement instruction signal');
+  expect(result.changes.body).toContain(`Instructions removed: ${JSON.stringify(previousPath)}`);
+  expect(result.changes.body).toContain(`${nestedName}/AGENTS.override.md`);
+  expect(Buffer.byteLength(result.changes.body, 'utf8')).toBeLessThanOrEqual(64 * 1024);
+});
 
 test('a held instruction update does not block a second conversation in the same workspace', async (context) => {
   const harness = await setupHarness(context, allCapabilities);

@@ -2,9 +2,15 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  type AssistantMessage,
+  type Provider,
+  createAssistantMessageEventStream,
+} from '@earendil-works/pi-ai';
 import { instrument } from '@flue/runtime';
 import {
   type TrajectoryRecord,
+  conversationUsageSchema,
   trajectoryModelInputResponseSchema,
 } from '@workspace/protocol/host';
 import { Hono } from 'hono';
@@ -75,6 +81,7 @@ test.for(['allowed', 'cancelled'] as const)(
       expect(turn.records.at(-1)).toMatchObject({
         id: `model:${turnId}`,
         kind: 'assistant',
+        inputAvailable: !cancelled,
         status: cancelled ? 'interrupted' : 'completed',
       });
       expect(input.status).toBe(cancelled ? 404 : 200);
@@ -156,7 +163,12 @@ test('keeps confirmed model input when cancelled during provider authentication'
       'assistant',
     ]);
     const model = turn.records.at(-1);
-    expect(model).toMatchObject({ id: activeModel?.id, kind: 'assistant', status: 'interrupted' });
+    expect(model).toMatchObject({
+      id: activeModel?.id,
+      kind: 'assistant',
+      inputAvailable: true,
+      status: 'interrupted',
+    });
     const input = await harness.fetch(inputUrl);
     expect(input.status).toBe(200);
     const { messages } = trajectoryModelInputResponseSchema.parse(await input.json());
@@ -164,6 +176,158 @@ test('keeps confirmed model input when cancelled during provider authentication'
   } finally {
     releaseAuth();
   }
+});
+
+test('preserves prototype methods when observing a class-based model provider', async (context) => {
+  class ClassFixtureProvider implements Provider {
+    readonly #inner: Provider;
+
+    constructor(inner: Provider) {
+      this.#inner = inner;
+    }
+
+    get id() {
+      return this.#inner.id;
+    }
+
+    get name() {
+      return this.#inner.name;
+    }
+
+    get auth() {
+      return this.#inner.auth;
+    }
+
+    getModels() {
+      return this.#inner.getModels();
+    }
+
+    stream(...args: Parameters<Provider['stream']>) {
+      return this.#inner.stream(...args);
+    }
+
+    streamSimple(...args: Parameters<Provider['streamSimple']>) {
+      return this.#inner.streamSimple(...args);
+    }
+  }
+
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    return new ClassFixtureProvider(fixtureProvider(observed, beforeToolCall));
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello');
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
+test('measures first-output timing from turn_request rather than an earlier turn_start', async (context) => {
+  let reportDelta!: () => void;
+  const deltaObserved = new Promise<void>((resolve) => {
+    reportDelta = resolve;
+  });
+  let turnStartTimestamp: string | undefined;
+  let turnRequestTimestamp: string | undefined;
+  const dispose = instrument({
+    observe(event) {
+      if (event.type === 'turn_start') {
+        turnStartTimestamp = event.timestamp;
+        const until = Date.now() + 150;
+        while (Date.now() < until) {
+          // Separate turn_start from turn_request so stale start timestamps exceed stream duration.
+        }
+      } else if (event.type === 'turn_request') {
+        turnRequestTimestamp = event.timestamp;
+      } else if (event.type === 'text_delta') {
+        reportDelta();
+      }
+    },
+    interceptor(_operation, _context, next) {
+      return next();
+    },
+    dispose() {},
+  });
+  context.onTestFinished(() => dispose());
+
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+
+    const streamTimed: Provider['streamSimple'] = (selected) => {
+      const stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Timed output.' }],
+        api: selected.api,
+        provider: selected.provider,
+        model: selected.id,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'stop',
+        timestamp: Date.now(),
+      };
+      stream.push({ type: 'start', partial: message });
+      stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+      stream.push({
+        type: 'text_delta',
+        contentIndex: 0,
+        delta: 'Timed output.',
+        partial: message,
+      });
+      void deltaObserved.then(() => {
+        setTimeout(() => {
+          stream.push({
+            type: 'text_end',
+            contentIndex: 0,
+            content: 'Timed output.',
+            partial: message,
+          });
+          stream.push({ type: 'done', reason: 'stop', message });
+        }, 80);
+      });
+      return stream;
+    };
+
+    return {
+      ...base,
+      stream: (selected, input) => streamTimed(selected, input),
+      streamSimple: streamTimed,
+    };
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Measure first output');
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  const model = turn.records.find((record) => record.kind === 'assistant');
+  const usageResponse = await harness.fetch(`${origin}/api/conversations/${id}/usage`);
+  expect(usageResponse.status).toBe(200);
+  const usage = conversationUsageSchema.parse(await usageResponse.json());
+  expect(turnStartTimestamp).toBeDefined();
+  expect(turnRequestTimestamp).toBeDefined();
+  expect(model?.timestamp).toBe(turnRequestTimestamp);
+  expect(model?.timestamp).not.toBe(turnStartTimestamp);
+  expect(usage.averageFirstOutputMs).not.toBeNull();
+  expect(usage.averageFirstOutputMs).toBeGreaterThanOrEqual(0);
+  expect(usage.averageFirstOutputMs).toBeLessThan(150);
+  expect(usage.outputTokensPerSecond).not.toBeNull();
 });
 
 test('pages and searches the complete Trajectory history', () => {

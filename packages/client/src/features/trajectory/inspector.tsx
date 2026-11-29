@@ -308,6 +308,7 @@ export function TrajectoryInspector({
 
   const inputId = system?.modelRequestId ?? model?.id;
   const inputKey = `${sessionId}/${request.id}/${inputId}`;
+  const inputConfirmed = system ? true : model?.inputAvailable !== false;
   const needsInput =
     currentTab === 'Input' || currentTab === 'System Prompt' || currentTab === 'Tools';
   const [loadedInput, setLoadedInput] = useState<{
@@ -317,7 +318,13 @@ export function TrajectoryInspector({
   const [failedInput, setFailedInput] = useState<string>();
 
   useEffect(() => {
-    if (!needsInput || !inputId || !loadModelInput || loadedInput?.key === inputKey) {
+    if (
+      !needsInput ||
+      !inputId ||
+      !inputConfirmed ||
+      !loadModelInput ||
+      loadedInput?.key === inputKey
+    ) {
       return;
     }
     const controller = new AbortController();
@@ -334,16 +341,26 @@ export function TrajectoryInspector({
       },
     );
     return () => controller.abort();
-  }, [inputId, inputKey, loadModelInput, loadedInput?.key, needsInput, request.id, sessionId]);
+  }, [
+    inputConfirmed,
+    inputId,
+    inputKey,
+    loadModelInput,
+    loadedInput?.key,
+    needsInput,
+    request.id,
+    sessionId,
+  ]);
 
+  const inputPending =
+    Boolean(loadModelInput && inputId) &&
+    (inputConfirmed ? failedInput !== inputKey : status === 'in-progress');
   const inputContent =
     loadedInput?.key === inputKey ? (
       <RequestInput input={loadedInput.value} section={currentTab} />
     ) : (
       <p role="status" className="text-muted-foreground">
-        {loadModelInput && inputId && failedInput !== inputKey
-          ? 'Loading model input…'
-          : 'Model input unavailable'}
+        {inputPending ? 'Loading model input…' : 'Model input unavailable'}
       </p>
     );
 

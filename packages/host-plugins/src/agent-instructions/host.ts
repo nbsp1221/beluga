@@ -10,6 +10,7 @@ import {
   type InstructionOptions,
   type InstructionState,
   WorkspaceInstructionsRootError,
+  appliedInstructionVersions,
   discoverTouchedInstructions,
   initialInstructions,
   instructionVersions,
@@ -17,6 +18,15 @@ import {
   resolveInstructionRoot,
   visibleInstructionVersions,
 } from './discovery.js';
+
+function sameVersions(
+  left: ReadonlyMap<string, string | undefined>,
+  right: ReadonlyMap<string, string | undefined>,
+) {
+  return (
+    left.size === right.size && [...right].every(([path, digest]) => left.get(path) === digest)
+  );
+}
 
 const id = 'agent-instructions';
 const unavailableRoot = 'workspace-instructions-root-unavailable';
@@ -76,15 +86,20 @@ export function agentInstructionsCapability(
                 return;
               }
               const visible = visibleInstructionVersions(contextSignals(id));
-              const known = instructionVersions(current);
-              const missingContext =
-                visible.size !== known.size ||
-                [...known].some(([path, digest]) => visible.get(path) !== digest);
+              const expected = appliedInstructionVersions(current);
+              const cached = instructionVersions(current);
+              const missingContext = !sameVersions(visible, expected);
+              const pendingRecovery = !sameVersions(visible, cached);
               if (restoring && !missingContext) {
                 return;
               }
               const root = await resolveInstructionRoot(files, cwd, signal, options);
-              if (current.instance === instance && current.root === root && !missingContext) {
+              if (
+                current.instance === instance &&
+                current.root === root &&
+                !missingContext &&
+                !pendingRecovery
+              ) {
                 return;
               }
               const { state: next, changes } = await refreshInstructions(

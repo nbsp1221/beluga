@@ -170,6 +170,10 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
         new Map(input.tools?.map((tool) => [tool.name, tool.parameters])),
       );
       toolsBySubmission.set(submissionKey, tools);
+      const current = store.get(session, submission, modelId);
+      if (current?.kind === 'assistant' && !current.inputAvailable) {
+        store.put(session, submission, { ...current, inputAvailable: true });
+      }
     } catch (error) {
       options.reportFailure(error);
     }
@@ -254,33 +258,48 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
   return {
     dispose,
     observeProvider(this: void, provider: Provider): Provider {
+      const onConfirm = (signal?: AbortSignal) => confirmInput(provider.id, signal);
+
       const { apiKey } = provider.auth;
-      return {
-        ...provider,
-        auth: {
-          ...provider.auth,
-          ...(apiKey && {
-            apiKey: {
-              ...apiKey,
+      const auth = apiKey
+        ? delegate(provider.auth, {
+            apiKey: delegate(apiKey, {
               resolve(input) {
                 // Pi enters the credential resolver after Flue allows execution.
-                confirmInput(provider.id, input.signal);
+                onConfirm(input.signal);
                 return apiKey.resolve(input);
               },
-            },
-          }),
-        },
+            }),
+          })
+        : provider.auth;
+      return delegate(provider, {
+        auth,
         stream(model, context, options) {
-          confirmInput(provider.id, options?.signal);
+          onConfirm(options?.signal);
           return provider.stream(model, context, options);
         },
         streamSimple(model, context, options) {
-          confirmInput(provider.id, options?.signal);
+          onConfirm(options?.signal);
           return provider.streamSimple(model, context, options);
         },
-      };
+      });
     },
   };
+}
+
+function delegate<T extends object>(target: T, overrides: Partial<T>): T {
+  return new Proxy(target, {
+    get(source, property) {
+      if (Object.hasOwn(overrides, property)) {
+        return Reflect.get(overrides, property, overrides);
+      }
+      const value: unknown = Reflect.get(source, property, source);
+      if (typeof value === 'function') {
+        return (...args: unknown[]): unknown => Reflect.apply(value, source, args);
+      }
+      return value;
+    },
+  });
 }
 
 function capture(
@@ -354,6 +373,7 @@ function capture(
       id: modelId,
       text: '',
       timestamp: event.timestamp,
+      inputAvailable: false,
       purpose: event.purpose,
       status: 'in-progress',
     });
@@ -369,9 +389,10 @@ function capture(
       kind: 'assistant',
       id: modelId,
       text: '',
-      timestamp: model?.timestamp ?? event.timestamp,
+      timestamp: event.timestamp,
       model: event.request.requestedModel,
       provider: event.request.providerName,
+      inputAvailable: model?.kind === 'assistant' ? (model.inputAvailable ?? false) : false,
       purpose: event.purpose,
       compactionId: ordinary ? undefined : context?.compactionId,
       contextCompacted,
