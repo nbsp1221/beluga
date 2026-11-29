@@ -23,7 +23,11 @@ import { instrument } from '@flue/runtime';
 import { trajectoryModelInputResponseSchema } from '@workspace/protocol/host';
 import * as v from 'valibot';
 import { type TestContext, expect, test, vi } from 'vitest';
-import { initialInstructions, refreshInstructions } from '../src/agent-instructions/discovery.js';
+import {
+  initialInstructions,
+  refreshInstructions,
+  visibleInstructionVersions,
+} from '../src/agent-instructions/discovery.js';
 import { read as readWorkspaceFile } from '../src/filesystem/read.js';
 import { allCapabilities, origin, readTrajectory, setupHarness } from './fixtures/harness.js';
 import { fixtureProvider } from './fixtures/model-provider.js';
@@ -73,6 +77,7 @@ function provider(inputs: ModelInput[], mode: Mode): Provider {
   let called = false;
   let overflowed = false;
   let seeded = false;
+  let recovered = false;
 
   const streamSimple: Provider['streamSimple'] = (selected, context) => {
     const text = encode(context.messages);
@@ -80,14 +85,16 @@ function provider(inputs: ModelInput[], mode: Mode): Provider {
     inputs.push({ messages: context.messages, summary });
     const trigger = text.includes('AUDIT_RUN_TOOLS');
     const seed = mode === 'restart' && !seeded && text.includes('AUDIT_SEED_SCOPE');
+    const recover = mode === 'restart' && !recovered && text.includes('AUDIT_RECOVER_SCOPE');
     let tools: ToolCall[] = [];
-    if (!summary && (seed || (trigger && !called))) {
+    if (!summary && (seed || recover || (trigger && !called))) {
       seeded ||= seed;
+      recovered ||= recover;
       called ||= trigger;
       tools = [
         {
           type: 'toolCall',
-          id: seed ? 'seed-read' : 'audit-read',
+          id: seed ? 'seed-read' : recover ? 'recover-read' : 'audit-read',
           name: 'read',
           arguments: { path: 'docs/notes.txt' },
         },
@@ -100,7 +107,7 @@ function provider(inputs: ModelInput[], mode: Mode): Provider {
           arguments: { path: 'AGENTS.md', edits: [{ oldText: v1, newText: v2 }] },
         });
       }
-      if (mode === 'restart' && !seed) {
+      if (mode === 'restart' && !seed && !recover) {
         tools.push({
           type: 'toolCall',
           id: 'sibling-read',
@@ -436,24 +443,121 @@ test.for(['keep', 'edit', 'delete', 'unavailable'] as const)(
 
     let recoveredChanges: string[] = [];
     let recoveredNestedCount = 0;
+    let recoveredToolStatus: string | undefined;
     if (unavailable) {
-      // Once read access returns with the older cached text, the next file read must replace B with A.
-      readSpy.mockRestore();
-      await writeFile(nestedFile, nested);
-      const recovered = await fixture.send('AUDIT_SEED_SCOPE');
-      await fixture.wait(recovered);
-      const afterRead = await verifyLastModel(fixture, recovered.submissionId);
-      recoveredChanges = afterRead.contexts
-        .filter(({ modelRequestId }) => modelRequestId === afterRead.model.id)
-        .flatMap(({ changes }) => changes)
-        .filter(({ path }) => path === 'docs/AGENTS.md')
-        .map(({ action }) => action);
-      recoveredNestedCount = afterRead.signals.filter((text) => text.includes(nested)).length;
+      // Keep the rule unreadable through submission-start reconciliation and restore it mid-read
+      // so this regression test specifically exercises discoverTouchedInstructions.
+      const disposeRecover = instrument({
+        observe() {},
+        dispose() {},
+        async interceptor(operation, _context, next) {
+          if (operation.type === 'tool' && operation.toolCallId === 'recover-read') {
+            readSpy.mockRestore();
+            await writeFile(nestedFile, nested);
+          }
+          return next();
+        },
+      });
+      try {
+        const recovered = await fixture.send('AUDIT_RECOVER_SCOPE');
+        await fixture.wait(recovered);
+        const afterRead = await verifyLastModel(fixture, recovered.submissionId);
+        const recoverTool = afterRead.turn.records.find(
+          (record) => record.kind === 'tool' && record.id === 'tool:recover-read',
+        );
+        recoveredToolStatus = recoverTool?.kind === 'tool' ? recoverTool.status : undefined;
+        recoveredChanges = afterRead.contexts
+          .filter(({ modelRequestId }) => modelRequestId === afterRead.model.id)
+          .flatMap(({ changes }) => changes)
+          .filter(({ path }) => path === 'docs/AGENTS.md')
+          .map(({ action }) => action);
+        recoveredNestedCount = afterRead.signals.filter((text) => text.includes(nested)).length;
+      } finally {
+        await disposeRecover();
+      }
     }
+    expect(recoveredToolStatus).toBe(unavailable ? 'completed' : undefined);
     expect(recoveredChanges).toEqual(unavailable ? ['replace'] : []);
     expect(recoveredNestedCount).toBe(unavailable ? 2 : 0);
   },
 );
+
+test('retains a short recovered unreadable instruction even when its cached body is oversized', async (context) => {
+  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-short-visible-'));
+  context.onTestFinished(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
+  const globalDir = join(root, 'global');
+  const projectRoot = join(root, 'project');
+  const nestedDir = join(projectRoot, 'docs');
+  await mkdir(globalDir, { recursive: true });
+  await mkdir(nestedDir, { recursive: true });
+  const parentFile = join(projectRoot, 'AGENTS.md');
+  const childFile = join(nestedDir, 'AGENTS.md');
+  await writeFile(parentFile, `LARGE_CACHED_PARENT\n${'p'.repeat(40_000)}`);
+
+  const files = { realpath, stat, read: readWorkspaceFile };
+  const initial = await refreshInstructions(
+    files,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    initialInstructions,
+    undefined,
+    {},
+    new Map(),
+  );
+  assert(initial.changes, 'Expected initial parent instruction signal');
+
+  // Simulate a partial restart where the model sees a short replacement while discovery state
+  // still caches the earlier 40,000-byte parent, and the parent file is now unreadable.
+  const shortParentBody = 'SHORT_VISIBLE_PARENT.';
+  await writeFile(parentFile, shortParentBody);
+  const shortSignal = await refreshInstructions(
+    files,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    initial.state,
+    undefined,
+    {},
+    visibleInstructionVersions([
+      { content: initial.changes.body, attributes: initial.changes.attributes },
+    ]),
+  );
+  assert(shortSignal.changes, 'Expected short parent replacement signal');
+  const visible = visibleInstructionVersions([
+    { content: initial.changes.body, attributes: initial.changes.attributes },
+    { content: shortSignal.changes.body, attributes: shortSignal.changes.attributes },
+  ]);
+
+  await writeFile(childFile, `LARGE_CHILD_RULE\n${'c'.repeat(40_000)}`);
+  const unreadableFiles = {
+    realpath,
+    stat,
+    read(target: { absolutePath: string }, options?: { signal?: AbortSignal }) {
+      if (target.absolutePath === parentFile) {
+        throw new Error('Temporary permission failure reading parent instructions');
+      }
+      return readWorkspaceFile(target, options);
+    },
+  };
+  const next = await refreshInstructions(
+    unreadableFiles,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    initial.state,
+    undefined,
+    {},
+    visible,
+    { touched: [nestedDir] },
+  );
+
+  assert(next.changes, 'Expected child instruction addition signal');
+  expect(next.changes.body).toContain('LARGE_CHILD_RULE');
+  expect(next.changes.body).not.toContain('Instructions removed: "AGENTS.md"');
+  expect(next.state.omitted).not.toContain(projectRoot);
+});
 
 test('evicts an unreadable broader instruction when a nested rule fills the size limit', async (context) => {
   const harness = await setupHarness(context, allCapabilities);
@@ -517,7 +621,7 @@ test('keeps a recovery replacement signal within the byte limit when removing a 
     { ...initialInstructions, root },
     undefined,
     {},
-    new Map([[previousPath, 'previous-digest']]),
+    new Map([[previousPath, { digest: 'previous-digest' }]]),
   );
 
   assert(result.changes, 'Expected a replacement instruction signal');

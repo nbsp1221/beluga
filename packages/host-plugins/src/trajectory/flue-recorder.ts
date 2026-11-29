@@ -123,6 +123,7 @@ interface ActiveTurn {
   submission: string;
   providerId: string;
   streamStartedAt?: string;
+  streamStartedEpochMs?: number;
 }
 
 export function observeFlueTrajectory(store: TrajectoryStore, options: ObservationOptions) {
@@ -191,7 +192,9 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
     const active = activeTurns.get(turnId);
     if (active?.providerId === providerId && !active.streamStartedAt) {
       // Align model timing with the provider stream after synchronous input persistence.
-      active.streamStartedAt = new Date().toISOString();
+      const now = Date.now();
+      active.streamStartedEpochMs = now;
+      active.streamStartedAt = new Date(now).toISOString();
     }
   }
 
@@ -244,7 +247,7 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
         event,
         contextBySubmission.get(submissionKey),
         options.contextWindow,
-        event.turnId ? activeTurns.get(event.turnId)?.streamStartedAt : undefined,
+        event.turnId ? activeTurns.get(event.turnId) : undefined,
       );
       if (isOutput && event.turnId) {
         const seen = outputTurnsBySubmission.get(submissionKey) ?? new Set<string>();
@@ -319,16 +322,33 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
 }
 
 function delegate<T extends object>(target: T, overrides: Partial<T>): T {
-  return new Proxy(target, {
-    get(source, property) {
+  // Use an extensible shadow target so wrapping frozen providers never violates Proxy invariants.
+  const shadow: T = Object.assign({}, target);
+  return new Proxy(shadow, {
+    get(_shadow, property) {
       if (Object.hasOwn(overrides, property)) {
         return Reflect.get(overrides, property, overrides);
       }
-      const value: unknown = Reflect.get(source, property, source);
+      const value: unknown = Reflect.get(target, property, target);
       if (typeof value === 'function') {
-        return (...args: unknown[]): unknown => Reflect.apply(value, source, args);
+        return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
       }
       return value;
+    },
+    has(_shadow, property) {
+      return Object.hasOwn(overrides, property) || Reflect.has(target, property);
+    },
+    ownKeys() {
+      return [...new Set([...Reflect.ownKeys(target), ...Reflect.ownKeys(overrides)])];
+    },
+    getOwnPropertyDescriptor(_shadow, property) {
+      const descriptor = Object.hasOwn(overrides, property)
+        ? Reflect.getOwnPropertyDescriptor(overrides, property)
+        : Reflect.getOwnPropertyDescriptor(target, property);
+      return descriptor ? { ...descriptor, configurable: true } : undefined;
+    },
+    getPrototypeOf() {
+      return Reflect.getPrototypeOf(target);
     },
   });
 }
@@ -341,8 +361,9 @@ function capture(
   event: FlueObservation,
   context: SubmissionContext | undefined,
   contextWindow: ObservationOptions['contextWindow'],
-  streamStartedAt?: string,
+  activeTurn?: ActiveTurn,
 ) {
+  const streamStartedAt = activeTurn?.streamStartedAt;
   const modelId = event.turnId && `model:${event.turnId}`;
   const submissionKey = `${session}/${submission}`;
   const model = modelId ? store.get(session, submission, modelId) : undefined;
@@ -457,12 +478,21 @@ function capture(
             typeof entry[1] === 'number' && Number.isFinite(entry[1]),
         ),
       );
+    const endedMs = Date.parse(event.timestamp);
+    const streamDurationLimit =
+      activeTurn?.streamStartedEpochMs !== undefined && Number.isFinite(endedMs)
+        ? Math.max(0, endedMs - activeTurn.streamStartedEpochMs)
+        : undefined;
+    const durationMs =
+      streamDurationLimit !== undefined
+        ? Math.min(event.durationMs, streamDurationLimit)
+        : event.durationMs;
     store.put(session, submission, {
       ...model,
       timestamp: streamStartedAt ?? model.timestamp,
       text: content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join(''),
       endedAt: event.timestamp,
-      durationMs: event.durationMs,
+      durationMs,
       status:
         event.response.finishReason === 'aborted'
           ? 'interrupted'

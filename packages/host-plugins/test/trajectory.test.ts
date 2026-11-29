@@ -230,7 +230,30 @@ test('preserves prototype methods when observing a class-based model provider', 
   });
 });
 
-test('measures first-output timing from turn_request rather than an earlier turn_start', async (context) => {
+test('preserves model catalog when observing a frozen model provider', async (context) => {
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey ? Object.freeze({ ...base.auth.apiKey }) : undefined;
+    const auth = Object.freeze({ ...base.auth, ...(apiKey ? { apiKey } : {}) });
+    return Object.freeze({ ...base, auth });
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello from frozen provider');
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
+test('measures first-output timing from stream entry across turn_start and authentication delays', async (context) => {
   let reportDelta!: () => void;
   const deltaObserved = new Promise<void>((resolve) => {
     reportDelta = resolve;
@@ -241,9 +264,9 @@ test('measures first-output timing from turn_request rather than an earlier turn
     observe(event) {
       if (event.type === 'turn_start') {
         turnStartTimestamp = event.timestamp;
-        const until = Date.now() + 150;
+        const until = Date.now() + 120;
         while (Date.now() < until) {
-          // Separate turn_start from turn_request so stale start timestamps exceed stream duration.
+          // Separate turn_start from turn_request.
         }
       } else if (event.type === 'turn_request') {
         turnRequestTimestamp = event.timestamp;
@@ -260,6 +283,10 @@ test('measures first-output timing from turn_request rather than an earlier turn
 
   const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
     const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey;
+    if (!apiKey) {
+      throw new Error('Expected fixture credential resolver');
+    }
 
     const streamTimed: Provider['streamSimple'] = (selected) => {
       const stream = createAssistantMessageEventStream();
@@ -297,13 +324,24 @@ test('measures first-output timing from turn_request rather than an earlier turn
             partial: message,
           });
           stream.push({ type: 'done', reason: 'stop', message });
-        }, 80);
+        }, 60);
       });
       return stream;
     };
 
     return {
       ...base,
+      auth: {
+        apiKey: {
+          ...apiKey,
+          async resolve(input) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 160);
+            });
+            return apiKey.resolve(input);
+          },
+        },
+      },
       stream: (selected, input) => streamTimed(selected, input),
       streamSimple: streamTimed,
     };
@@ -328,13 +366,124 @@ test('measures first-output timing from turn_request rather than an earlier turn
   const turnRequestMs = Date.parse(turnRequestTimestamp ?? '');
   const modelStartMs = Date.parse(model?.timestamp ?? '');
   const firstOutputMs = Date.parse(model?.firstOutputAt ?? '');
-  expect(modelStartMs).toBeGreaterThanOrEqual(turnRequestMs);
-  expect(modelStartMs - turnStartMs).toBeGreaterThanOrEqual(100);
+  expect(modelStartMs - turnStartMs).toBeGreaterThanOrEqual(200);
+  expect(modelStartMs - turnRequestMs).toBeGreaterThanOrEqual(120);
   expect(usage.averageFirstOutputMs).not.toBeNull();
   expect(usage.averageFirstOutputMs).toBeGreaterThanOrEqual(0);
-  expect(usage.averageFirstOutputMs).toBeLessThan(firstOutputMs - turnStartMs);
+  expect(usage.averageFirstOutputMs).toBeLessThan(firstOutputMs - turnRequestMs);
   expect(usage.outputTokensPerSecond).not.toBeNull();
 });
+
+test.for(['setup-error', 'untimed-response'] as const)(
+  'keeps model duration within endedAt after authentication (%s)',
+  async (scenario, context) => {
+    let turnRequestTimestamp: string | undefined;
+    const dispose = instrument({
+      observe(event) {
+        if (event.type === 'turn_request') {
+          turnRequestTimestamp = event.timestamp;
+        }
+      },
+      interceptor(_operation, _context, next) {
+        return next();
+      },
+      dispose() {},
+    });
+    context.onTestFinished(() => dispose());
+
+    const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+      const base = fixtureProvider(observed, beforeToolCall);
+      const apiKey = base.auth.apiKey;
+      if (!apiKey) {
+        throw new Error('Expected fixture credential resolver');
+      }
+
+      const streamCase: Provider['streamSimple'] = (selected) => {
+        if (scenario === 'setup-error') {
+          throw new Error('Synchronous stream setup failure');
+        }
+        const message: AssistantMessage = {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Untimed output.' }],
+          api: selected.api,
+          provider: selected.provider,
+          model: selected.id,
+          usage: {
+            input: 10,
+            output: 5,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 15,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop',
+          // Earlier timestamp prevents EventStream from stamping message.durationMs,
+          // exercising Flue's turn_request fallback duration.
+          timestamp: Date.now() - 10_000,
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+        stream.push({
+          type: 'text_delta',
+          contentIndex: 0,
+          delta: 'Untimed output.',
+          partial: message,
+        });
+        setTimeout(() => {
+          stream.push({
+            type: 'text_end',
+            contentIndex: 0,
+            content: 'Untimed output.',
+            partial: message,
+          });
+          stream.push({ type: 'done', reason: 'stop', message });
+        }, 40);
+        return stream;
+      };
+
+      return {
+        ...base,
+        auth: {
+          apiKey: {
+            ...apiKey,
+            async resolve(input) {
+              await new Promise<void>((resolve) => {
+                setTimeout(resolve, 180);
+              });
+              return apiKey.resolve(input);
+            },
+          },
+        },
+        stream: (selected, input) => streamCase(selected, input),
+        streamSimple: streamCase,
+      };
+    });
+    const workspace = await harness.prepareWorkspace();
+    const preset = await harness.createPreset([]);
+    const { id } = await harness.create(workspace.id, preset.id);
+    const client = harness.sdk(id);
+    const receipt = await client.send({ message: { kind: 'user', body: 'Check duration bound' } });
+    const [result] = await Promise.allSettled([client.wait(receipt, { signal: context.signal })]);
+    expect(result.status).toBe(scenario === 'setup-error' ? 'rejected' : 'fulfilled');
+
+    const [turn] = await readTrajectory(
+      harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+    );
+    const model = turn.records.find((record) => record.kind === 'assistant');
+    expect(turnRequestTimestamp).toBeDefined();
+    expect(model?.timestamp).toBeDefined();
+    expect(model?.endedAt).toBeDefined();
+    expect(model?.durationMs).toBeDefined();
+    const turnRequestMs = Date.parse(turnRequestTimestamp ?? '');
+    const startMs = Date.parse(model?.timestamp ?? '');
+    const endedMs = Date.parse(model?.endedAt ?? '');
+    const durationMs = model?.durationMs ?? -1;
+    expect(startMs - turnRequestMs).toBeGreaterThanOrEqual(120);
+    expect(startMs + durationMs).toBeLessThanOrEqual(endedMs);
+    expect(durationMs).toBeLessThan(endedMs - turnRequestMs);
+  },
+);
 
 test('pages and searches the complete Trajectory history', () => {
   const db = new DatabaseSync(':memory:');

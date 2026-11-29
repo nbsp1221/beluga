@@ -20,11 +20,12 @@ import {
 } from './discovery.js';
 
 function sameVersions(
-  left: ReadonlyMap<string, string | undefined>,
-  right: ReadonlyMap<string, string | undefined>,
+  left: ReadonlyMap<string, { digest: string | undefined }>,
+  right: ReadonlyMap<string, { digest: string | undefined }>,
 ) {
   return (
-    left.size === right.size && [...right].every(([path, digest]) => left.get(path) === digest)
+    left.size === right.size &&
+    [...right].every(([path, { digest }]) => left.get(path)?.digest === digest)
   );
 }
 
