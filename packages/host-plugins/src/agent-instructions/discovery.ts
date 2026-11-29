@@ -281,6 +281,12 @@ export async function refreshInstructions(
     retryOmitted = false,
   }: { touched?: Iterable<string>; retryOmitted?: boolean } = {},
 ) {
+  const canonicalRoot = await files.realpath(root).catch(() => undefined);
+  if (canonicalRoot && relative(root, canonicalRoot)) {
+    throw new WorkspaceInstructionsRootError(
+      new Error('Instruction root must be a canonical path.'),
+    );
+  }
   const { maxBytes, maxSourceBytes } = { ...defaults, ...options };
   const globalUpdate = await readScope(files, directory, true, maxSourceBytes, signal);
   const known =

@@ -146,6 +146,12 @@ export function createTrajectoryStore(db: DatabaseSync) {
     INSERT INTO trajectory_record (session_id, submission_id, record_id, value) VALUES (?, ?, ?, ?)
     ON CONFLICT (session_id, submission_id, record_id) DO UPDATE SET value = excluded.value
   `);
+  const markInputAvailable = db.prepare(`
+    UPDATE trajectory_record
+    SET value = json_set(value, '$.inputAvailable', json('true'))
+    WHERE session_id = ? AND submission_id = ? AND record_id = ?
+      AND json_extract(value, '$.kind') = 'assistant'
+  `);
 
   const { selectPage, selectTurnRecords } = preparePageQueries(db);
   const summarizeUsage = db.prepare(`
@@ -343,6 +349,7 @@ export function createTrajectoryStore(db: DatabaseSync) {
             upsertRecord.run(sessionId, submissionId, context.id, JSON.stringify(context));
           }
         }
+        markInputAvailable.run(sessionId, submissionId, modelId);
 
         db.exec('COMMIT');
         changed(sessionId);

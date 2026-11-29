@@ -322,11 +322,17 @@ test('measures first-output timing from turn_request rather than an earlier turn
   const usage = conversationUsageSchema.parse(await usageResponse.json());
   expect(turnStartTimestamp).toBeDefined();
   expect(turnRequestTimestamp).toBeDefined();
-  expect(model?.timestamp).toBe(turnRequestTimestamp);
-  expect(model?.timestamp).not.toBe(turnStartTimestamp);
+  expect(model?.timestamp).toBeDefined();
+  expect(model?.firstOutputAt).toBeDefined();
+  const turnStartMs = Date.parse(turnStartTimestamp ?? '');
+  const turnRequestMs = Date.parse(turnRequestTimestamp ?? '');
+  const modelStartMs = Date.parse(model?.timestamp ?? '');
+  const firstOutputMs = Date.parse(model?.firstOutputAt ?? '');
+  expect(modelStartMs).toBeGreaterThanOrEqual(turnRequestMs);
+  expect(modelStartMs - turnStartMs).toBeGreaterThanOrEqual(100);
   expect(usage.averageFirstOutputMs).not.toBeNull();
   expect(usage.averageFirstOutputMs).toBeGreaterThanOrEqual(0);
-  expect(usage.averageFirstOutputMs).toBeLessThan(150);
+  expect(usage.averageFirstOutputMs).toBeLessThan(firstOutputMs - turnStartMs);
   expect(usage.outputTokensPerSecond).not.toBeNull();
 });
 

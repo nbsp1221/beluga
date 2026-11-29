@@ -118,11 +118,19 @@ function appliedContexts(
   });
 }
 
+interface ActiveTurn {
+  session: string;
+  submission: string;
+  providerId: string;
+  streamStartedAt?: string;
+}
+
 export function observeFlueTrajectory(store: TrajectoryStore, options: ObservationOptions) {
   const toolsBySubmission = new Map<string, SubmissionTools>();
   const outputTurnsBySubmission = new Map<string, Set<string>>();
   const contextBySubmission = new Map<string, SubmissionContext>();
   const preparedInputs = new Map<string, PreparedInput>();
+  const activeTurns = new Map<string, ActiveTurn>();
   const modelExecution = new AsyncLocalStorage<string>();
 
   function confirmInput(providerId: string, signal?: AbortSignal) {
@@ -170,12 +178,20 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
         new Map(input.tools?.map((tool) => [tool.name, tool.parameters])),
       );
       toolsBySubmission.set(submissionKey, tools);
-      const current = store.get(session, submission, modelId);
-      if (current?.kind === 'assistant' && !current.inputAvailable) {
-        store.put(session, submission, { ...current, inputAvailable: true });
-      }
     } catch (error) {
       options.reportFailure(error);
+    }
+  }
+
+  function recordStreamStart(providerId: string, signal?: AbortSignal) {
+    const turnId = modelExecution.getStore();
+    if (!turnId || signal?.aborted) {
+      return;
+    }
+    const active = activeTurns.get(turnId);
+    if (active?.providerId === providerId && !active.streamStartedAt) {
+      // Align model timing with the provider stream after synchronous input persistence.
+      active.streamStartedAt = new Date().toISOString();
     }
   }
 
@@ -214,6 +230,11 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
           submission: event.submissionId,
           event,
         });
+        activeTurns.set(event.turnId, {
+          session: context.id,
+          submission: event.submissionId,
+          providerId: event.request.providerId,
+        });
       }
       capture(
         store,
@@ -223,6 +244,7 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
         event,
         contextBySubmission.get(submissionKey),
         options.contextWindow,
+        event.turnId ? activeTurns.get(event.turnId)?.streamStartedAt : undefined,
       );
       if (isOutput && event.turnId) {
         const seen = outputTurnsBySubmission.get(submissionKey) ?? new Set<string>();
@@ -234,10 +256,16 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
     } finally {
       if (event.type === 'turn') {
         preparedInputs.delete(event.turnId);
+        activeTurns.delete(event.turnId);
       } else if (event.type === 'submission_settled') {
         for (const [turnId, { session, submission }] of preparedInputs) {
           if (session === context.id && submission === event.submissionId) {
             preparedInputs.delete(turnId);
+          }
+        }
+        for (const [turnId, { session, submission }] of activeTurns) {
+          if (session === context.id && submission === event.submissionId) {
+            activeTurns.delete(turnId);
           }
         }
         toolsBySubmission.delete(submissionKey);
@@ -259,6 +287,7 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
     dispose,
     observeProvider(this: void, provider: Provider): Provider {
       const onConfirm = (signal?: AbortSignal) => confirmInput(provider.id, signal);
+      const onStreamStart = (signal?: AbortSignal) => recordStreamStart(provider.id, signal);
 
       const { apiKey } = provider.auth;
       const auth = apiKey
@@ -276,10 +305,12 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
         auth,
         stream(model, context, options) {
           onConfirm(options?.signal);
+          onStreamStart(options?.signal);
           return provider.stream(model, context, options);
         },
         streamSimple(model, context, options) {
           onConfirm(options?.signal);
+          onStreamStart(options?.signal);
           return provider.streamSimple(model, context, options);
         },
       });
@@ -310,6 +341,7 @@ function capture(
   event: FlueObservation,
   context: SubmissionContext | undefined,
   contextWindow: ObservationOptions['contextWindow'],
+  streamStartedAt?: string,
 ) {
   const modelId = event.turnId && `model:${event.turnId}`;
   const submissionKey = `${session}/${submission}`;
@@ -403,7 +435,11 @@ function capture(
       status: 'in-progress',
     });
   } else if (isOutputDelta(event.type) && model?.kind === 'assistant' && !model.firstOutputAt) {
-    store.put(session, submission, { ...model, firstOutputAt: event.timestamp });
+    store.put(session, submission, {
+      ...model,
+      timestamp: streamStartedAt ?? model.timestamp,
+      firstOutputAt: event.timestamp,
+    });
   } else if (event.type === 'turn' && model?.kind === 'assistant') {
     const content = event.response.output?.content ?? [];
     for (const part of content) {
@@ -423,6 +459,7 @@ function capture(
       );
     store.put(session, submission, {
       ...model,
+      timestamp: streamStartedAt ?? model.timestamp,
       text: content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join(''),
       endedAt: event.timestamp,
       durationMs: event.durationMs,

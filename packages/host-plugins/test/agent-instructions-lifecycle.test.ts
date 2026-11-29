@@ -498,8 +498,9 @@ test('evicts an unreadable broader instruction when a nested rule fills the size
 test('keeps a recovery replacement signal within the byte limit when removing a recovered path', async ({
   onTestFinished,
 }) => {
-  const root = await mkdtemp(join(tmpdir(), 'beluga-instruction-budget-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-budget-'));
+  onTestFinished(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
   const globalDir = join(root, 'global');
   const nestedName = 'segment-'.repeat(20);
   const nestedDir = join(root, nestedName);
