@@ -10,7 +10,7 @@ import {
   type InstructionOptions,
   type InstructionState,
   WorkspaceInstructionsRootError,
-  diffInstructions,
+  appliedInstructionVersions,
   discoverTouchedInstructions,
   initialInstructions,
   instructionVersions,
@@ -18,6 +18,16 @@ import {
   resolveInstructionRoot,
   visibleInstructionVersions,
 } from './discovery.js';
+
+function sameVersions(
+  left: ReadonlyMap<string, { digest: string | undefined }>,
+  right: ReadonlyMap<string, { digest: string | undefined }>,
+) {
+  return (
+    left.size === right.size &&
+    [...right].every(([path, { digest }]) => left.get(path)?.digest === digest)
+  );
+}
 
 const id = 'agent-instructions';
 const unavailableRoot = 'workspace-instructions-root-unavailable';
@@ -77,18 +87,23 @@ export function agentInstructionsCapability(
                 return;
               }
               const visible = visibleInstructionVersions(contextSignals(id));
-              const known = instructionVersions(current);
-              const missingContext =
-                visible.size !== known.size ||
-                [...known].some(([path, digest]) => visible.get(path) !== digest);
+              const expected = appliedInstructionVersions(current);
+              const cached = instructionVersions(current);
+              const missingContext = !sameVersions(visible, expected);
+              const pendingRecovery = !sameVersions(visible, cached);
               if (restoring && !missingContext) {
                 return;
               }
               const root = await resolveInstructionRoot(files, cwd, signal, options);
-              if (current.instance === instance && current.root === root && !missingContext) {
+              if (
+                current.instance === instance &&
+                current.root === root &&
+                !missingContext &&
+                !pendingRecovery
+              ) {
                 return;
               }
-              const next = await refreshInstructions(
+              const { state: next, changes } = await refreshInstructions(
                 files,
                 directory,
                 cwd,
@@ -96,10 +111,10 @@ export function agentInstructionsCapability(
                 current,
                 signal,
                 options,
-                missingContext,
+                visible,
+                { retryOmitted: missingContext },
               );
               signal.throwIfAborted();
-              const changes = diffInstructions(visible, next);
               if (changes) {
                 append(changes);
               }
@@ -126,7 +141,7 @@ export function agentInstructionsCapability(
                 }
                 return queueUpdate(sessionId, async () => {
                   signal?.throwIfAborted();
-                  const next = await discoverTouchedInstructions(
+                  const update = await discoverTouchedInstructions(
                     files,
                     directory,
                     cwd,
@@ -142,11 +157,11 @@ export function agentInstructionsCapability(
                     // this response before the next provider call instead.
                     await dispatch({ kind: 'signal', type: unavailableRoot, body: error.message });
                   });
-                  if (!next) {
+                  if (!update) {
                     return;
                   }
                   signal?.throwIfAborted();
-                  const changes = diffInstructions(instructionVersions(current), next);
+                  const { state: next, changes } = update;
                   current = next;
                   setState(current);
                   if (changes) {

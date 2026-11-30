@@ -1,12 +1,543 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { TrajectoryRecord } from '@workspace/protocol/host';
+import {
+  type AssistantMessage,
+  type Provider,
+  createAssistantMessageEventStream,
+} from '@earendil-works/pi-ai';
+import { instrument } from '@flue/runtime';
+import {
+  type TrajectoryRecord,
+  conversationUsageSchema,
+  trajectoryModelInputResponseSchema,
+} from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { expect, test } from 'vitest';
 import { mountTrajectoryRoutes } from '../src/trajectory/http.js';
 import { createTrajectoryStore } from '../src/trajectory/store.js';
+import { origin, readTrajectory, setupHarness } from './fixtures/harness.js';
+import { fixtureProvider } from './fixtures/model-provider.js';
+
+test.for(['allowed', 'cancelled'] as const)(
+  'records the model step and commits its input only after execution is allowed (%s)',
+  async (execution, context) => {
+    let reportTurnId!: (turnId: string) => void;
+    const reached = new Promise<string>((resolve) => {
+      reportTurnId = resolve;
+    });
+    let releaseModel!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseModel = resolve;
+    });
+    const harness = await setupHarness(context, []);
+    const instructions = 'TRAJECTORY_WORKSPACE_RULE';
+    await writeFile(join(harness.project, 'AGENTS.md'), instructions);
+    const workspace = await harness.prepareWorkspace();
+    const preset = await harness.createPreset(['agent-instructions']);
+    const { id } = await harness.create(workspace.id, preset.id);
+    const client = harness.sdk(id);
+    const url = `${origin}/api/conversations/${id}/trajectory`;
+    const dispose = instrument({
+      observe() {},
+      dispose() {},
+      async interceptor(operation, _context, next) {
+        if (operation.type === 'model') {
+          reportTurnId(operation.turnId);
+          await held;
+        }
+        return next();
+      },
+    });
+    try {
+      const receipt = await client.send({ message: { kind: 'user', body: 'Review these notes' } });
+      const settled = Promise.allSettled([client.wait(receipt, { signal: context.signal })]);
+      const turnId = await Promise.race([
+        reached,
+        settled.then(() => {
+          throw new Error('Model interceptor was not reached');
+        }),
+      ]);
+      const cancelled = execution === 'cancelled';
+      const aborted = cancelled && (await client.abort()).aborted;
+      expect(aborted).toBe(cancelled);
+      releaseModel();
+      const [result] = await settled;
+      const [turn] = await readTrajectory(harness.fetch(url));
+      const input = await harness.fetch(`${url}/${turn.id}/model:${turnId}`);
+
+      expect(result.status).toBe(cancelled ? 'rejected' : 'fulfilled');
+      expect(harness.observed).toHaveLength(cancelled ? 0 : 1);
+      expect(
+        harness.observed.some(({ workspaceInstructions }) =>
+          workspaceInstructions.includes(instructions),
+        ),
+      ).toBe(!cancelled);
+      expect(turn.status).toBe(cancelled ? 'interrupted' : 'completed');
+      expect(turn.records.map(({ kind }) => kind)).toEqual(
+        cancelled ? ['user', 'assistant'] : ['system', 'user', 'context', 'assistant'],
+      );
+      expect(turn.records.at(-1)).toMatchObject({
+        id: `model:${turnId}`,
+        kind: 'assistant',
+        inputAvailable: !cancelled,
+        status: cancelled ? 'interrupted' : 'completed',
+      });
+      expect(input.status).toBe(cancelled ? 404 : 200);
+      const messages = input.ok
+        ? trajectoryModelInputResponseSchema.parse(await input.json()).messages
+        : [];
+      expect(JSON.stringify(messages).includes(instructions)).toBe(!cancelled);
+    } finally {
+      releaseModel();
+      await dispose();
+    }
+  },
+);
+
+test('keeps confirmed model input when cancelled during provider authentication', async (context) => {
+  let reportAuthStarted!: () => void;
+  const authStarted = new Promise<void>((resolve) => {
+    reportAuthStarted = resolve;
+  });
+  let releaseAuth!: () => void;
+  const authHeld = new Promise<void>((resolve) => {
+    releaseAuth = resolve;
+  });
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const provider = fixtureProvider(observed, beforeToolCall);
+    const apiKey = provider.auth.apiKey;
+    if (!apiKey) {
+      throw new Error('Expected fixture credential resolver');
+    }
+    return {
+      ...provider,
+      auth: {
+        apiKey: {
+          ...apiKey,
+          async resolve(options) {
+            reportAuthStarted();
+            await authHeld;
+            return apiKey.resolve(options);
+          },
+        },
+      },
+    };
+  });
+
+  const instructions = 'TRAJECTORY_RULE_CONFIRMED_BEFORE_AUTH';
+  await writeFile(join(harness.project, 'AGENTS.md'), instructions);
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset(['agent-instructions']);
+  const { id } = await harness.create(workspace.id, preset.id);
+  const client = harness.sdk(id);
+  const url = `${origin}/api/conversations/${id}/trajectory`;
+
+  try {
+    const receipt = await client.send({ message: { kind: 'user', body: 'Review these notes' } });
+    const settled = Promise.allSettled([client.wait(receipt, { signal: context.signal })]);
+    await Promise.race([
+      authStarted,
+      settled.then(() => {
+        throw new Error('Provider authentication was not reached');
+      }),
+    ]);
+    const [activeTurn] = await readTrajectory(harness.fetch(url));
+    const activeModel = activeTurn.records.at(-1);
+    expect(activeModel).toMatchObject({ kind: 'assistant', status: 'in-progress' });
+    const inputUrl = `${url}/${activeTurn.id}/${activeModel?.id}`;
+    expect((await harness.fetch(inputUrl)).status).toBe(200);
+
+    expect((await client.abort()).aborted).toBe(true);
+    releaseAuth();
+    expect((await settled)[0].status).toBe('rejected');
+    expect(harness.observed).toHaveLength(0);
+
+    const [turn] = await readTrajectory(harness.fetch(url));
+    expect(turn.status).toBe('interrupted');
+    expect(turn.records.map(({ kind }) => kind)).toEqual([
+      'system',
+      'user',
+      'context',
+      'assistant',
+    ]);
+    const model = turn.records.at(-1);
+    expect(model).toMatchObject({
+      id: activeModel?.id,
+      kind: 'assistant',
+      inputAvailable: true,
+      status: 'interrupted',
+    });
+    const input = await harness.fetch(inputUrl);
+    expect(input.status).toBe(200);
+    const { messages } = trajectoryModelInputResponseSchema.parse(await input.json());
+    expect(JSON.stringify(messages)).toContain(instructions);
+  } finally {
+    releaseAuth();
+  }
+});
+
+test('preserves prototype methods when observing a class-based model provider', async (context) => {
+  class ClassFixtureProvider implements Provider {
+    readonly #inner: Provider;
+
+    constructor(inner: Provider) {
+      this.#inner = inner;
+    }
+
+    get id() {
+      return this.#inner.id;
+    }
+
+    get name() {
+      return this.#inner.name;
+    }
+
+    get auth() {
+      return this.#inner.auth;
+    }
+
+    getModels() {
+      return this.#inner.getModels();
+    }
+
+    stream(...args: Parameters<Provider['stream']>) {
+      return this.#inner.stream(...args);
+    }
+
+    streamSimple(...args: Parameters<Provider['streamSimple']>) {
+      return this.#inner.streamSimple(...args);
+    }
+  }
+
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    return new ClassFixtureProvider(fixtureProvider(observed, beforeToolCall));
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello');
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
+test('preserves model catalog when observing a frozen model provider', async (context) => {
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey ? Object.freeze({ ...base.auth.apiKey }) : undefined;
+    const auth = Object.freeze({ ...base.auth, ...(apiKey ? { apiKey } : {}) });
+    return Object.freeze({ ...base, auth });
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello from frozen provider');
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
+test('does not evaluate lazy provider stream getters during registration', async (context) => {
+  let initialized = false;
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey;
+    if (!apiKey) {
+      throw new Error('Expected fixture credential resolver');
+    }
+    const lazyProvider: Provider = {
+      id: base.id,
+      name: base.name,
+      auth: {
+        apiKey: {
+          ...apiKey,
+          async resolve(input) {
+            initialized = true;
+            return apiKey.resolve(input);
+          },
+        },
+      },
+      getModels: () => base.getModels(),
+      get stream() {
+        if (!initialized) {
+          throw new Error('stream transport not initialized');
+        }
+        return base.stream.bind(base);
+      },
+      get streamSimple() {
+        if (!initialized) {
+          throw new Error('stream transport not initialized');
+        }
+        return base.streamSimple.bind(base);
+      },
+    };
+    return lazyProvider;
+  });
+  expect(initialized).toBe(false);
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello from lazy provider');
+  expect(initialized).toBe(true);
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
+test('measures first-output timing from stream entry across turn_start and authentication delays', async (context) => {
+  let reportDelta!: () => void;
+  const deltaObserved = new Promise<void>((resolve) => {
+    reportDelta = resolve;
+  });
+  let turnStartTimestamp: string | undefined;
+  let turnRequestTimestamp: string | undefined;
+  const dispose = instrument({
+    observe(event) {
+      if (event.type === 'turn_start') {
+        turnStartTimestamp = event.timestamp;
+        const until = Date.now() + 120;
+        while (Date.now() < until) {
+          // Separate turn_start from turn_request.
+        }
+      } else if (event.type === 'turn_request') {
+        turnRequestTimestamp = event.timestamp;
+      } else if (event.type === 'text_delta') {
+        reportDelta();
+      }
+    },
+    interceptor(_operation, _context, next) {
+      return next();
+    },
+    dispose() {},
+  });
+  context.onTestFinished(() => dispose());
+
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey;
+    if (!apiKey) {
+      throw new Error('Expected fixture credential resolver');
+    }
+
+    const streamTimed: Provider['streamSimple'] = (selected) => {
+      const stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Timed output.' }],
+        api: selected.api,
+        provider: selected.provider,
+        model: selected.id,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'stop',
+        timestamp: Date.now(),
+      };
+      stream.push({ type: 'start', partial: message });
+      stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+      stream.push({
+        type: 'text_delta',
+        contentIndex: 0,
+        delta: 'Timed output.',
+        partial: message,
+      });
+      void deltaObserved.then(() => {
+        setTimeout(() => {
+          stream.push({
+            type: 'text_end',
+            contentIndex: 0,
+            content: 'Timed output.',
+            partial: message,
+          });
+          stream.push({ type: 'done', reason: 'stop', message });
+        }, 60);
+      });
+      return stream;
+    };
+
+    return {
+      ...base,
+      auth: {
+        apiKey: {
+          ...apiKey,
+          async resolve(input) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 160);
+            });
+            return apiKey.resolve(input);
+          },
+        },
+      },
+      stream: (selected, input) => streamTimed(selected, input),
+      streamSimple: streamTimed,
+    };
+  });
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Measure first output');
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  const model = turn.records.find((record) => record.kind === 'assistant');
+  const usageResponse = await harness.fetch(`${origin}/api/conversations/${id}/usage`);
+  expect(usageResponse.status).toBe(200);
+  const usage = conversationUsageSchema.parse(await usageResponse.json());
+  expect(turnStartTimestamp).toBeDefined();
+  expect(turnRequestTimestamp).toBeDefined();
+  expect(model?.timestamp).toBeDefined();
+  expect(model?.firstOutputAt).toBeDefined();
+  const turnStartMs = Date.parse(turnStartTimestamp ?? '');
+  const turnRequestMs = Date.parse(turnRequestTimestamp ?? '');
+  const modelStartMs = Date.parse(model?.timestamp ?? '');
+  const firstOutputMs = Date.parse(model?.firstOutputAt ?? '');
+  expect(modelStartMs - turnStartMs).toBeGreaterThanOrEqual(200);
+  expect(modelStartMs - turnRequestMs).toBeGreaterThanOrEqual(120);
+  expect(usage.averageFirstOutputMs).not.toBeNull();
+  expect(usage.averageFirstOutputMs).toBeGreaterThanOrEqual(0);
+  expect(usage.averageFirstOutputMs).toBeLessThan(firstOutputMs - turnRequestMs);
+  expect(usage.outputTokensPerSecond).not.toBeNull();
+});
+
+test.for(['setup-error', 'untimed-response'] as const)(
+  'keeps model duration within endedAt after authentication (%s)',
+  async (scenario, context) => {
+    let turnRequestTimestamp: string | undefined;
+    const dispose = instrument({
+      observe(event) {
+        if (event.type === 'turn_request') {
+          turnRequestTimestamp = event.timestamp;
+        }
+      },
+      interceptor(_operation, _context, next) {
+        return next();
+      },
+      dispose() {},
+    });
+    context.onTestFinished(() => dispose());
+
+    const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+      const base = fixtureProvider(observed, beforeToolCall);
+      const apiKey = base.auth.apiKey;
+      if (!apiKey) {
+        throw new Error('Expected fixture credential resolver');
+      }
+
+      const streamCase: Provider['streamSimple'] = (selected) => {
+        if (scenario === 'setup-error') {
+          throw new Error('Synchronous stream setup failure');
+        }
+        const message: AssistantMessage = {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Untimed output.' }],
+          api: selected.api,
+          provider: selected.provider,
+          model: selected.id,
+          usage: {
+            input: 10,
+            output: 5,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 15,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop',
+          // Earlier timestamp prevents EventStream from stamping message.durationMs,
+          // exercising Flue's turn_request fallback duration.
+          timestamp: Date.now() - 10_000,
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+        stream.push({
+          type: 'text_delta',
+          contentIndex: 0,
+          delta: 'Untimed output.',
+          partial: message,
+        });
+        setTimeout(() => {
+          stream.push({
+            type: 'text_end',
+            contentIndex: 0,
+            content: 'Untimed output.',
+            partial: message,
+          });
+          stream.push({ type: 'done', reason: 'stop', message });
+        }, 40);
+        return stream;
+      };
+
+      return {
+        ...base,
+        auth: {
+          apiKey: {
+            ...apiKey,
+            async resolve(input) {
+              await new Promise<void>((resolve) => {
+                setTimeout(resolve, 180);
+              });
+              return apiKey.resolve(input);
+            },
+          },
+        },
+        stream: (selected, input) => streamCase(selected, input),
+        streamSimple: streamCase,
+      };
+    });
+    const workspace = await harness.prepareWorkspace();
+    const preset = await harness.createPreset([]);
+    const { id } = await harness.create(workspace.id, preset.id);
+    const client = harness.sdk(id);
+    const receipt = await client.send({ message: { kind: 'user', body: 'Check duration bound' } });
+    const [result] = await Promise.allSettled([client.wait(receipt, { signal: context.signal })]);
+    expect(result.status).toBe(scenario === 'setup-error' ? 'rejected' : 'fulfilled');
+
+    const [turn] = await readTrajectory(
+      harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+    );
+    const model = turn.records.find((record) => record.kind === 'assistant');
+    expect(turnRequestTimestamp).toBeDefined();
+    expect(model?.timestamp).toBeDefined();
+    expect(model?.endedAt).toBeDefined();
+    expect(model?.durationMs).toBeDefined();
+    const turnRequestMs = Date.parse(turnRequestTimestamp ?? '');
+    const startMs = Date.parse(model?.timestamp ?? '');
+    const endedMs = Date.parse(model?.endedAt ?? '');
+    const durationMs = model?.durationMs ?? -1;
+    expect(startMs - turnRequestMs).toBeGreaterThanOrEqual(120);
+    expect(startMs + durationMs).toBeLessThanOrEqual(endedMs);
+    expect(durationMs).toBeLessThan(endedMs - turnRequestMs);
+  },
+);
 
 test('pages and searches the complete Trajectory history', () => {
   const db = new DatabaseSync(':memory:');

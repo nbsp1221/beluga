@@ -182,6 +182,7 @@ export const trajectoryRecordSchema = z.discriminatedUnion('kind', [
     firstOutputAt: z.string().optional(),
     model: z.string().optional(),
     provider: z.string().optional(),
+    inputAvailable: z.boolean().optional(),
     purpose: z.enum(['agent', 'compaction', 'compaction_prefix']).optional(),
     compactionId: z.string().optional(),
     contextCompacted: z.literal(true).optional(),
