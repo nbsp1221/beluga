@@ -38,16 +38,16 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       'workspaceCatalog',
       'workspaceToolSessions',
       'trajectory',
-      'modelProviders',
-      'agentPresets',
+      'hostModelProviders',
+      'hostAgentPresets',
     ],
     provides: ['harness'],
     async setup(context) {
       const apiRoutes = context.get('apiRoutes');
       const catalog = context.get('workspaceCatalog');
       const trajectory = context.get('trajectory');
-      const providers = context.get('modelProviders');
-      const { capabilitiesById, capabilityMetadata } = context.get('agentPresets');
+      const providers = context.get('hostModelProviders');
+      const { capabilitiesById, capabilityMetadata } = context.get('hostAgentPresets');
 
       const activity = observeConversationActivity(catalog);
       context.onDispose(activity.dispose);

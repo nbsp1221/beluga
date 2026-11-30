@@ -12,7 +12,7 @@ export function createModelProvidersHost(openProviders: OpenModelProviders): Plu
   return {
     id: 'model-providers',
     requires: ['apiRoutes', 'workspaceCatalog', 'trajectory'],
-    provides: ['modelProviders'],
+    provides: ['hostModelProviders'],
     setup(context) {
       const apiRoutes = context.get('apiRoutes');
       const catalog = context.get('workspaceCatalog');
@@ -46,7 +46,7 @@ export function createModelProvidersHost(openProviders: OpenModelProviders): Plu
         return option !== undefined && (effort === 'default' || option.efforts.includes(effort));
       };
 
-      context.provide('modelProviders', {
+      context.provide('hostModelProviders', {
         availableModels,
         supportsRunSettings,
         contextWindow: providers.contextWindow,

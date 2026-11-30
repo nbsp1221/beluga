@@ -1,5 +1,6 @@
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test } from 'vitest';
+import { connectionHost } from '../src/connection/host.js';
 import { authenticatedHttpHost, httpHost } from '../src/http/host.js';
 
 function createStubAuth(allow: () => boolean): Plugin {
@@ -122,25 +123,100 @@ test('enforces authentication and no-store on apiRoutes without overwriting expl
   expect(streamed.headers.get('cache-control')).toBe('no-store, no-transform');
 });
 
-test('keeps a re-registered route when an older remover is called', async ({ onTestFinished }) => {
+test('binds each route disposer to one registration even when reusing the same route object', async ({
+  onTestFinished,
+}) => {
   const runtime = await createRuntime([httpHost]);
   onTestFinished(() => runtime.dispose());
 
   const routes = runtime.get('httpRoutes');
-  const removeFirst = routes.register({
-    id: 'replaceable',
-    match: (pathname) => pathname === '/api/test',
-    fetch: () => Response.json({ version: 1 }),
-  });
+  const route = {
+    id: 'reusable',
+    match: (pathname: string) => pathname === '/api/test',
+    fetch: () => Response.json({ ok: true }),
+  };
+
+  const removeFirst = routes.register(route);
+  expect((await runtime.get('http').fetch(new Request('http://host/api/test'))).status).toBe(200);
   removeFirst();
 
-  routes.register({
-    id: 'replaceable',
-    match: (pathname) => pathname === '/api/test',
-    fetch: () => Response.json({ version: 2 }),
-  });
-  removeFirst();
+  routes.register(route);
+  expect((await runtime.get('http').fetch(new Request('http://host/api/test'))).status).toBe(200);
 
-  const response = await runtime.get('http').fetch(new Request('http://host/api/test'));
-  expect(await response.json()).toEqual({ version: 2 });
+  removeFirst();
+  expect((await runtime.get('http').fetch(new Request('http://host/api/test'))).status).toBe(200);
+});
+
+test('matches percent-encoded unreserved paths like Hono while preserving encoded separators', async ({
+  onTestFinished,
+}) => {
+  const usageRoute: Plugin = {
+    id: 'usage-probe',
+    requires: ['httpRoutes'],
+    setup(context) {
+      context.onDispose(
+        context.get('httpRoutes').register({
+          id: 'usage-probe',
+          match: (pathname) => /^\/api\/conversations\/[^/]+\/usage$/.test(pathname),
+          fetch: () => Response.json({ ok: true }),
+        }),
+      );
+    },
+  };
+  const runtime = await createRuntime([httpHost, connectionHost, usageRoute]);
+  onTestFinished(() => runtime.dispose());
+
+  const http = runtime.get('http');
+  expect((await http.fetch(new Request('http://host/api/%73tatus'))).status).toBe(200);
+  expect((await http.fetch(new Request('http://host/api/conversations/abc/%75sage'))).status).toBe(
+    200,
+  );
+  // Encoded slash must stay within a single path segment rather than splitting.
+  expect((await http.fetch(new Request('http://host/api/conversations/a%2Fb/usage'))).status).toBe(
+    200,
+  );
+  // Malformed percent sequences should not throw.
+  expect((await http.fetch(new Request('http://host/api/%ZZ'))).status).toBe(404);
+});
+
+test('returns bodyless responses for HEAD requests on error and matched routes', async ({
+  onTestFinished,
+}) => {
+  const feature: Plugin = {
+    id: 'head-probe',
+    requires: ['apiRoutes'],
+    setup(context) {
+      context.onDispose(
+        context.get('apiRoutes').register({
+          id: 'head-probe',
+          match: (pathname) => pathname === '/api/providers',
+          fetch: () => Response.json({ providers: [] }),
+        }),
+      );
+    },
+  };
+  const runtime = await createRuntime([
+    httpHost,
+    connectionHost,
+    createStubAuth(() => false),
+    authenticatedHttpHost,
+    feature,
+  ]);
+  onTestFinished(() => runtime.dispose());
+
+  const http = runtime.get('http');
+  const unauthorized = await http.fetch(
+    new Request('http://host/api/providers', { method: 'HEAD' }),
+  );
+  expect(unauthorized.status).toBe(401);
+  expect(unauthorized.headers.get('cache-control')).toBe('no-store');
+  expect((await unauthorized.arrayBuffer()).byteLength).toBe(0);
+
+  const missing = await http.fetch(new Request('http://host/api/not-found', { method: 'HEAD' }));
+  expect(missing.status).toBe(404);
+  expect((await missing.arrayBuffer()).byteLength).toBe(0);
+
+  const status = await http.fetch(new Request('http://host/api/status', { method: 'HEAD' }));
+  expect(status.status).toBe(200);
+  expect((await status.arrayBuffer()).byteLength).toBe(0);
 });

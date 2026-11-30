@@ -27,6 +27,6 @@ export interface ModelProvidersService {
 
 declare module '@workspace/runtime' {
   interface Services {
-    modelProviders: ModelProvidersService;
+    hostModelProviders: ModelProvidersService;
   }
 }

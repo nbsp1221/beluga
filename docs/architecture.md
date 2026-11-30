@@ -25,7 +25,7 @@ Beluga는 웹 Client와 Node Host가 각각 플러그인을 조립하는 모노�
 
 [TypeScript 공용 설정](../packages/typescript-config/base.json)은 NodeNext와 브라우저용 Bundler 설정을 나눈다. [Runtime](../packages/runtime/tsconfig.json)도 공용 설정의 `verbatimModuleSyntax`와 `isolatedModules`를 적용한다. 플러그인 활성화는 Cordis 핸들의 시작 작업을 기다린 뒤 의존 서비스의 확정 상태로 확인한다.
 
-기능 계약은 runtime의 `Services` 인터페이스를 확장한다. HTTP 계약은 protocol에, React를 사용하는 목적지·대화 뷰 계약은 그 기능에 둔다. 같은 실행 이름의 기능도 Host의 `trajectory`와 브라우저의 `trajectoryClient`처럼 서로 다른 서비스 타입을 선언한다.
+기능 계약은 runtime의 `Services` 인터페이스를 확장한다. HTTP 계약은 protocol에, React를 사용하는 목적지·대화 뷰 계약은 그 기능에 둔다. 같은 실행 이름의 기능도 Host의 `trajectory`·`hostAgentPresets`·`hostModelProviders`와 브라우저의 `trajectoryClient`·`agentPresets`·`modelProviders`처럼 서로 다른 서비스 키를 선언하며, [경계 검사](../scripts/check-boundaries.mjs)가 `Services` 키 충돌을 자동으로 차단한다.
 
 ## 실행 그래프와 화면 등록
 

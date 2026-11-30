@@ -22,11 +22,13 @@ const browserPackages = new Set(['apps/desktop', 'apps/web', 'packages/client', 
 const hostPackages = new Set(['apps/cli', 'packages/host-plugins', 'packages/host-server']);
 const desktopHostSource = 'apps/desktop/host/';
 const browserFeature = /^packages\/client\/src\/(?:features\/([^/]+)|(workbench))\//;
-const contractFile = /\/contract\.[cm]?[jt]sx?$/;
+const contractFile = /\/contract(?:\.d)?(?:\.[cm]?[jt]sx?)?$/;
 const hostSource = 'packages/host-plugins/src/';
 const hostSharedLayers = new Set(['filesystem', 'process', 'pi', 'agent-capabilities']);
-const hostContractFile = /(?:^|\/)(?:contract|services)\.[cm]?[jt]sx?$/;
-const hostPolicyHelper = /^workspace\/tool-access\.[cm]?[jt]sx?$/;
+const hostContractFile = /(?:^|\/)(?:contract|services)(?:\.d)?(?:\.[cm]?[jt]sx?)?$/;
+const hostPolicyHelper = /^workspace\/tool-access(?:\.d)?(?:\.[cm]?[jt]sx?)?$/;
+const clientTransportPlugin =
+  /^packages\/client\/src\/transport\/plugin(?:\/index)?(?:\.d)?(?:\.[cm]?[jt]sx?)?$/;
 const toolOperations = /^(?:filesystem|process)\//;
 const toolPolicy = /^workspace\/(?:file-mutations\/|tool-access\.)/;
 const piSdk = /^(?:@earendil-works\/pi-[^/]+|typebox)(?:\/|$)/;
@@ -34,6 +36,29 @@ const flue = /^@flue\//;
 
 function workspaceOf(path) {
   return path.split('/').slice(0, 2).join('/');
+}
+
+function resolveExportEntry(entry) {
+  if (typeof entry === 'string') {
+    return entry;
+  }
+  if (!entry || typeof entry !== 'object') {
+    return undefined;
+  }
+  for (const condition of ['default', 'import', 'types']) {
+    if (Object.hasOwn(entry, condition)) {
+      const resolved = resolveExportEntry(entry[condition]);
+      if (resolved) {
+        return resolved;
+      }
+    }
+  }
+  for (const value of Object.values(entry)) {
+    const resolved = resolveExportEntry(value);
+    if (resolved) {
+      return resolved;
+    }
+  }
 }
 
 function exportedTarget(manifest, subpath) {
@@ -100,7 +125,16 @@ function checkImport(source, specifier) {
       if (!entry) {
         return 'Use an exported workspace entry point.';
       }
-      target = typeof entry === 'string' ? posix.join(to, entry) : specifier;
+      const resolved = resolveExportEntry(entry);
+      if (resolved) {
+        let mapped = posix.join(to, resolved);
+        if (from === to && mapped.startsWith(to + '/dist/')) {
+          mapped = to + '/src/' + mapped.slice((to + '/dist/').length);
+        }
+        target = mapped;
+      } else {
+        target = specifier;
+      }
     }
   }
 
@@ -179,8 +213,7 @@ function checkImport(source, specifier) {
   const targetFeature = featureOf(target);
   if (
     sourceFeature &&
-    (target.startsWith('packages/client/src/bootstrap/') ||
-      /^packages\/client\/src\/transport\/plugin\.[cm]?[jt]sx?$/.test(target))
+    (target.startsWith('packages/client/src/bootstrap/') || clientTransportPlugin.test(target))
   ) {
     return 'Browser features cannot import product assembly.';
   }
@@ -226,6 +259,64 @@ export function findBoundaryViolations(source, contents) {
   });
 }
 
+function runtimeServiceKeys(source, contents) {
+  const file = ts.createSourceFile(source, contents, ts.ScriptTarget.Latest);
+  const keys = [];
+
+  function visit(node) {
+    if (
+      ts.isModuleDeclaration(node) &&
+      ts.isStringLiteral(node.name) &&
+      node.name.text === '@workspace/runtime' &&
+      node.body &&
+      ts.isModuleBlock(node.body)
+    ) {
+      for (const statement of node.body.statements) {
+        if (ts.isInterfaceDeclaration(statement) && statement.name.text === 'Services') {
+          for (const member of statement.members) {
+            if (
+              (ts.isPropertySignature(member) || ts.isMethodSignature(member)) &&
+              member.name &&
+              (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
+            ) {
+              keys.push(member.name.text);
+            }
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(file);
+  return keys;
+}
+
+export function findServiceCollisions(files) {
+  const owners = new Map();
+  for (const { source, contents } of files) {
+    const from = workspaceOf(source);
+    if (
+      !(source.startsWith(from + '/src/') || source.startsWith(desktopHostSource)) ||
+      /\.test\.[cm]?[jt]sx?$/.test(source)
+    ) {
+      continue;
+    }
+    for (const key of runtimeServiceKeys(source, contents)) {
+      const sources = owners.get(key) ?? new Set();
+      sources.add(source);
+      owners.set(key, sources);
+    }
+  }
+  return [...owners.entries()].flatMap(([key, sources]) =>
+    sources.size > 1
+      ? [
+          `Duplicate @workspace/runtime Services key "${key}" declared in ${[...sources].join(', ')}. Use distinct service keys across Host and Client.`,
+        ]
+      : [],
+  );
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const sourcePatterns = [
     'host/**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}',
@@ -234,15 +325,19 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     '*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}',
   ];
   const root = import.meta.dirname + '/..';
-  const violations = [...workspaces.keys()].flatMap((workspace) =>
+  const files = [...workspaces.keys()].flatMap((workspace) =>
     globSync(sourcePatterns, {
       cwd: root + '/' + workspace,
       exclude: ['**/node_modules/**'],
-    }).flatMap((path) => {
+    }).map((path) => {
       const source = workspace + '/' + path.replaceAll('\\', '/');
-      return findBoundaryViolations(source, readFileSync(root + '/' + source, 'utf8'));
+      return { source, contents: readFileSync(root + '/' + source, 'utf8') };
     }),
   );
+  const violations = [
+    ...files.flatMap(({ source, contents }) => findBoundaryViolations(source, contents)),
+    ...findServiceCollisions(files),
+  ];
   if (violations.length) {
     console.error(violations.join('\n'));
     process.exitCode = 1;

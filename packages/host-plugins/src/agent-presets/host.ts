@@ -14,7 +14,7 @@ export function createAgentPresetsHost(
   return {
     id: 'agent-presets',
     requires: ['apiRoutes', 'workspaceCatalog', ...capabilityServices],
-    provides: ['agentPresets'],
+    provides: ['hostAgentPresets'],
     setup(context) {
       const apiRoutes = context.get('apiRoutes');
       const catalog = context.get('workspaceCatalog');
@@ -48,7 +48,7 @@ export function createAgentPresetsHost(
         }),
       );
 
-      context.provide('agentPresets', { capabilitiesById, capabilityMetadata });
+      context.provide('hostAgentPresets', { capabilitiesById, capabilityMetadata });
     },
   };
 }

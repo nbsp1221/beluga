@@ -8,6 +8,6 @@ export interface AgentPresetsService {
 
 declare module '@workspace/runtime' {
   interface Services {
-    agentPresets: AgentPresetsService;
+    hostAgentPresets: AgentPresetsService;
   }
 }

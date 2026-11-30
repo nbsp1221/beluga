@@ -1,7 +1,12 @@
 import type { Plugin } from '@workspace/runtime';
 import { AUTH_PATH } from '@workspace/protocol/host';
+import { getPath } from 'hono/utils/url';
 import '../auth/services.js';
 import type { HostRouteRegistration } from './contract.js';
+
+interface RegisteredRoute {
+  readonly route: HostRouteRegistration;
+}
 
 function withNoStore(response: Response) {
   if (response.headers.has('cache-control')) {
@@ -21,33 +26,53 @@ function withNoStore(response: Response) {
   }
 }
 
+async function stripHeadBody(request: Request, response: Response) {
+  if (request.method !== 'HEAD' || response.body === null) {
+    return response;
+  }
+  await response.body.cancel();
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 export const httpHost: Plugin = {
   id: 'http',
   provides: ['http', 'httpRoutes'],
   setup(context) {
-    let routes: readonly HostRouteRegistration[] = [];
+    let entries: readonly RegisteredRoute[] = [];
 
     context.provide('httpRoutes', {
       register(route) {
-        if (routes.some(({ id }) => id === route.id)) {
+        if (entries.some(({ route: existing }) => existing.id === route.id)) {
           throw new Error(`Duplicate HTTP route: ${route.id}`);
         }
-        routes = [...routes, route].toSorted((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        const entry: RegisteredRoute = { route };
+        entries = [...entries, entry].toSorted(
+          (a, b) => (a.route.order ?? 0) - (b.route.order ?? 0),
+        );
+        let active = true;
         return () => {
-          routes = routes.filter((item) => item !== route);
+          if (!active) {
+            return;
+          }
+          active = false;
+          entries = entries.filter((item) => item !== entry);
         };
       },
     });
 
     context.provide('http', {
-      fetch(request) {
-        const { pathname } = new URL(request.url);
-        for (const route of routes) {
+      async fetch(request) {
+        const pathname = getPath(request);
+        for (const { route } of entries) {
           if (route.match(pathname)) {
-            return route.fetch(request);
+            return stripHeadBody(request, await route.fetch(request));
           }
         }
-        return new Response('404 Not Found', { status: 404 });
+        return new Response(request.method === 'HEAD' ? null : '404 Not Found', { status: 404 });
       },
     });
   },
