@@ -203,7 +203,7 @@ type ScopedCandidate =
       kind: 'retained';
       directory: string;
       path: string;
-      bytes: number;
+      bytes: number | undefined;
       cached?: InstructionFile;
     };
 
@@ -213,9 +213,10 @@ function applyScopes(
   maxBytes: number,
   beforeProjectPaths: ReadonlySet<string>,
   unavailableAppliedScopes: ReadonlyMap<string, { path: string; digest?: string; bytes?: number }>,
-): InstructionState {
+): { state: InstructionState; evicted: Set<string> } {
   const files = new Map(state.project.map((file) => [file.directory, file]));
   const omitted = new Set(state.omitted);
+  const evicted = new Set<string>();
   for (const [directory, observation] of observations) {
     if (observation.status === 'unavailable') {
       continue;
@@ -247,8 +248,7 @@ function applyScopes(
           kind: 'retained',
           directory,
           path,
-          // Reserve the full project budget conservatively if an unreadable scope has no known size.
-          bytes: bytes ?? (cachedMatches ? sectionBytes(state, cached) : contentsBudget(maxBytes)),
+          bytes: bytes ?? (cachedMatches ? sectionBytes(state, cached) : undefined),
           cached,
         };
       },
@@ -268,6 +268,11 @@ function applyScopes(
   const nearestFirst = ordered.reverse();
   for (const [index, entry] of nearestFirst.entries()) {
     if (entry.kind === 'retained') {
+      if (entry.bytes === undefined) {
+        // Evict only the unsized unreadable scope without blocking readable broader rules.
+        evicted.add(entry.directory);
+        continue;
+      }
       const available = remaining + (removalBytes.get(entry.path) ?? 0);
       if (entry.bytes <= available) {
         if (entry.cached) {
@@ -304,7 +309,7 @@ function applyScopes(
       break;
     }
   }
-  return { ...state, project: project.reverse(), omitted: [...omitted].sort() };
+  return { state: { ...state, project: project.reverse(), omitted: [...omitted].sort() }, evicted };
 }
 
 export async function refreshInstructions(
@@ -392,7 +397,7 @@ export async function refreshInstructions(
       });
     }
   }
-  const state = applyScopes(
+  const { state, evicted } = applyScopes(
     { ...known, root, global },
     observed,
     maxBytes,
@@ -406,7 +411,7 @@ export async function refreshInstructions(
     const observation = scope === undefined ? globalUpdate : observed.get(scope);
     if (
       observation?.status === 'unavailable' &&
-      (scope === undefined || !state.omitted.includes(scope))
+      (scope === undefined || (!state.omitted.includes(scope) && !evicted.has(scope)))
     ) {
       // Keep what the model can already see unless the budget evicted this scope.
       retainedScopes.add(scope);

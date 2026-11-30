@@ -24,6 +24,7 @@ import { trajectoryModelInputResponseSchema } from '@workspace/protocol/host';
 import * as v from 'valibot';
 import { type TestContext, expect, test, vi } from 'vitest';
 import {
+  appliedInstructionVersions,
   initialInstructions,
   refreshInstructions,
   visibleInstructionVersions,
@@ -633,7 +634,98 @@ test('conservatively evicts an unreadable rule with unknown size when a nested r
   assert(next.changes, 'Expected replacement signal evicting the unsized unreadable parent');
   expect(next.changes.body).toContain('Instructions removed: "AGENTS.md"');
   expect(next.changes.body).toContain('LARGE_CHILD_RULE');
-  expect(next.state.omitted).toContain(projectRoot);
+  expect(next.state.omitted).not.toContain(projectRoot);
+});
+
+test('keeps readable broader instructions when evicting an unsized unreadable nested rule and restores it once readable', async (context) => {
+  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-unsized-nested-'));
+  context.onTestFinished(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
+  const globalDir = join(root, 'global');
+  const projectRoot = join(root, 'project');
+  const nestedDir = join(projectRoot, 'docs');
+  await mkdir(globalDir, { recursive: true });
+  await mkdir(nestedDir, { recursive: true });
+  const parentFile = join(projectRoot, 'AGENTS.md');
+  const childFile = join(nestedDir, 'AGENTS.md');
+  await writeFile(parentFile, 'READABLE_ROOT_RULE');
+  await writeFile(childFile, 'TEMPORARILY_UNREADABLE_NESTED_RULE');
+
+  const files = { realpath, stat, read: readWorkspaceFile };
+  const initial = await refreshInstructions(
+    files,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    initialInstructions,
+    undefined,
+    {},
+    new Map(),
+    { touched: [nestedDir] },
+  );
+  assert(initial.changes, 'Expected initial instruction signal');
+
+  const withoutBytes = v
+    .parse(
+      v.array(
+        v.object({
+          action: v.string(),
+          path: v.string(),
+          digest: v.optional(v.string()),
+        }),
+      ),
+      JSON.parse(initial.changes.attributes.changes),
+    )
+    .map(({ action, path, digest }) => ({ action, path, digest }));
+  const visibleWithoutBytes = visibleInstructionVersions([
+    {
+      content: initial.changes.body,
+      attributes: {
+        ...initial.changes.attributes,
+        changes: JSON.stringify(withoutBytes),
+      },
+    },
+  ]);
+
+  const unreadableChildFiles = {
+    realpath,
+    stat,
+    read(target: { absolutePath: string }, options?: { signal?: AbortSignal }) {
+      if (target.absolutePath === childFile) {
+        throw new Error('Temporary permission failure reading nested instructions');
+      }
+      return readWorkspaceFile(target, options);
+    },
+  };
+  const evicted = await refreshInstructions(
+    unreadableChildFiles,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    { ...initialInstructions, root: projectRoot },
+    undefined,
+    {},
+    visibleWithoutBytes,
+  );
+  assert(evicted.changes, 'Expected removal signal for the unsized unreadable nested rule');
+  expect(evicted.changes.body).toContain('Instructions removed: "docs/AGENTS.md"');
+  expect(evicted.changes.body).not.toContain('Instructions removed: "AGENTS.md"');
+  expect(evicted.state.omitted).toEqual([]);
+
+  const restored = await refreshInstructions(
+    files,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    evicted.state,
+    undefined,
+    {},
+    appliedInstructionVersions(evicted.state),
+    { touched: [nestedDir] },
+  );
+  assert(restored.changes, 'Expected nested rule to be restored once readable again');
+  expect(restored.changes.body).toContain('TEMPORARILY_UNREADABLE_NESTED_RULE');
+  expect(restored.changes.body).not.toContain('Instructions removed: "AGENTS.md"');
 });
 
 test('evicts an unreadable broader instruction when a nested rule fills the size limit', async (context) => {
