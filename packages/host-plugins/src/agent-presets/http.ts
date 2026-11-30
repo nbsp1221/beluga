@@ -8,7 +8,7 @@ import {
   reviseAgentPresetSchema,
 } from '@workspace/protocol/host';
 import { bodyLimit } from 'hono/body-limit';
-import type { createAgentPresetCatalog } from './catalog.js';
+import type { AgentPresetCatalog } from '../workspace/services.js';
 
 export function validPresetCapabilities(ids: string[], capabilities: AgentPresets['capabilities']) {
   return (
@@ -19,7 +19,7 @@ export function validPresetCapabilities(ids: string[], capabilities: AgentPreset
 
 export function mountAgentPresets(
   app: Hono,
-  catalog: ReturnType<typeof createAgentPresetCatalog>,
+  catalog: AgentPresetCatalog,
   capabilities: AgentPresets['capabilities'],
 ) {
   app.on(productRoutes.listPresets.method, productRoutes.listPresets.path, (c) =>

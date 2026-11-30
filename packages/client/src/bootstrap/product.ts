@@ -12,17 +12,18 @@ export function createClientProduct({
   plugins = [],
 }: {
   connected: boolean;
-  data: Plugin;
+  data: Plugin | readonly Plugin[];
   defaultSidebarOpen?: boolean;
   plugins?: readonly Plugin[];
 }) {
+  const dataPlugins = 'id' in data ? [data] : data;
   return createRuntime([
     createWorkbenchPlugin(defaultSidebarOpen),
     createConversationPlugin(connected),
     chatClient,
     createFilesPlugin(connected),
     createTrajectoryPlugin(connected),
-    data,
+    ...dataPlugins,
     ...plugins,
   ]);
 }

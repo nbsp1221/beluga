@@ -1,13 +1,16 @@
 import type { realpath, stat } from 'node:fs/promises';
 import type { AccessMode } from '@workspace/protocol/host';
 import type { read } from '../filesystem/read.js';
-import type { HttpService } from '../http/contract.js';
 import type { createWorkspaceCatalog } from './catalog.js';
+
+export { resolveProjectRoot } from './project-root.js';
 
 export type WorkspaceCatalog = Omit<
   ReturnType<typeof createWorkspaceCatalog>,
   'add' | 'workspaceRootForSession'
 >;
+
+export type AgentPresetCatalog = WorkspaceCatalog['presets'];
 
 export interface WorkspaceToolSessions {
   workspaceRootForSession(id: string): string | undefined;
@@ -27,6 +30,5 @@ declare module '@workspace/runtime' {
     workspaceToolSessions: WorkspaceToolSessions;
     workspaceFiles: WorkspaceFiles;
     sessionExists(id: string): boolean;
-    workspaceHttp: HttpService;
   }
 }

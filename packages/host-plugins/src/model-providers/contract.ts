@@ -1,5 +1,10 @@
 import type { Provider } from '@earendil-works/pi-ai';
-import type { ConnectProvider, ProviderConnection } from '@workspace/protocol/host';
+import type {
+  ConnectProvider,
+  ModelOption,
+  ProviderConnection,
+  RunSettings,
+} from '@workspace/protocol/host';
 
 export interface ModelProviders {
   contextWindow(this: void, providerId: string, modelId: string): number | undefined;
@@ -13,3 +18,15 @@ export interface ModelProviders {
 export type OpenModelProviders = (register: (provider: Provider) => void) => ModelProviders;
 
 export class ProviderConnectionError extends Error {}
+
+export interface ModelProvidersService {
+  availableModels(): Promise<ModelOption[]>;
+  supportsRunSettings(settings: RunSettings): Promise<boolean>;
+  contextWindow(this: void, providerId: string, modelId: string): number | undefined;
+}
+
+declare module '@workspace/runtime' {
+  interface Services {
+    modelProviders: ModelProvidersService;
+  }
+}

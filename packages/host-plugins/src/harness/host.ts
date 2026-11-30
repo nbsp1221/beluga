@@ -1,13 +1,10 @@
 import type { Plugin } from '@workspace/runtime';
-import { init, setProvider, useInitialData, useModel, useTool } from '@flue/runtime';
+import { init, useInitialData, useModel, useTool } from '@flue/runtime';
 import { sqlite, start } from '@flue/runtime/node';
 import { createAgentRouter } from '@flue/runtime/routing';
 import {
   CONVERSATION_PATH,
-  type RunSettings,
   accessModeInputSchema,
-  agentPresetInputSchema,
-  agentSkillsCapabilityId,
   availableAccessModes,
   createSessionSchema,
   productRoutes,
@@ -16,99 +13,44 @@ import {
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import * as v from 'valibot';
-import type { AgentCapability, CapabilityService } from '../agent-capabilities/host.js';
-import type { HttpService } from '../http/contract.js';
-import type { OpenModelProviders } from '../model-providers/contract.js';
+import type { AgentCapability } from '../agent-capabilities/host.js';
+import '../agent-presets/contract.js';
+import '../http/contract.js';
+import type { ModelProvidersService } from '../model-providers/contract.js';
 import type { WorkspaceCatalog, WorkspaceToolSessions } from '../workspace/services.js';
-import { mountAgentPresets, validPresetCapabilities } from '../agent-presets/http.js';
-import { mountProviders } from '../model-providers/http.js';
-import '../auth/services.js';
 import { primaryAgentName } from '../trajectory/contract.js';
 import { allowsTools, workspaceToolAccess } from '../workspace/tool-access.js';
 import { observeConversationActivity } from './activity.js';
-import { mountSkillSuggestions } from './skills-http.js';
+import './contract.js';
 
 const initialData = v.object({ sessionId: v.string() });
 
-declare module '@workspace/runtime' {
-  interface Services {
-    conversationHttp: HttpService & { abortConversations(): Promise<void> };
-  }
-}
-
 export interface HarnessOptions {
   origin: string;
-  openProviders: OpenModelProviders;
   databasePath: string;
-  instructionsDirectory: string;
-  initialAgentPreset?: unknown;
 }
 
-export function createHarnessHost(
-  options: HarnessOptions,
-  capabilityServices: readonly CapabilityService[] = [],
-): Plugin {
+export function createHarnessHost(options: HarnessOptions): Plugin {
   return {
     id: 'harness',
     requires: [
-      'auth',
+      'apiRoutes',
       'workspaceCatalog',
       'workspaceToolSessions',
       'trajectory',
-      ...capabilityServices,
+      'modelProviders',
+      'agentPresets',
     ],
-    provides: ['conversationHttp'],
+    provides: ['harness'],
     async setup(context) {
-      const capabilitiesById = indexCapabilities(
-        capabilityServices.map((service) => context.get(service)),
-      );
-      let closeProviders: (() => void) | undefined;
-      let stopRuntime: (() => Promise<void>) | undefined;
-      context.onDispose(async () => {
-        try {
-          await stopRuntime?.();
-        } finally {
-          closeProviders?.();
-        }
-      });
-
-      const auth = context.get('auth');
+      const apiRoutes = context.get('apiRoutes');
       const catalog = context.get('workspaceCatalog');
+      const trajectory = context.get('trajectory');
+      const providers = context.get('modelProviders');
+      const { capabilitiesById, capabilityMetadata } = context.get('agentPresets');
+
       const activity = observeConversationActivity(catalog);
       context.onDispose(activity.dispose);
-
-      const trajectory = context.get('trajectory');
-
-      const capabilityMetadata = [...capabilitiesById.values()].map(
-        (capability) => capability.metadata,
-      );
-      if (options.initialAgentPreset !== undefined) {
-        catalog.presets.initializeDefault(() => {
-          const definition = agentPresetInputSchema.parse(options.initialAgentPreset);
-          if (!validPresetCapabilities(definition.capabilities, capabilityMetadata)) {
-            throw new Error(
-              'The initial agent preset references invalid or unavailable capabilities.',
-            );
-          }
-          return definition;
-        });
-      }
-
-      const providers = options.openProviders((provider) =>
-        setProvider(trajectory.observeProvider(provider)),
-      );
-      closeProviders = () => providers.close();
-      trajectory.bindModelContext((providerId, modelId) =>
-        providers.contextWindow(providerId, modelId),
-      );
-
-      const availableModels = async () =>
-        (await providers.list()).flatMap((provider) => provider.models);
-
-      const supportsRunSettings = async ({ model, effort }: RunSettings) => {
-        const option = (await availableModels()).find(({ id }) => id === model);
-        return option !== undefined && (effort === 'default' || option.efforts.includes(effort));
-      };
 
       const BelugaPresetAgent = createPresetAgent(
         catalog,
@@ -121,7 +63,7 @@ export function createHarnessHost(
         db: sqlite(options.databasePath),
         providers: [],
       });
-      stopRuntime = () => runtime.stop();
+      context.onDispose(() => runtime.stop());
 
       const presetRouter = new Hono().route(
         CONVERSATION_PATH,
@@ -129,24 +71,7 @@ export function createHarnessHost(
       );
 
       const app = new Hono();
-      app.use('*', async (c, next) => {
-        c.header('Cache-Control', 'no-store');
-        if (!(await auth.authenticate(c.req.raw))) {
-          return c.json({ error: 'Unauthorized' }, 401);
-        }
-        await next();
-      });
-
-      mountAgentPresets(app, catalog.presets, capabilityMetadata);
-      mountProviders(app, providers, catalog);
-
       activity.mountRoutes(app);
-
-      const skills = capabilitiesById.get(agentSkillsCapabilityId);
-      const listSkills = skills && 'useContext' in skills ? skills.listSkills : undefined;
-      if (listSkills) {
-        mountSkillSuggestions(app, catalog, listSkills);
-      }
 
       app.on(
         productRoutes.listConversations.method,
@@ -154,7 +79,7 @@ export function createHarnessHost(
         async (c) =>
           c.json({
             ...catalog.list(),
-            models: await availableModels(),
+            models: await providers.availableModels(),
             defaultModel: catalog.defaultModel(),
           }),
       );
@@ -212,7 +137,7 @@ export function createHarnessHost(
           if (!selected) {
             return c.json({ error: 'Choose a model or set a default in Settings.' }, 409);
           }
-          if (!(await supportsRunSettings(selected))) {
+          if (!(await providers.supportsRunSettings(selected))) {
             return c.json({ error: 'That model or effort is unavailable.' }, 400);
           }
 
@@ -270,7 +195,7 @@ export function createHarnessHost(
         bodyLimit({ maxSize: 2048 }),
         async (c) => {
           const settings = runSettingsSchema.safeParse(await c.req.json().catch(() => null));
-          if (!settings.success || !(await supportsRunSettings(settings.data))) {
+          if (!settings.success || !(await providers.supportsRunSettings(settings.data))) {
             return c.json({ error: 'That model or effort is unavailable.' }, 400);
           }
           if (!catalog.setRunSettings(c.req.param('id'), settings.data)) {
@@ -316,7 +241,7 @@ export function createHarnessHost(
           if (!session) {
             return c.json({ error: 'Unknown session' }, 404);
           }
-          if (!(await supportsRunSettings(session.runSettings))) {
+          if (!(await providers.supportsRunSettings(session.runSettings))) {
             return c.json(
               {
                 error: 'Choose an available model and effort for this conversation.',
@@ -346,8 +271,6 @@ export function createHarnessHost(
         },
       );
 
-      trajectory.mountRoutes(app);
-
       const delegatedRoutes = [productRoutes.readConversation, productRoutes.abortConversation];
       for (const { method, path } of delegatedRoutes) {
         app.on(method, path, (c) => fetchPresetSession(c.req.param('id'), c.req.raw));
@@ -364,8 +287,17 @@ export function createHarnessHost(
         return presetRouter.fetch(request);
       }
 
-      context.provide('conversationHttp', {
-        fetch: app.fetch,
+      context.onDispose(
+        apiRoutes.register({
+          id: 'harness',
+          order: 100,
+          match: (pathname) =>
+            pathname === CONVERSATION_PATH || pathname.startsWith(`${CONVERSATION_PATH}/`),
+          fetch: app.fetch,
+        }),
+      );
+
+      context.provide('harness', {
         async abortConversations() {
           await Promise.all(
             catalog.list().sessions.map(({ id }) => init(BelugaPresetAgent, { id }).abort()),
@@ -397,7 +329,7 @@ function createPresetAgent(
   catalog: Pick<WorkspaceCatalog, 'findSession' | 'sessionPreset' | 'sessionAccessMode'>,
   capabilitiesById: ReadonlyMap<string, AgentCapability>,
   sessions: WorkspaceToolSessions,
-  contextWindow: ReturnType<OpenModelProviders>['contextWindow'],
+  contextWindow: ModelProvidersService['contextWindow'],
 ) {
   function BelugaPresetAgent() {
     const { sessionId } = useInitialData<v.InferOutput<typeof initialData>>();
@@ -484,18 +416,6 @@ async function parseTextMessage(request: Request) {
     uid: 'uid' in value ? value.uid : undefined,
     idempotencyKey: 'idempotencyKey' in value ? value.idempotencyKey : undefined,
   };
-}
-
-function indexCapabilities(capabilities: readonly AgentCapability[]) {
-  const byId = new Map<string, AgentCapability>();
-  for (const capability of capabilities) {
-    const { id } = capability.metadata;
-    if (byId.has(id)) {
-      throw new Error(`Duplicate agent capability: ${id}`);
-    }
-    byId.set(id, capability);
-  }
-  return byId;
 }
 
 function hasAttachments(value: unknown) {

@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-11-28
+last_reviewed: 2026-12-01
 ---
 
 # 현재 아키텍처
@@ -21,7 +21,7 @@ Beluga는 웹 Client와 Node Host가 각각 플러그인을 조립하는 모노�
 - [client](../packages/client/package.json)은 브라우저 플러그인과 연결·샘플 조립을 갖는다. Vite가 TS/TSX 소스를 소비한다.
 - [host-plugins](../packages/host-plugins/package.json)은 Node로 컴파일되는 Host 플러그인과 공급자 어댑터를 갖는다.
 
-앱이 제품 패키지의 공개 진입점에서 플러그인을 골라 조립한다. 브라우저와 Host는 HTTP로 통신하고 제품 패키지는 protocol과 runtime을 사용할 수 있다. Client는 UI를 추가로 사용한다. 공용 패키지는 제품 구현을 참조하지 않는다. 브라우저 기능은 다른 기능 및 Workbench의 공개 계약만 사용하며 조립 모듈이 데이터 구현을 연결한다. 패키지 간 import는 선언된 의존성과 공개 진입점을 사용한다. [경계 검사](../scripts/check-boundaries.mjs)는 앱·패키지의 소스, 테스트, 최상위 설정 파일에서 정적 import, 재수출과 문자열 경로의 동적 import를 검사한다. 계산된 모듈 경로와 CSS는 검사 범위 밖이다.
+앱이 제품 패키지의 공개 진입점에서 플러그인을 골라 조립한다. 브라우저와 Host는 HTTP로 통신하고 제품 패키지는 protocol과 runtime을 사용할 수 있다. Client는 UI를 추가로 사용한다. 공용 패키지는 제품 구현을 참조하지 않는다. 브라우저 기능은 다른 기능 및 Workbench의 공개 계약과 `hostTransport` 계약만 사용하며 조립 모듈이 전송과 초기 카탈로그를 연결한다. Host 플러그인도 서로 `contract`·`services` 계약과 공유 도구 정책 경계만 참조한다. 패키지 간 import는 선언된 의존성과 공개 진입점을 사용한다. [경계 검사](../scripts/check-boundaries.mjs)는 앱·패키지의 소스, 테스트, 최상위 설정 파일에서 정적 import, 재수출과 문자열 경로의 동적 import를 검사한다. 계산된 모듈 경로와 CSS는 검사 범위 밖이다.
 
 [TypeScript 공용 설정](../packages/typescript-config/base.json)은 NodeNext와 브라우저용 Bundler 설정을 나눈다. [Runtime](../packages/runtime/tsconfig.json)도 공용 설정의 `verbatimModuleSyntax`와 `isolatedModules`를 적용한다. 플러그인 활성화는 Cordis 핸들의 시작 작업을 기다린 뒤 의존 서비스의 확정 상태로 확인한다.
 
@@ -29,7 +29,7 @@ Beluga는 웹 Client와 Node Host가 각각 플러그인을 조립하는 모노�
 
 ## 실행 그래프와 화면 등록
 
-[웹 조립](../apps/web/src/product.ts)은 샘플 또는 연결 초기화를 선택하고, 연결 모드에서 Providers와 Agent presets를 추가한다. 웹과 사이트는 [공유 진입점](../packages/client/src/bootstrap/product.ts)에서 Workbench, Conversation, Chat, Files, Trajectory를 조립한다. 연결 조립은 초기 대화 카탈로그와 프리셋을 병렬 조회해 서비스에 나눠 준다. runtime이 서비스 의존성을 정렬하고, 형제 플러그인은 앱이 선언한 순서로 뷰와 설정을 등록한다.
+[웹 조립](../apps/web/src/product.ts)은 샘플 또는 연결 초기화를 선택하고, 연결 모드에서 Providers와 Agent presets를 추가한다. 웹과 사이트는 [공유 진입점](../packages/client/src/bootstrap/product.ts)에서 Workbench, Conversation, Chat, Files, Trajectory를 조립한다. 연결 모드에서는 [전송 플러그인](../packages/client/src/transport/plugin.ts)이 `hostTransport` 수명과 인증 요청을 제공하고, 연결 조립은 초기 대화 카탈로그와 프리셋을 병렬 조회해 서비스에 나눠 준다. 연결 모드의 Trajectory는 `hostTransport`를 직접 소비해 자기 `trajectoryClient`를 제공한다. runtime이 서비스 의존성을 정렬하고, 형제 플러그인은 앱이 선언한 순서로 뷰와 설정을 등록한다.
 
 웹 진입점은 연결 모드에서 로그인 문서에 필요한 코드부터 실행하고, 인증된 앱 진입에서 Workbench와 제품 플러그인을 가져온다. 제품 조립은 실행 모드에 맞는 대화 어댑터만 불러온다. Chat과 Trajectory는 탭을 먼저 등록하고 뷰를 처음 표시할 때 구현을 가져온다. 열린 뷰는 탭을 바꿔도 유지하며, 공통 Composer와 초안은 뷰 로딩 경계 바깥에 둔다. Chat은 답변을 표시할 때 Markdown을, 코드 펜스를 표시할 때 강조 엔진과 지원 언어의 문법을 가져온다.
 
@@ -43,11 +43,11 @@ sidebar는 component와 description을 함께 등록하며 제목은 목적지 l
 
 전역 Settings는 섹션 선택과 표현을 관리하며, 프리셋과 모델 공급자 상태·명령은 각각 해당 기능에 있다. 섹션은 같은 우선순위에서 등록 순서를 따르며, 기능은 필요한 경우 탐색의 우선순위를 등록할 수 있다. 브라우저는 연결 여부를 HTML의 모드 표시로 구분하고, 연결 모드에서 인증 방문 확인 후 제품을 조립한다.
 
-[Host 조립](../packages/host-server/src/product.ts)은 연결 설정이 있을 때 인증, Workspace, Trajectory, 에이전트 기능 플러그인과 Flue 하네스를 추가한다. Workspace는 인증된 폴더 API와 소비자별 계약을 제공한다. 하네스는 세션·프리셋·기본 모델 카탈로그, 도구 플러그인은 세션의 경로·프리셋 기능·권한 조회, Trajectory는 세션 존재 조회를 사용한다. 필요한 서비스가 빠지면 시작을 거부한다. `/api/status`는 Host 가용성만 보고한다.
+[Host 조립](../packages/host-server/src/product.ts)은 [HTTP 라우터 플러그인](../packages/host-plugins/src/http/host.ts)과 상태 라우트를 기본으로 두고, 연결 설정이 있을 때 인증·인증 라우트 래퍼(`apiRoutes`), Workspace, Trajectory, 모델 공급자, 에이전트 기능 플러그인, Agent presets와 Flue 하네스를 추가한다. 각 Host 플러그인은 자기 API 라우트를 `httpRoutes` 또는 `apiRoutes`에 등록하고 종료 시 해제한다. Workspace는 인증된 폴더 API와 소비자별 계약을 제공한다. 하네스는 세션 실행과 대화 API, 도구 플러그인은 세션의 경로·프리셋 기능·권한 조회, Trajectory는 세션 존재 조회를 사용한다. 필요한 서비스가 빠지면 시작을 거부한다. `/api/status`는 Host 가용성만 보고한다.
 
 [카탈로그 모듈](../packages/host-plugins/src/workspace/catalog.ts)이 파일 경로, 현재 스키마 초기화, 세션의 모델·Effort와 기본 모델 저장을 소유한다. Host는 플러그인 수명 동안 연결을 유지한다. 기본값 변경은 새 대화에 적용되며 저장된 세션 설정은 세션의 명령으로 바꾼다.
 
-[모델 공급자 모듈](../packages/host-plugins/src/model-providers/contract.ts)은 공급자 계약과 연결 오류를 정의한다. 공급자 어댑터와 HTTP 라우트가 이 계약을 사용하고 Harness는 공급자 등록 함수와 기본 모델 저장 계약을 연결한다.
+[모델 공급자 플러그인](../packages/host-plugins/src/model-providers/host.ts)은 공급자 연결 수명과 `/api/providers` 라우트를 소유하고 [공급자 계약](../packages/host-plugins/src/model-providers/contract.ts)을 통해 Flue 공급자 등록과 Trajectory 모델 컨텍스트 조회를 연결한다.
 
 두 runtime은 HTTP로 연결한다. Host는 인증 전 대화 경로를 로그인으로 보내고, 대화·카탈로그 API도 인증으로 보호한다. 공개 경로는 로그인 문서와 그에 필요한 빌드 자산, 상태·인증 API로 한정된다. 샘플 개발 서버는 별도 진입점이다.
 
@@ -91,7 +91,7 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 ### 에이전트 프리셋과 실행
 
-**Agent preset(에이전트 프리셋)**은 여러 세션에서 재사용하는 이름, 설명, 지침, 기능 ID 목록이다. Host는 [배포 선언](../packages/host-server/src/initial-agent-preset.json)의 **Standard**를 카탈로그 초기화에서 한 번 등록하고 그 ID를 새 대화의 기본 선택으로 저장한다. 등록과 기본 선택은 한 트랜잭션에 들어간다. [프리셋 카탈로그](../packages/host-plugins/src/agent-presets/catalog.ts)의 SQLite가 이후 정의·버전·기본 선택을 소유한다. 기본 제공 프리셋도 웹과 개발자 도구가 공유하는 [인증 API](development.md#agent-presets-api)로 편집한다. 저장 시 새 버전을 추가하고 기존 버전을 보존한다. 새 초안과 프리셋을 생략한 API 요청은 Host의 기본 선택을 사용한다. 기본 선택이 없으면 프리셋을 지정한다.
+**Agent preset(에이전트 프리셋)**은 여러 세션에서 재사용하는 이름, 설명, 지침, 기능 ID 목록이다. [프리셋 Host 플러그인](../packages/host-plugins/src/agent-presets/host.ts)은 [배포 선언](../packages/host-server/src/initial-agent-preset.json)의 **Standard**를 카탈로그 초기화에서 한 번 등록하고 그 ID를 새 대화의 기본 선택으로 저장한다. 등록과 기본 선택은 한 트랜잭션에 들어간다. [프리셋 카탈로그](../packages/host-plugins/src/workspace/preset-catalog.ts)의 SQLite가 이후 정의·버전·기본 선택을 소유한다. 기본 제공 프리셋도 웹과 개발자 도구가 공유하는 [인증 API](development.md#agent-presets-api)로 편집한다. 저장 시 새 버전을 추가하고 기존 버전을 보존한다. 새 초안과 프리셋을 생략한 API 요청은 Host의 기본 선택을 사용한다. 기본 선택이 없으면 프리셋을 지정한다.
 
 **세션**은 프리셋 ID·버전과 워크스페이스를 연결한다. 첫 전송 또는 API 생성에서 버전을 고정하고 재시작 후에도 그 버전을 사용한다. **에이전트**는 이 세션에서 실행되는 Flue 인스턴스다. 모델·Effort는 프리셋과 별개인 세션 설정이다. Host가 제공하는 모델과 Pi 카탈로그가 보고한 Effort로 제한한다. 새 대화는 첫 전송에서 저장하고, 진행 중인 대화는 `PUT /api/conversations/:id/run-settings`로 변경해 다음 전송부터 반영한다. [Flue의 제출 단위 설정](https://flueframework.com/docs/guide/models/)을 사용한다.
 
@@ -111,7 +111,7 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 Flue 관찰의 미완료 사용자 제출은 실행 중 상태로 투영한다. 첫 텍스트가 보이면 대기 표시를 없애고, 중단 버튼은 제출 종료까지 유지한다. [Flue의 중단 API](https://flueframework.com/docs/reference/agent-api/)는 인증된 세션 라우트를 통해 현재 실행과 그 대화의 대기열을 중단한다. 제출 종료는 Flue가 기록한 결과로 확인한다. Host는 인증과 Flue 제출에 동일한 외부 origin을 전달한다. Flue가 반환하는 스트림 주소는 프록시 내부 연결과 무관하게 이 origin을 사용한다.
 
-Host의 [Trajectory 플러그인](../packages/host-plugins/src/trajectory/host.ts)은 Flue가 시작 중 미완료 제출을 정리하기 전에 관찰을 등록한다. 종료 시 Harness의 Flue runtime을 먼저 멈추고 관찰을 해제한 뒤 DB를 닫는다. Trajectory는 [Flue 관찰 어댑터](../packages/host-plugins/src/trajectory/flue-recorder.ts)에서 공개 실행 이벤트를 정규화하고, [Beluga SQLite 기록](../packages/host-plugins/src/trajectory/store.ts)에 전송·모델 요청·도구 호출을 보관한다. Trajectory가 이력·모델 입력·사용량 [라우트](../packages/host-plugins/src/trajectory/http.ts)를 소유하고 Harness는 인증 미들웨어 뒤, Flue 요청 위임 앞에 등록한다. 화면은 [HTTP 계약](../packages/protocol/src/host.ts)으로 기록을 읽는다. 새 실행부터 기록하고 예전 Flue 이력을 Trajectory로 변환하지 않는다. 제출 결과와 개별 도구 결과를 분리한다. 관찰 가능한 첫 출력의 시간은 공급자의 내부 첫 토큰 시각과 구분한다.
+Host의 [Trajectory 플러그인](../packages/host-plugins/src/trajectory/host.ts)은 Flue가 시작 중 미완료 제출을 정리하기 전에 관찰을 등록한다. 종료 시 Harness의 Flue runtime을 먼저 멈추고 관찰을 해제한 뒤 DB를 닫는다. Trajectory는 [Flue 관찰 어댑터](../packages/host-plugins/src/trajectory/flue-recorder.ts)에서 공개 실행 이벤트를 정규화하고, [Beluga SQLite 기록](../packages/host-plugins/src/trajectory/store.ts)에 전송·모델 요청·도구 호출을 보관한다. Trajectory가 이력·모델 입력·사용량 [라우트](../packages/host-plugins/src/trajectory/http.ts)를 소유하고 `apiRoutes`에 Harness의 대화 위임 라우트보다 먼저 매칭되도록 등록한다. 화면은 [HTTP 계약](../packages/protocol/src/host.ts)으로 기록을 읽는다. 새 실행부터 기록하고 예전 Flue 이력을 Trajectory로 변환하지 않는다. 제출 결과와 개별 도구 결과를 분리한다. 관찰 가능한 첫 출력의 시간은 공급자의 내부 첫 토큰 시각과 구분한다.
 
 이력은 최신 50턴을 반환하며, 커서로 이전 페이지를 가져온다. 브라우저는 요청을 시작한 목록에만 이전 페이지를 붙인다. 검색은 Host에서 대화 전체를 대상으로 실행하고 원래 턴·모델 요청 번호를 유지한다. 검색어는 공통 HTTP 계약으로 검증하며, 길이 제한을 넘으면 입력을 유지하고 조회를 중지한다. 타임라인은 불러온 기록만 사용한다. 모델 입력 전문은 개별 요청을 검사할 때 별도로 조회한다. 이력과 사용량이 같으면 Host는 ETag 조건부 요청에 본문 없이 응답한다. 모델 변경은 해당 세션의 사용량만 무효화한다.
 

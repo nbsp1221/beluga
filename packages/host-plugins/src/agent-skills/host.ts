@@ -10,12 +10,16 @@ import {
   useTool,
 } from '@flue/runtime';
 import {
+  AGENT_SKILLS_PATH,
   agentSkillsCapabilityId,
   explicitSkillNames,
   skillInvocationSignal,
 } from '@workspace/protocol/host';
+import { Hono } from 'hono';
 import * as v from 'valibot';
 import type { AgentCapability, AgentCapabilityPlugin } from '../agent-capabilities/host.js';
+import '../http/contract.js';
+import '../workspace/services.js';
 import {
   SkillLoadError,
   type SkillSource,
@@ -23,6 +27,7 @@ import {
   loadSkill,
   selectionId,
 } from './discovery.js';
+import { mountSkillSuggestions } from './http.js';
 import { skillCatalog } from './prompt.js';
 
 declare module '@workspace/runtime' {
@@ -41,33 +46,47 @@ export function agentSkillsCapability(
     service: 'agentSkills',
     plugin: {
       id: agentSkillsCapabilityId,
-      requires: ['workspaceToolSessions'],
+      requires: ['apiRoutes', 'workspaceCatalog', 'workspaceToolSessions'],
       provides: ['agentSkills'],
       setup(context) {
+        const apiRoutes = context.get('apiRoutes');
+        const catalog = context.get('workspaceCatalog');
         const sessions = context.get('workspaceToolSessions');
+
+        async function listSkills(cwd: string | undefined, signal?: AbortSignal) {
+          const { sources, incomplete } = await discoverSkills(cwd, signal);
+          return {
+            incomplete,
+            items: sources
+              .filter(({ userInvocable }) => userInvocable)
+              .map((source) => ({
+                id: selectionId(source),
+                name: source.name,
+                description: source.description,
+                userOnly: !source.modelInvocable,
+              })),
+          };
+        }
+
+        const app = new Hono();
+        mountSkillSuggestions(app, catalog, listSkills);
+        context.onDispose(
+          apiRoutes.register({
+            id: 'agent-skills',
+            match: (pathname) => pathname === AGENT_SKILLS_PATH,
+            fetch: app.fetch,
+          }),
+        );
+
         context.provide('agentSkills', {
           metadata: {
             id: agentSkillsCapabilityId,
             name: 'Agent skills',
             description: 'Discover and load reusable instructions from SKILL.md files.',
           },
-          async listSkills(cwd, signal) {
-            const { sources, incomplete } = await discoverSkills(cwd, signal);
-            return {
-              incomplete,
-              items: sources
-                .filter(({ userInvocable }) => userInvocable)
-                .map((source) => ({
-                  id: selectionId(source),
-                  name: source.name,
-                  description: source.description,
-                  userOnly: !source.modelInvocable,
-                })),
-            };
-          },
           useContext(cwd, sessionId, contextWindow) {
             const delivery = useDelivery();
-            const [{ catalog }, setState] = usePersistentState('agent-skills', {
+            const [{ catalog: promptCatalog }, setState] = usePersistentState('agent-skills', {
               catalog: skillCatalog([], contextWindow),
             });
 
@@ -133,7 +152,7 @@ export function agentSkillsCapability(
               },
             );
 
-            const catalogs = catalog.text ? [catalog.text] : [];
+            const catalogs = promptCatalog.text ? [promptCatalog.text] : [];
             catalogs.forEach(useInstruction);
             useTool(
               defineTool({

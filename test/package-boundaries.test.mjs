@@ -42,6 +42,11 @@ describe('workspace import boundaries', () => {
       'product assembly',
     ],
     [
+      'packages/client/src/features/trajectory/example.ts',
+      "import '../../transport/plugin.js';",
+      'product assembly',
+    ],
+    [
       'packages/client/src/features/chat/example.ts',
       "export * from '../trajectory/view.js';",
       'browser feature’s contract',
@@ -49,7 +54,22 @@ describe('workspace import boundaries', () => {
     [
       'packages/host-plugins/src/harness/example.ts',
       "import '../trajectory/store.js';",
-      'Trajectory service contract',
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/harness/example.ts',
+      "import '../model-providers/http.js';",
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/trajectory/example.ts',
+      "import '../workspace/catalog.js';",
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/files/host.ts',
+      "import '../harness/host.js';",
+      'Host plugin’s contract or services entry point',
     ],
     [
       'apps/web/src/example.ts',
@@ -105,6 +125,9 @@ describe('workspace import boundaries', () => {
       "import type { Session } from '../conversation/contract.js';",
     ],
     ['packages/host-plugins/src/harness/host.ts', "import '../trajectory/contract.js';"],
+    ['packages/host-plugins/src/harness/host.ts', "import '../model-providers/contract.js';"],
+    ['packages/host-plugins/src/agent-presets/host.ts', "import '../workspace/services.js';"],
+    ['packages/client/src/features/trajectory/plugin.tsx', "import '../../transport/contract.js';"],
     ['packages/host-plugins/src/pi/grep.ts', "import type { Grep } from '../filesystem/grep.js';"],
     [
       'packages/host-plugins/src/agent-capabilities/file/search/host.ts',

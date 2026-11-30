@@ -6,7 +6,7 @@ import { skillLoadFailureType, skillNameSchema } from '@workspace/protocol/host'
 import * as v from 'valibot';
 import { FileReadError, read } from '../filesystem/read.js';
 import { loadPi } from '../pi/tool.js';
-import { resolveProjectRoot } from '../workspace/project-root.js';
+import { resolveProjectRoot } from '../workspace/services.js';
 
 const maxCandidates = 2000;
 const maxCachedHeaders = maxCandidates * 2;

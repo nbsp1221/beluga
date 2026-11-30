@@ -24,6 +24,9 @@ const desktopHostSource = 'apps/desktop/host/';
 const browserFeature = /^packages\/client\/src\/(?:features\/([^/]+)|(workbench))\//;
 const contractFile = /\/contract\.[cm]?[jt]sx?$/;
 const hostSource = 'packages/host-plugins/src/';
+const hostSharedLayers = new Set(['filesystem', 'process', 'pi', 'agent-capabilities']);
+const hostContractFile = /(?:^|\/)(?:contract|services)\.[cm]?[jt]sx?$/;
+const hostPolicyHelper = /^workspace\/tool-access\.[cm]?[jt]sx?$/;
 const toolOperations = /^(?:filesystem|process)\//;
 const toolPolicy = /^workspace\/(?:file-mutations\/|tool-access\.)/;
 const piSdk = /^(?:@earendil-works\/pi-[^/]+|typebox)(?:\/|$)/;
@@ -158,11 +161,27 @@ function checkImport(source, specifier) {
     if (module.startsWith('agent-capabilities/') && piSdk.test(specifier)) {
       return 'Agent registration must use the Pi adapter instead of importing the Pi SDK.';
     }
+    if (dependency) {
+      const sourceDomain = module.split('/')[0];
+      const targetDomain = dependency.split('/')[0];
+      if (
+        sourceDomain !== targetDomain &&
+        !hostSharedLayers.has(targetDomain) &&
+        !hostContractFile.test(dependency) &&
+        !hostPolicyHelper.test(dependency)
+      ) {
+        return 'Use the other Host plugin’s contract or services entry point.';
+      }
+    }
   }
 
   const sourceFeature = featureOf(source);
   const targetFeature = featureOf(target);
-  if (sourceFeature && target.startsWith('packages/client/src/bootstrap/')) {
+  if (
+    sourceFeature &&
+    (target.startsWith('packages/client/src/bootstrap/') ||
+      /^packages\/client\/src\/transport\/plugin\.[cm]?[jt]sx?$/.test(target))
+  ) {
     return 'Browser features cannot import product assembly.';
   }
   if (
@@ -172,13 +191,6 @@ function checkImport(source, specifier) {
     !contractFile.test(target)
   ) {
     return 'Use the other browser feature’s contract.';
-  }
-  if (
-    source.startsWith('packages/host-plugins/src/harness/') &&
-    target.startsWith('packages/host-plugins/src/trajectory/') &&
-    !contractFile.test(target)
-  ) {
-    return 'Harness must consume the Trajectory service contract.';
   }
 }
 

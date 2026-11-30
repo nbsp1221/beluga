@@ -1,32 +1,23 @@
 import type { Plugin } from '@workspace/runtime';
 import { AGENT_PRESETS_PATH, agentPresetsSchema } from '@workspace/protocol/host';
-import { protectedFetch } from '../auth/session.js';
 import { createConnectedAgentPresets } from '../features/agent-presets/data/connected.js';
 import {
   createConnectedConversation,
   loadConversationCatalog,
 } from '../features/conversation/data/connected.js';
 import { createConnectedModelProviders } from '../features/model-providers/data/connected.js';
-import { createConnectedTrajectory } from '../features/trajectory/data/connected.js';
 import { createConnectedWorkspaces } from '../features/workspaces/data/connected.js';
-import { createHostRequest } from '../transport/host-http.js';
+import '../transport/contract.js';
+import { type HostTransportOptions, createHostTransport } from '../transport/plugin.js';
 
-export function createConnectedData({
-  fetchHost = protectedFetch,
-  prefix,
-  workspaceStorageKey,
-}: {
-  fetchHost?: typeof fetch;
-  prefix?: string;
-  workspaceStorageKey?: string;
-} = {}): Plugin {
+export function createConnectedData(): Plugin {
   return {
     id: 'connected-data',
-    provides: ['conversation', 'workspaces', 'agentPresets', 'modelProviders', 'trajectoryClient'],
+    requires: ['hostTransport'],
+    provides: ['conversation', 'workspaces', 'agentPresets', 'modelProviders'],
     async setup(context) {
-      const lifetime = new AbortController();
-      context.onDispose(() => lifetime.abort());
-      const request = createHostRequest(lifetime.signal, fetchHost);
+      const { signal, fetchHost, request, prefix, workspaceStorageKey } =
+        context.get('hostTransport');
 
       const [catalog, presets] = await Promise.all([
         loadConversationCatalog(request),
@@ -43,11 +34,10 @@ export function createConnectedData({
       context.provide('workspaces', workspaces);
       context.provide('agentPresets', agentPresets);
       context.provide('modelProviders', modelProviders);
-      context.provide('trajectoryClient', createConnectedTrajectory(lifetime.signal, fetchHost));
       context.provide(
         'conversation',
         createConnectedConversation({
-          signal: lifetime.signal,
+          signal,
           request,
           fetchHost,
           prefix,
@@ -60,4 +50,8 @@ export function createConnectedData({
       );
     },
   };
+}
+
+export function createConnectedPlugins(options: HostTransportOptions = {}): Plugin[] {
+  return [createHostTransport(options), createConnectedData()];
 }

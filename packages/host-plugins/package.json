@@ -63,9 +63,25 @@
       "types": "./dist/model-providers/adapter.d.ts",
       "default": "./dist/model-providers/adapter.js"
     },
+    "./model-providers/contract": {
+      "types": "./dist/model-providers/contract.d.ts",
+      "default": "./dist/model-providers/contract.js"
+    },
+    "./model-providers/host": {
+      "types": "./dist/model-providers/host.d.ts",
+      "default": "./dist/model-providers/host.js"
+    },
+    "./agent-presets/host": {
+      "types": "./dist/agent-presets/host.d.ts",
+      "default": "./dist/agent-presets/host.js"
+    },
     "./http": {
       "types": "./dist/http/contract.d.ts",
       "default": "./dist/http/contract.js"
+    },
+    "./http/host": {
+      "types": "./dist/http/host.d.ts",
+      "default": "./dist/http/host.js"
     }
   },
   "scripts": {

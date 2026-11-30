@@ -20,10 +20,13 @@ import { fileSearchCapability } from '../../src/agent-capabilities/file/search/h
 import { fileWriteCapability } from '../../src/agent-capabilities/file/write/host.js';
 import { shellExecCapability } from '../../src/agent-capabilities/shell/host.js';
 import { agentInstructionsCapability } from '../../src/agent-instructions/host.js';
+import { createAgentPresetsHost } from '../../src/agent-presets/host.js';
 import { agentSkillsCapability } from '../../src/agent-skills/host.js';
 import { createAccessCodeVerifier } from '../../src/auth/access-code.js';
 import { createAccessCodeAuth } from '../../src/auth/host.js';
 import { createHarnessHost } from '../../src/harness/host.js';
+import { authenticatedHttpHost, httpHost } from '../../src/http/host.js';
+import { createModelProvidersHost } from '../../src/model-providers/host.js';
 import { createTrajectoryHost } from '../../src/trajectory/host.js';
 import { workspaceFileAccessPolicy } from '../../src/workspace/file-mutations/host.js';
 import { createWorkspaceHost } from '../../src/workspace/host.js';
@@ -85,39 +88,33 @@ export async function setupHarness(
       agentSkillsCapability(root, join(root, 'home')),
     ];
     return createRuntime([
+      httpHost,
+      authenticatedHttpHost,
       createTrajectoryHost(`${databasePath}.trajectory`),
-      createHarnessHost(
-        {
-          origin,
-          openProviders(register) {
-            const provider = makeProvider(observed, beforeToolCall);
-            register(provider);
-            return {
-              contextWindow: (_, id) =>
-                provider.getModels().find((model) => model.id === id)?.contextWindow,
-              list: () =>
-                Promise.resolve([
-                  {
-                    id: 'test-read',
-                    name: 'Fixture',
-                    kind: 'openai-compatible',
-                    status: 'connected',
-                    models,
-                  },
-                ]),
-              connect: () => Promise.reject(new Error('Unexpected fixture provider connection')),
-              setCodexConnected: () =>
-                Promise.reject(new Error('Unexpected fixture Codex connection')),
-              disconnect: () =>
-                Promise.reject(new Error('Unexpected fixture provider disconnection')),
-              close() {},
-            };
-          },
-          databasePath,
-          instructionsDirectory: root,
-        },
-        registered.map(({ service }) => service),
-      ),
+      createModelProvidersHost((register) => {
+        const provider = makeProvider(observed, beforeToolCall);
+        register(provider);
+        return {
+          contextWindow: (_, id) =>
+            provider.getModels().find((model) => model.id === id)?.contextWindow,
+          list: () =>
+            Promise.resolve([
+              {
+                id: 'test-read',
+                name: 'Fixture',
+                kind: 'openai-compatible',
+                status: 'connected',
+                models,
+              },
+            ]),
+          connect: () => Promise.reject(new Error('Unexpected fixture provider connection')),
+          setCodexConnected: () => Promise.reject(new Error('Unexpected fixture Codex connection')),
+          disconnect: () => Promise.reject(new Error('Unexpected fixture provider disconnection')),
+          close() {},
+        };
+      }),
+      createAgentPresetsHost(registered.map(({ service }) => service)),
+      createHarnessHost({ origin, databasePath }),
       ...registered.map(({ plugin }) => plugin),
       workspaceFileAccessPolicy,
       createWorkspaceHost(`${databasePath}.catalog`),
@@ -138,18 +135,7 @@ export async function setupHarness(
     if (cookie) {
       request.headers.set('cookie', cookie);
     }
-    const route = new URL(request.url).pathname;
-    const authHttp = runtime.get('auth').http;
-    assert(authHttp);
-
-    if (route.startsWith('/api/auth/')) {
-      return authHttp.fetch(request);
-    }
-    if (route === '/api/workspaces') {
-      return runtime.get('workspaceHttp').fetch(request);
-    }
-
-    return runtime.get('conversationHttp').fetch(request);
+    return runtime.get('http').fetch(request);
   }
 
   const post = (path: string, data: unknown) =>
