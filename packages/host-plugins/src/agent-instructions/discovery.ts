@@ -40,7 +40,10 @@ type ScopeObservation =
   | { status: 'present'; file: InstructionFile }
   | { status: 'absent' | 'unavailable' };
 
-export type AppliedInstructionRecord = string | null | { digest: string | null; bytes?: number };
+export interface AppliedInstructionRecord {
+  digest: string | null;
+  bytes?: number;
+}
 
 /** Saved discovery state for the next scan, including scopes hidden by compaction. */
 export interface InstructionState {
@@ -244,7 +247,8 @@ function applyScopes(
           kind: 'retained',
           directory,
           path,
-          bytes: bytes ?? (cachedMatches ? sectionBytes(state, cached) : 0),
+          // Reserve the full project budget conservatively if an unreadable scope has no known size.
+          bytes: bytes ?? (cachedMatches ? sectionBytes(state, cached) : contentsBudget(maxBytes)),
           cached,
         };
       },
@@ -597,52 +601,13 @@ export function instructionVersions(state: InstructionState): InstructionVersion
 export function appliedInstructionVersions(state: InstructionState): InstructionVersions {
   if (state.applied) {
     return new Map(
-      Object.entries(state.applied).map(([path, entry]) =>
-        typeof entry === 'string' || entry === null
-          ? [path, { digest: entry ?? undefined }]
-          : [path, { digest: entry.digest ?? undefined, bytes: entry.bytes }],
-      ),
+      Object.entries(state.applied).map(([path, { digest, bytes }]) => [
+        path,
+        { digest: digest ?? undefined, bytes },
+      ]),
     );
   }
   return instructionVersions(state);
-}
-
-function signalSectionBytes(content: string, path: string, digest: string | undefined) {
-  if (!digest) {
-    return undefined;
-  }
-  const heading = `### ${JSON.stringify(path)}`;
-  const boundaryPattern = /\n\n(?:Updated instructions\n### "|### "|Instructions removed: ")/g;
-  const starts: number[] = [];
-  for (let offset = 0; ;) {
-    const found = content.indexOf(heading, offset);
-    if (found < 0) {
-      break;
-    }
-    const atStart =
-      found === 0 ||
-      content.startsWith('\n\n', found - 2) ||
-      content.startsWith(`\n\n${updateNotice}`, found - 2 - updateNotice.length);
-    if (atStart) {
-      starts.push(found);
-    }
-    offset = found + heading.length;
-  }
-  for (const start of starts) {
-    boundaryPattern.lastIndex = start + heading.length;
-    const ends: number[] = [];
-    for (let match = boundaryPattern.exec(content); match; match = boundaryPattern.exec(content)) {
-      ends.push(match.index);
-    }
-    ends.push(content.length);
-    for (const end of ends) {
-      const candidate = content.slice(start, end);
-      if (createHash('sha256').update(candidate).digest('hex') === digest) {
-        return sectionBudgetBytes(candidate);
-      }
-    }
-  }
-  return undefined;
 }
 
 export function visibleInstructionVersions(
@@ -671,10 +636,7 @@ export function visibleInstructionVersions(
       if (action === 'remove') {
         versions.delete(path);
       } else {
-        versions.set(path, {
-          digest,
-          bytes: bytes ?? signalSectionBytes(content, path, digest),
-        });
+        versions.set(path, { digest, bytes });
       }
     }
   }

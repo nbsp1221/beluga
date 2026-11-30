@@ -559,8 +559,8 @@ test('retains a short recovered unreadable instruction even when its cached body
   expect(next.state.omitted).not.toContain(projectRoot);
 });
 
-test('budgets a legacy signal containing a quoted markdown heading using its digest-verified size', async (context) => {
-  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-legacy-heading-'));
+test('conservatively evicts an unreadable rule with unknown size when a nested rule is added', async (context) => {
+  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-unknown-size-'));
   context.onTestFinished(() => rm(temp, { recursive: true, force: true }));
   const root = await realpath(temp);
   const globalDir = join(root, 'global');
@@ -570,7 +570,7 @@ test('budgets a legacy signal containing a quoted markdown heading using its dig
   await mkdir(nestedDir, { recursive: true });
   const parentFile = join(projectRoot, 'AGENTS.md');
   const childFile = join(nestedDir, 'AGENTS.md');
-  await writeFile(parentFile, `Intro\n\n### "Do this first" checklist\n\n${'p'.repeat(40_000)}`);
+  await writeFile(parentFile, `PARENT_RULE\n${'p'.repeat(40_000)}`);
 
   const files = { realpath, stat, read: readWorkspaceFile };
   const initial = await refreshInstructions(
@@ -585,8 +585,7 @@ test('budgets a legacy signal containing a quoted markdown heading using its dig
   );
   assert(initial.changes, 'Expected initial parent instruction signal');
 
-  // Strip bytes from the signal attributes to simulate a pre-upgrade persisted signal.
-  const legacyChanges = v
+  const withoutBytes = v
     .parse(
       v.array(
         v.object({
@@ -598,12 +597,12 @@ test('budgets a legacy signal containing a quoted markdown heading using its dig
       JSON.parse(initial.changes.attributes.changes),
     )
     .map(({ action, path, digest }) => ({ action, path, digest }));
-  const legacyVisible = visibleInstructionVersions([
+  const visibleWithoutBytes = visibleInstructionVersions([
     {
       content: initial.changes.body,
       attributes: {
         ...initial.changes.attributes,
-        changes: JSON.stringify(legacyChanges),
+        changes: JSON.stringify(withoutBytes),
       },
     },
   ]);
@@ -627,11 +626,11 @@ test('budgets a legacy signal containing a quoted markdown heading using its dig
     { ...initialInstructions, root: projectRoot },
     undefined,
     {},
-    legacyVisible,
+    visibleWithoutBytes,
     { touched: [nestedDir] },
   );
 
-  assert(next.changes, 'Expected replacement signal evicting the oversized legacy parent');
+  assert(next.changes, 'Expected replacement signal evicting the unsized unreadable parent');
   expect(next.changes.body).toContain('Instructions removed: "AGENTS.md"');
   expect(next.changes.body).toContain('LARGE_CHILD_RULE');
   expect(next.state.omitted).toContain(projectRoot);
