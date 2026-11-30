@@ -559,6 +559,84 @@ test('retains a short recovered unreadable instruction even when its cached body
   expect(next.state.omitted).not.toContain(projectRoot);
 });
 
+test('budgets a legacy signal containing a quoted markdown heading using its digest-verified size', async (context) => {
+  const temp = await mkdtemp(join(tmpdir(), 'beluga-instruction-legacy-heading-'));
+  context.onTestFinished(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
+  const globalDir = join(root, 'global');
+  const projectRoot = join(root, 'project');
+  const nestedDir = join(projectRoot, 'docs');
+  await mkdir(globalDir, { recursive: true });
+  await mkdir(nestedDir, { recursive: true });
+  const parentFile = join(projectRoot, 'AGENTS.md');
+  const childFile = join(nestedDir, 'AGENTS.md');
+  await writeFile(parentFile, `Intro\n\n### "Do this first" checklist\n\n${'p'.repeat(40_000)}`);
+
+  const files = { realpath, stat, read: readWorkspaceFile };
+  const initial = await refreshInstructions(
+    files,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    initialInstructions,
+    undefined,
+    {},
+    new Map(),
+  );
+  assert(initial.changes, 'Expected initial parent instruction signal');
+
+  // Strip bytes from the signal attributes to simulate a pre-upgrade persisted signal.
+  const legacyChanges = v
+    .parse(
+      v.array(
+        v.object({
+          action: v.string(),
+          path: v.string(),
+          digest: v.optional(v.string()),
+        }),
+      ),
+      JSON.parse(initial.changes.attributes.changes),
+    )
+    .map(({ action, path, digest }) => ({ action, path, digest }));
+  const legacyVisible = visibleInstructionVersions([
+    {
+      content: initial.changes.body,
+      attributes: {
+        ...initial.changes.attributes,
+        changes: JSON.stringify(legacyChanges),
+      },
+    },
+  ]);
+
+  await writeFile(childFile, `LARGE_CHILD_RULE\n${'c'.repeat(40_000)}`);
+  const unreadableFiles = {
+    realpath,
+    stat,
+    read(target: { absolutePath: string }, options?: { signal?: AbortSignal }) {
+      if (target.absolutePath === parentFile) {
+        throw new Error('Temporary permission failure reading parent instructions');
+      }
+      return readWorkspaceFile(target, options);
+    },
+  };
+  const next = await refreshInstructions(
+    unreadableFiles,
+    globalDir,
+    projectRoot,
+    projectRoot,
+    { ...initialInstructions, root: projectRoot },
+    undefined,
+    {},
+    legacyVisible,
+    { touched: [nestedDir] },
+  );
+
+  assert(next.changes, 'Expected replacement signal evicting the oversized legacy parent');
+  expect(next.changes.body).toContain('Instructions removed: "AGENTS.md"');
+  expect(next.changes.body).toContain('LARGE_CHILD_RULE');
+  expect(next.state.omitted).toContain(projectRoot);
+});
+
 test('evicts an unreadable broader instruction when a nested rule fills the size limit', async (context) => {
   const harness = await setupHarness(context, allCapabilities);
   const rootRule = join(harness.project, 'AGENTS.md');

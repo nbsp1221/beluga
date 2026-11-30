@@ -253,6 +253,60 @@ test('preserves model catalog when observing a frozen model provider', async (co
   });
 });
 
+test('does not evaluate lazy provider stream getters during registration', async (context) => {
+  let initialized = false;
+  const harness = await setupHarness(context, [], undefined, (observed, beforeToolCall) => {
+    const base = fixtureProvider(observed, beforeToolCall);
+    const apiKey = base.auth.apiKey;
+    if (!apiKey) {
+      throw new Error('Expected fixture credential resolver');
+    }
+    const lazyProvider: Provider = {
+      id: base.id,
+      name: base.name,
+      auth: {
+        apiKey: {
+          ...apiKey,
+          async resolve(input) {
+            initialized = true;
+            return apiKey.resolve(input);
+          },
+        },
+      },
+      getModels: () => base.getModels(),
+      get stream() {
+        if (!initialized) {
+          throw new Error('stream transport not initialized');
+        }
+        return base.stream.bind(base);
+      },
+      get streamSimple() {
+        if (!initialized) {
+          throw new Error('stream transport not initialized');
+        }
+        return base.streamSimple.bind(base);
+      },
+    };
+    return lazyProvider;
+  });
+  expect(initialized).toBe(false);
+  const workspace = await harness.prepareWorkspace();
+  const preset = await harness.createPreset([]);
+  const { id } = await harness.create(workspace.id, preset.id);
+
+  await harness.turn(id, 'Say hello from lazy provider');
+  expect(initialized).toBe(true);
+  expect(harness.observed).toHaveLength(1);
+  const [turn] = await readTrajectory(
+    harness.fetch(`${origin}/api/conversations/${id}/trajectory`),
+  );
+  expect(turn.records.at(-1)).toMatchObject({
+    kind: 'assistant',
+    inputAvailable: true,
+    status: 'completed',
+  });
+});
+
 test('measures first-output timing from stream entry across turn_start and authentication delays', async (context) => {
   let reportDelta!: () => void;
   const deltaObserved = new Promise<void>((resolve) => {

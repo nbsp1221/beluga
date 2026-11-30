@@ -294,36 +294,58 @@ export function observeFlueTrajectory(store: TrajectoryStore, options: Observati
 
       const { apiKey } = provider.auth;
       const auth = apiKey
-        ? delegate(provider.auth, {
-            apiKey: delegate(apiKey, {
-              resolve(input) {
-                // Pi enters the credential resolver after Flue allows execution.
-                onConfirm(input.signal);
-                return apiKey.resolve(input);
+        ? delegate({}, provider.auth, {
+            apiKey: delegate(
+              {
+                name: '',
+                resolve: (input) => apiKey.resolve(input),
               },
-            }),
+              apiKey,
+              {
+                resolve(input) {
+                  // Pi enters the credential resolver after Flue allows execution.
+                  onConfirm(input.signal);
+                  return apiKey.resolve(input);
+                },
+              },
+            ),
           })
         : provider.auth;
-      return delegate(provider, {
-        auth,
-        stream(model, context, options) {
-          onConfirm(options?.signal);
-          onStreamStart(options?.signal);
-          return provider.stream(model, context, options);
+      return delegate(
+        {
+          id: '',
+          name: '',
+          auth: {},
+          getModels: () => [],
+          stream: (model, context, streamOptions) => provider.stream(model, context, streamOptions),
+          streamSimple: (model, context, streamOptions) =>
+            provider.streamSimple(model, context, streamOptions),
         },
-        streamSimple(model, context, options) {
-          onConfirm(options?.signal);
-          onStreamStart(options?.signal);
-          return provider.streamSimple(model, context, options);
+        provider,
+        {
+          auth,
+          stream(model, context, options) {
+            onConfirm(options?.signal);
+            onStreamStart(options?.signal);
+            return provider.stream(model, context, options);
+          },
+          streamSimple(model, context, options) {
+            onConfirm(options?.signal);
+            onStreamStart(options?.signal);
+            return provider.streamSimple(model, context, options);
+          },
         },
-      });
+      );
     },
   };
 }
 
-function delegate<T extends object>(target: T, overrides: Partial<T>): T {
-  // Use an extensible shadow target so wrapping frozen providers never violates Proxy invariants.
-  const shadow: T = Object.assign({}, target);
+function delegate<T extends object>(shadow: T, target: T, overrides: Partial<T>): T {
+  // Strip the shadow to an empty extensible target so wrapping frozen or lazy providers
+  // neither evaluates getters during registration nor violates Proxy invariants.
+  for (const key of Reflect.ownKeys(shadow)) {
+    Reflect.deleteProperty(shadow, key);
+  }
   return new Proxy(shadow, {
     get(_shadow, property) {
       if (Object.hasOwn(overrides, property)) {

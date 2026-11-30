@@ -209,7 +209,7 @@ function applyScopes(
   observations: ReadonlyMap<string, ScopeObservation>,
   maxBytes: number,
   beforeProjectPaths: ReadonlySet<string>,
-  unavailableAppliedScopes: ReadonlyMap<string, { path: string; bytes?: number }>,
+  unavailableAppliedScopes: ReadonlyMap<string, { path: string; digest?: string; bytes?: number }>,
 ): InstructionState {
   const files = new Map(state.project.map((file) => [file.directory, file]));
   const omitted = new Set(state.omitted);
@@ -233,13 +233,18 @@ function applyScopes(
         file,
       })),
     ...[...unavailableAppliedScopes.entries()].map<ScopedCandidate>(
-      ([directory, { path, bytes }]) => {
+      ([directory, { path, digest, bytes }]) => {
         const cached = files.get(directory);
+        const cachedMatches =
+          cached &&
+          (!digest ||
+            createHash('sha256').update(instructionSection(state, cached)).digest('hex') ===
+              digest);
         return {
           kind: 'retained',
           directory,
           path,
-          bytes: bytes ?? (cached ? sectionBytes(state, cached) : 0),
+          bytes: bytes ?? (cachedMatches ? sectionBytes(state, cached) : 0),
           cached,
         };
       },
@@ -369,10 +374,18 @@ export async function refreshInstructions(
       observed.set(scope, await readScope(files, scope, false, maxSourceBytes, signal));
     }
   }
-  const unavailableAppliedScopes = new Map<string, { path: string; bytes?: number }>();
+  const unavailableAppliedScopes = new Map<
+    string,
+    { path: string; digest?: string; bytes?: number }
+  >();
   for (const [path, scope] of appliedScopes) {
     if (scope !== undefined && observed.get(scope)?.status === 'unavailable') {
-      unavailableAppliedScopes.set(scope, { path, bytes: before.get(path)?.bytes });
+      const visible = before.get(path);
+      unavailableAppliedScopes.set(scope, {
+        path,
+        digest: visible?.digest,
+        bytes: visible?.bytes,
+      });
     }
   }
   const state = applyScopes(
@@ -594,18 +607,42 @@ export function appliedInstructionVersions(state: InstructionState): Instruction
   return instructionVersions(state);
 }
 
-function signalSectionBytes(content: string, path: string) {
-  const heading = `### ${JSON.stringify(path)}`;
-  const start = content.indexOf(heading);
-  if (start < 0) {
+function signalSectionBytes(content: string, path: string, digest: string | undefined) {
+  if (!digest) {
     return undefined;
   }
-  const rest = content.slice(start);
-  const nextBoundary = rest
-    .slice(heading.length)
-    .search(/\n\n(?:Updated instructions\n### "|### "|Instructions removed: ")/);
-  const section = nextBoundary < 0 ? rest : rest.slice(0, heading.length + nextBoundary);
-  return sectionBudgetBytes(section);
+  const heading = `### ${JSON.stringify(path)}`;
+  const boundaryPattern = /\n\n(?:Updated instructions\n### "|### "|Instructions removed: ")/g;
+  const starts: number[] = [];
+  for (let offset = 0; ;) {
+    const found = content.indexOf(heading, offset);
+    if (found < 0) {
+      break;
+    }
+    const atStart =
+      found === 0 ||
+      content.startsWith('\n\n', found - 2) ||
+      content.startsWith(`\n\n${updateNotice}`, found - 2 - updateNotice.length);
+    if (atStart) {
+      starts.push(found);
+    }
+    offset = found + heading.length;
+  }
+  for (const start of starts) {
+    boundaryPattern.lastIndex = start + heading.length;
+    const ends: number[] = [];
+    for (let match = boundaryPattern.exec(content); match; match = boundaryPattern.exec(content)) {
+      ends.push(match.index);
+    }
+    ends.push(content.length);
+    for (const end of ends) {
+      const candidate = content.slice(start, end);
+      if (createHash('sha256').update(candidate).digest('hex') === digest) {
+        return sectionBudgetBytes(candidate);
+      }
+    }
+  }
+  return undefined;
 }
 
 export function visibleInstructionVersions(
@@ -636,7 +673,7 @@ export function visibleInstructionVersions(
       } else {
         versions.set(path, {
           digest,
-          bytes: bytes ?? signalSectionBytes(content, path),
+          bytes: bytes ?? signalSectionBytes(content, path, digest),
         });
       }
     }
