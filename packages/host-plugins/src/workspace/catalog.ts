@@ -45,7 +45,7 @@ export function workspaceCatalogPath(databasePath: string) {
 export function openWorkspaceCatalog(catalogPath: string) {
   const db = new DatabaseSync(catalogPath);
   try {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     return { catalog: createWorkspaceCatalog(db), close: () => db.close() };
   } catch (error) {
     db.close();

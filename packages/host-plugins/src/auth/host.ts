@@ -36,9 +36,7 @@ export function createAccessCodeAuth(options: AccessCodeOptions): Plugin {
     setup(context) {
       const db = new DatabaseSync(options.databasePath);
       context.onDispose(() => db.close());
-      db.exec(
-        'PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;',
-      );
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       db.exec(
         'CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, revision TEXT NOT NULL) STRICT',
       );
