@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { ToolResultMessage } from '@earendil-works/pi-ai';
 import { createFlueClient } from '@flue/sdk';
 import {
@@ -120,6 +121,11 @@ export async function setupHarness(
   await writeFile(outside, 'outside marker');
 
   const databasePath = join(root, 'chat.sqlite');
+  // Persist WAL mode in test SQLite headers to avoid NTFS rollback-journal churn on Windows CI.
+  for (const file of [databasePath, `${databasePath}.catalog`, `${databasePath}.trajectory`]) {
+    using db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   const sessions = new Set<string>();
   const models: ModelOption[] = [
     { id: 'test-read/fixture', name: 'Fixture', providerName: 'Fixture', efforts: ['low', 'high'] },
