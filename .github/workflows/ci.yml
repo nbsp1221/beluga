@@ -39,8 +39,8 @@ jobs:
           $fd = 'fd-v10.5.2-x86_64-pc-windows-msvc'
           $rg = 'ripgrep-15.2.0-x86_64-pc-windows-msvc'
           Set-Location $env:RUNNER_TEMP
-          Invoke-WebRequest "https://github.com/sharkdp/fd/releases/download/v10.5.2/$fd.zip" -OutFile "$fd.zip"
-          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$rg.zip" -OutFile "$rg.zip"
+          Invoke-WebRequest "https://github.com/sharkdp/fd/releases/download/v10.5.2/$fd.zip" -OutFile "$fd.zip" -MaximumRetryCount 3 -RetryIntervalSec 5
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$rg.zip" -OutFile "$rg.zip" -MaximumRetryCount 3 -RetryIntervalSec 5
           if ((Get-FileHash "$fd.zip").Hash -ne '7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6') {
             throw 'fd archive checksum mismatch.'
           }
@@ -63,7 +63,12 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm check
+      - name: Run full check (Linux)
+        if: runner.os == 'Linux'
+        run: pnpm check
+      - name: Run platform check (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm check:windows
       - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
         if: runner.os == 'Windows'
       - run: pnpm --filter @workspace/desktop prepare:windows
