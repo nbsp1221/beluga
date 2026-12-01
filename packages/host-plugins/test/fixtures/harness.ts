@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { ToolResultMessage } from '@earendil-works/pi-ai';
 import { createFlueClient } from '@flue/sdk';
 import {
+  AUTH_PATH,
   type AccessMode,
   type ModelOption,
   agentPresetSchema,
@@ -12,7 +13,10 @@ import {
   trajectoryPageSchema,
   workspaceSchema,
 } from '@workspace/protocol/host';
-import { type Runtime, createRuntime } from '@workspace/runtime';
+import { type Plugin, type Runtime, createRuntime } from '@workspace/runtime';
+import { Hono } from 'hono';
+import { setCookie } from 'hono/cookie';
+import { parse } from 'hono/utils/cookie';
 import { type TestContext, expect } from 'vitest';
 import type { AgentCapabilityPlugin } from '../../src/agent-capabilities/host.js';
 import { fileReadCapability } from '../../src/agent-capabilities/file/read/host.js';
@@ -22,8 +26,7 @@ import { shellExecCapability } from '../../src/agent-capabilities/shell/host.js'
 import { agentInstructionsCapability } from '../../src/agent-instructions/host.js';
 import { createAgentPresetsHost } from '../../src/agent-presets/host.js';
 import { agentSkillsCapability } from '../../src/agent-skills/host.js';
-import { createAccessCodeVerifier } from '../../src/auth/access-code.js';
-import { createAccessCodeAuth } from '../../src/auth/host.js';
+import { acceptsSiteRequest } from '../../src/auth/services.js';
 import { createHarnessHost } from '../../src/harness/host.js';
 import { authenticatedHttpHost, httpHost } from '../../src/http/host.js';
 import { createModelProvidersHost } from '../../src/model-providers/host.js';
@@ -34,6 +37,48 @@ import { type ModelRequest, fixtureProvider } from './model-provider.js';
 
 export const origin = 'https://beluga.example';
 const accessCode = 'fixture-only-access-code';
+const fixtureCookie = 'beluga_session';
+
+// Avoid scrypt and auth.sqlite per harness test; real access-code auth is covered in auth.test.ts.
+function createFixtureAuth(sessions: Set<string>): Plugin {
+  return {
+    id: 'auth-fixture',
+    provides: ['auth'],
+    setup(context) {
+      const authenticate = (request: Request) => {
+        if (!acceptsSiteRequest(request, origin)) {
+          return false;
+        }
+        const id = parse(request.headers.get('cookie') ?? '', fixtureCookie)[fixtureCookie];
+        return Boolean(id && sessions.has(id));
+      };
+
+      const app = new Hono().basePath(AUTH_PATH);
+      app.post('/login', async (c) => {
+        if (c.req.header('origin') !== origin) {
+          return c.json({ error: 'Forbidden' }, 403);
+        }
+        const body: unknown = await c.req.json().catch(() => undefined);
+        const code =
+          typeof body === 'object' && body !== null && 'code' in body ? body.code : undefined;
+        if (code !== accessCode) {
+          return c.json({ error: 'Unauthorized' }, 401);
+        }
+        const id = crypto.randomUUID();
+        sessions.add(id);
+        setCookie(c, fixtureCookie, id, {
+          httpOnly: true,
+          secure: true,
+          sameSite: 'Strict',
+          path: '/',
+        });
+        return c.body(null, 204);
+      });
+
+      context.provide('auth', { authenticate, http: { fetch: app.fetch } });
+    },
+  };
+}
 
 export async function setupHarness(
   { onTestFailed, onTestFinished, signal }: TestContext,
@@ -75,7 +120,7 @@ export async function setupHarness(
   await writeFile(outside, 'outside marker');
 
   const databasePath = join(root, 'chat.sqlite');
-  const verifier = await createAccessCodeVerifier(accessCode);
+  const sessions = new Set<string>();
   const models: ModelOption[] = [
     { id: 'test-read/fixture', name: 'Fixture', providerName: 'Fixture', efforts: ['low', 'high'] },
     { id: 'test-read/alternate', name: 'Alternate', providerName: 'Fixture', efforts: ['low'] },
@@ -118,11 +163,7 @@ export async function setupHarness(
       ...registered.map(({ plugin }) => plugin),
       workspaceFileAccessPolicy,
       createWorkspaceHost(`${databasePath}.catalog`),
-      createAccessCodeAuth({
-        origin,
-        databasePath: join(root, 'auth.sqlite'),
-        loadVerifier: () => Promise.resolve(verifier),
-      }),
+      createFixtureAuth(sessions),
     ]);
   };
 

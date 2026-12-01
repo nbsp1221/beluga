@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from 'vitest';
-import { createWorkspaceCatalog } from '../src/workspace/catalog.js';
+import { createWorkspaceCatalog, openWorkspaceCatalog } from '../src/workspace/catalog.js';
 import { browseFolders, resolveFolder } from '../src/workspace/folders.js';
 
 const definition = {
@@ -155,4 +155,20 @@ test('registers canonical folders and rejects new sessions when a folder disappe
   } finally {
     db.close();
   }
+});
+
+test('opens file-backed workspace catalogs in SQLite WAL mode', async ({ onTestFinished }) => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-workspace-wal-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+
+  const catalogPath = join(root, 'chat.sqlite.catalog');
+  const opened = openWorkspaceCatalog(catalogPath);
+  try {
+    opened.catalog.add(root);
+  } finally {
+    opened.close();
+  }
+
+  using db = new DatabaseSync(catalogPath);
+  expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
 });
