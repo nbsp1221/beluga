@@ -1,12 +1,15 @@
 import type { Hono } from 'hono';
-import { agentSkillsCapabilityId, productRoutes } from '@workspace/protocol/host';
-import type { AgentContextCapability } from '../agent-capabilities/host.js';
+import {
+  type SkillListing,
+  agentSkillsCapabilityId,
+  productRoutes,
+} from '@workspace/protocol/host';
 import type { WorkspaceCatalog } from '../workspace/services.js';
 
 export function mountSkillSuggestions(
   app: Hono,
   catalog: WorkspaceCatalog,
-  listSkills: NonNullable<AgentContextCapability['listSkills']>,
+  listSkills: (cwd: string | undefined, signal?: AbortSignal) => Promise<SkillListing>,
 ) {
   app.on(productRoutes.listSkills.method, productRoutes.listSkills.path, async (c) => {
     const { sessionId, presetId, presetVersion } = c.req.query();

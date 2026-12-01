@@ -9,8 +9,8 @@ import {
   runSettingsSchema,
   workspaceSchema,
 } from '@workspace/protocol/host';
-import { createAgentPresetCatalog } from '../agent-presets/catalog.js';
 import { resolveFolder } from './folders.js';
+import { createAgentPresetCatalog } from './preset-catalog.js';
 
 const tables = `
   CREATE TABLE IF NOT EXISTS workspaces (

@@ -1,11 +1,15 @@
 import type { ConversationUsage, SessionSummary } from '@workspace/protocol/host';
+import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
 import type { HostRequest } from '../src/transport/host-http.js';
 import { createConnectedAgentPresets } from '../src/features/agent-presets/data/connected.js';
 import { createConnectedConversation } from '../src/features/conversation/data/connected.js';
+import { createConversationViews } from '../src/features/conversation/view-registry.js';
 import { createConnectedModelProviders } from '../src/features/model-providers/data/connected.js';
 import { createConnectedTrajectory } from '../src/features/trajectory/data/connected.js';
+import { createTrajectoryPlugin } from '../src/features/trajectory/plugin.js';
 import { createConnectedWorkspaces } from '../src/features/workspaces/data/connected.js';
+import { createHostTransport } from '../src/transport/plugin.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -160,4 +164,37 @@ test('changing one conversation model preserves another conversation’s pending
   } finally {
     stop?.();
   }
+});
+
+test('connected trajectory plugin consumes hostTransport and aborts on runtime dispose', async () => {
+  const fetchHost = vi.fn<typeof fetch>(() =>
+    Promise.resolve(Response.json({ before: null, requests: [] })),
+  );
+  const viewsPlugin: Plugin = {
+    id: 'test-views',
+    provides: ['conversationViews'],
+    setup(context) {
+      context.provide('conversationViews', createConversationViews());
+    },
+  };
+  const runtime = await createRuntime([
+    viewsPlugin,
+    createHostTransport({ fetchHost, prefix: '/api/desktop/connections/remote-1' }),
+    createTrajectoryPlugin(true),
+  ]);
+  const transport = runtime.get('hostTransport');
+  expect(transport.prefix).toBe('/api/desktop/connections/remote-1');
+  expect(transport.signal.aborted).toBe(false);
+
+  const trajectory = runtime.get('trajectoryClient');
+  const stop = trajectory.observe('session', '');
+  try {
+    await vi.waitFor(() => expect(trajectory.getSnapshot('session')?.requests).toEqual([]));
+    expect(fetchHost).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+  }
+
+  await runtime.dispose();
+  expect(transport.signal.aborted).toBe(true);
 });

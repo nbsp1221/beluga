@@ -1,10 +1,10 @@
 import { realpath, stat } from 'node:fs/promises';
 import type { Plugin } from '@workspace/runtime';
-import { productRoutes } from '@workspace/protocol/host';
+import { WORKSPACES_PATH, WORKSPACE_FOLDERS_PATH, productRoutes } from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import '../auth/services.js';
 import { read } from '../filesystem/read.js';
+import '../http/contract.js';
 import { openWorkspaceCatalog } from './catalog.js';
 import { FolderError, browseFolders, resolveFolder } from './folders.js';
 import './services.js';
@@ -14,29 +14,15 @@ export { workspaceCatalogPath } from './catalog.js';
 export function createWorkspaceHost(catalogPath: string): Plugin {
   return {
     id: 'workspace',
-    requires: ['auth'],
-    provides: [
-      'workspaceCatalog',
-      'workspaceToolSessions',
-      'workspaceFiles',
-      'sessionExists',
-      'workspaceHttp',
-    ],
+    requires: ['apiRoutes'],
+    provides: ['workspaceCatalog', 'workspaceToolSessions', 'workspaceFiles', 'sessionExists'],
     setup(context) {
-      const auth = context.get('auth');
+      const apiRoutes = context.get('apiRoutes');
       const { catalog, close } = openWorkspaceCatalog(catalogPath);
       context.onDispose(close);
       const { add, workspaceRootForSession, ...conversationCatalog } = catalog;
 
       const app = new Hono();
-      app.use('*', async (c, next) => {
-        c.header('Cache-Control', 'no-store');
-        if (!(await auth.authenticate(c.req.raw))) {
-          return c.json({ error: 'Unauthorized' }, 401);
-        }
-        await next();
-      });
-
       app.onError((error, c) => {
         if (error instanceof FolderError) {
           if (error.status === 500) {
@@ -68,6 +54,15 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
           return c.json(workspace, created ? 201 : 200);
         },
       );
+
+      context.onDispose(
+        apiRoutes.register({
+          id: 'workspace',
+          match: (pathname) => pathname === WORKSPACES_PATH || pathname === WORKSPACE_FOLDERS_PATH,
+          fetch: app.fetch,
+        }),
+      );
+
       context.provide('workspaceCatalog', conversationCatalog);
       context.provide('workspaceFiles', { realpath, stat, read });
       context.provide('workspaceToolSessions', {
@@ -77,7 +72,6 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
         sessionAccessMode: catalog.sessionAccessMode,
       });
       context.provide('sessionExists', (id) => catalog.findSession(id) !== undefined);
-      context.provide('workspaceHttp', { fetch: app.fetch });
     },
   };
 }

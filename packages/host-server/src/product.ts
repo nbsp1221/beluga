@@ -1,13 +1,17 @@
 import type { HttpService } from '@workspace/host-plugins/http';
+import type { OpenModelProviders } from '@workspace/host-plugins/model-providers/contract';
 import type { Plugin } from '@workspace/runtime';
 import { fileReadCapability } from '@workspace/host-plugins/agent-capabilities/file/read';
 import { fileSearchCapability } from '@workspace/host-plugins/agent-capabilities/file/search';
 import { fileWriteCapability } from '@workspace/host-plugins/agent-capabilities/file/write';
 import { shellExecCapability } from '@workspace/host-plugins/agent-capabilities/shell';
 import { agentInstructionsCapability } from '@workspace/host-plugins/agent-instructions/host';
+import { createAgentPresetsHost } from '@workspace/host-plugins/agent-presets/host';
 import { agentSkillsCapability } from '@workspace/host-plugins/agent-skills/host';
 import { connectionHost } from '@workspace/host-plugins/connection/host';
-import { type HarnessOptions, createHarnessHost } from '@workspace/host-plugins/harness/host';
+import { createHarnessHost } from '@workspace/host-plugins/harness/host';
+import { authenticatedHttpHost, httpHost } from '@workspace/host-plugins/http/host';
+import { createModelProvidersHost } from '@workspace/host-plugins/model-providers/host';
 import { createTrajectoryHost } from '@workspace/host-plugins/trajectory/host';
 import { workspaceFileAccessPolicy } from '@workspace/host-plugins/workspace/file-mutations/host';
 import { createWorkspaceHost, workspaceCatalogPath } from '@workspace/host-plugins/workspace/host';
@@ -20,16 +24,23 @@ const toolCapabilities = [
   shellExecCapability,
 ];
 
+export interface HostHarnessOptions {
+  origin: string;
+  openProviders: OpenModelProviders;
+  databasePath: string;
+  instructionsDirectory: string;
+}
+
 export interface HostOptions {
   auth?: Plugin;
-  harness?: HarnessOptions;
+  harness?: HostHarnessOptions;
   web?: HttpService;
 }
 
 export function hostPlugins(options: HostOptions): Plugin[] {
-  const plugins: Plugin[] = [connectionHost];
+  const plugins: Plugin[] = [httpHost, connectionHost];
   if (options.auth) {
-    plugins.push(options.auth);
+    plugins.push(options.auth, authenticatedHttpHost);
   }
   if (options.harness) {
     const agentCapabilities = [
@@ -41,11 +52,16 @@ export function hostPlugins(options: HostOptions): Plugin[] {
       createWorkspaceHost(workspaceCatalogPath(options.harness.databasePath)),
       workspaceFileAccessPolicy,
       createTrajectoryHost(`${options.harness.databasePath}.trajectory`),
+      createModelProvidersHost(options.harness.openProviders),
       ...agentCapabilities.map(({ plugin }) => plugin),
-      createHarnessHost(
-        { ...options.harness, initialAgentPreset },
+      createAgentPresetsHost(
         agentCapabilities.map(({ service }) => service),
+        initialAgentPreset,
       ),
+      createHarnessHost({
+        origin: options.harness.origin,
+        databasePath: options.harness.databasePath,
+      }),
     );
   }
 

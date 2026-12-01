@@ -1,4 +1,4 @@
-import type { AgentCapabilityMetadata, SkillListing } from '@workspace/protocol/host';
+import type { AgentCapabilityMetadata } from '@workspace/protocol/host';
 import type { Plugin, Services } from '@workspace/runtime';
 import type { workspaceToolAccess } from '../workspace/tool-access.js';
 import type { AgentToolRegistration, OnFiles } from './tool.js';
@@ -15,7 +15,6 @@ interface AgentToolCapability {
 
 export interface AgentContextCapability {
   metadata: AgentCapabilityMetadata;
-  listSkills?(this: void, cwd: string | undefined, signal?: AbortSignal): Promise<SkillListing>;
   useContext(
     cwd: string | undefined,
     sessionId: string,

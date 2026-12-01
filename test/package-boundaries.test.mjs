@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { findBoundaryViolations } from '../scripts/check-boundaries.mjs';
+import { findBoundaryViolations, findServiceCollisions } from '../scripts/check-boundaries.mjs';
 
 describe('workspace import boundaries', () => {
   test.each([
@@ -42,6 +42,21 @@ describe('workspace import boundaries', () => {
       'product assembly',
     ],
     [
+      'packages/client/src/features/trajectory/example.ts',
+      "import '../../transport/plugin.js';",
+      'product assembly',
+    ],
+    [
+      'packages/client/src/features/trajectory/example.ts',
+      "import '../../transport/plugin';",
+      'product assembly',
+    ],
+    [
+      'packages/client/src/features/trajectory/example.ts',
+      "import '../../transport/plugin/index';",
+      'product assembly',
+    ],
+    [
       'packages/client/src/features/chat/example.ts',
       "export * from '../trajectory/view.js';",
       'browser feature’s contract',
@@ -49,7 +64,27 @@ describe('workspace import boundaries', () => {
     [
       'packages/host-plugins/src/harness/example.ts',
       "import '../trajectory/store.js';",
-      'Trajectory service contract',
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/harness/example.ts',
+      "import '../model-providers/http.js';",
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/harness/host.ts',
+      "import '@workspace/host-plugins/model-providers/host';",
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/trajectory/example.ts',
+      "import '../workspace/catalog.js';",
+      'Host plugin’s contract or services entry point',
+    ],
+    [
+      'packages/host-plugins/src/files/host.ts',
+      "import '../harness/host.js';",
+      'Host plugin’s contract or services entry point',
     ],
     [
       'apps/web/src/example.ts',
@@ -105,6 +140,18 @@ describe('workspace import boundaries', () => {
       "import type { Session } from '../conversation/contract.js';",
     ],
     ['packages/host-plugins/src/harness/host.ts', "import '../trajectory/contract.js';"],
+    ['packages/host-plugins/src/harness/host.ts', "import '../model-providers/contract.js';"],
+    [
+      'packages/host-plugins/src/harness/host.ts',
+      "import '@workspace/host-plugins/model-providers/contract';",
+    ],
+    ['packages/host-plugins/src/harness/host.ts', "import '@workspace/host-plugins/http';"],
+    ['packages/host-plugins/src/agent-presets/host.ts', "import '../workspace/services.js';"],
+    [
+      'packages/client/src/features/chat/plugin.tsx',
+      "import type { Session } from '../conversation/contract';",
+    ],
+    ['packages/client/src/features/trajectory/plugin.tsx', "import '../../transport/contract.js';"],
     ['packages/host-plugins/src/pi/grep.ts', "import type { Grep } from '../filesystem/grep.js';"],
     [
       'packages/host-plugins/src/agent-capabilities/file/search/host.ts',
@@ -121,5 +168,66 @@ describe('workspace import boundaries', () => {
     ],
   ])('allows %s containing %s', (source, contents) => {
     expect(findBoundaryViolations(source, contents)).toEqual([]);
+  });
+
+  test('rejects duplicate @workspace/runtime Services keys across Host and Client', () => {
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/client/src/features/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { agentPresets: A; } }",
+        },
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { agentPresets: B; } }",
+        },
+      ]),
+    ).toEqual([
+      expect.stringContaining('Duplicate @workspace/runtime Services key "agentPresets"'),
+    ]);
+
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/client/src/features/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { agentPresets: A; } }",
+        },
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
+            "const presetService = 'agentPresets'; declare module '@workspace/runtime' { interface Services { [presetService]: B; } }",
+        },
+      ]),
+    ).toEqual([
+      expect.stringContaining('Duplicate @workspace/runtime Services key "agentPresets"'),
+    ]);
+
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
+            "import { key } from './keys.js'; declare module '@workspace/runtime' { interface Services { [key]: B; } }",
+        },
+      ]),
+    ).toEqual([expect.stringContaining('Use a string literal key in @workspace/runtime Services')]);
+
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/client/src/features/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { agentPresets: A; } }",
+        },
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { hostAgentPresets: B; } }",
+        },
+      ]),
+    ).toEqual([]);
   });
 });

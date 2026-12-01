@@ -3,6 +3,7 @@ import { trajectorySearchSchema } from '@workspace/protocol/host';
 import { Suspense, lazy, useDeferredValue, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Session } from '../conversation/contract.js';
 import { subscribeToEmptyStore } from '../../state/store.js';
+import '../../transport/contract.js';
 import type { TrajectoryClient } from './contract.js';
 import { TrajectoryViewFrame } from './loading.js';
 
@@ -63,9 +64,16 @@ function TrajectoryPane({
 export function createTrajectoryPlugin(connected: boolean): Plugin {
   return {
     id: 'trajectory',
-    requires: ['conversationViews', ...(connected ? (['trajectoryClient'] as const) : [])],
-    setup(context) {
-      const client = connected ? context.get('trajectoryClient') : undefined;
+    requires: ['conversationViews', ...(connected ? (['hostTransport'] as const) : [])],
+    provides: connected ? (['trajectoryClient'] as const) : [],
+    async setup(context) {
+      let client: TrajectoryClient | undefined;
+      if (connected) {
+        const { createConnectedTrajectory } = await import('./data/connected.js');
+        const transport = context.get('hostTransport');
+        client = createConnectedTrajectory(transport.signal, transport.fetchHost);
+        context.provide('trajectoryClient', client);
+      }
       context.onDispose(
         context.get('conversationViews').register({
           id: 'trajectory',

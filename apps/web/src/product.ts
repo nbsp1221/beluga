@@ -16,7 +16,7 @@ export async function createProduct(
     return createClientProduct({ connected, data: demoData, plugins: options.plugins });
   }
 
-  const [{ createConnectedData }, { modelProvidersClient }, { agentPresetsClient }] =
+  const [{ createConnectedPlugins }, { modelProvidersClient }, { agentPresetsClient }] =
     await Promise.all([
       import('@workspace/client/bootstrap/connected'),
       import('@workspace/client/model-providers'),
@@ -25,7 +25,7 @@ export async function createProduct(
 
   return createClientProduct({
     connected,
-    data: createConnectedData(options),
+    data: createConnectedPlugins(options),
     plugins: [...(options.plugins ?? []), modelProvidersClient, agentPresetsClient],
   });
 }

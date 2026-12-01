@@ -3,9 +3,8 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { FlueError } from '@flue/runtime';
 import { workspaceInstructionsRootError } from '@workspace/protocol/host';
 import * as v from 'valibot';
-import type { WorkspaceFiles } from '../workspace/services.js';
 import { FileReadError } from '../filesystem/read.js';
-import { resolveProjectRoot } from '../workspace/project-root.js';
+import { type WorkspaceFiles, resolveProjectRoot } from '../workspace/services.js';
 
 const filenames = ['AGENTS.override.md', 'AGENTS.md'];
 
