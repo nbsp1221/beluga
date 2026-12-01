@@ -186,7 +186,6 @@ export function openModelProviders(databasePath: string, dataDir: string): OpenM
     const keyPath = (id: string) => join(keyDir, `${id}.key`);
 
     try {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       db.exec(
         'CREATE TABLE IF NOT EXISTS provider_connections (id TEXT PRIMARY KEY, config TEXT NOT NULL)',
       );

@@ -24,7 +24,6 @@ export function createTrajectoryHost(databasePath: string): Plugin {
       const catalog = context.get('workspaceCatalog');
       const db = new DatabaseSync(databasePath);
       context.onDispose(() => db.close());
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
       const store = createTrajectoryStore(db);
 
       let contextWindow: (providerId: string, modelId: string) => number | undefined = () =>
