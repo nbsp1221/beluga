@@ -124,7 +124,7 @@ test('expands and collapses trajectory rows from the keyboard without losing foc
   await user.keyboard(' ');
   expect(toolFold).toHaveAttribute('aria-expanded', 'true');
   expect(screen.getByRole('row', toolRow)).toBeVisible();
-}, 10_000);
+});
 
 test('reveals the related response in an older turn without clearing the search', async (context) => {
   const user = await renderTrajectory(context);
@@ -152,7 +152,7 @@ test('reveals the related response in an older turn without clearing the search'
   await user.click(within(inspector).getByRole('button', { name: 'Close details' }));
   expect(screen.queryByRole('row', responseRow)).not.toBeInTheDocument();
   expect(search).toHaveValue('original question');
-}, 10_000);
+});
 
 test('loads model input once an open in-progress request confirms its input', async ({
   onTestFinished,
@@ -255,7 +255,7 @@ test('loads model input once an open in-progress request confirms its input', as
     await within(inspector).findByText('CONFIRMED_SYSTEM_PROMPT', {}, { timeout: 5_000 }),
   ).toBeVisible();
   expect(inputRequests).toBe(1);
-}, 10_000);
+});
 
 test('shows unavailable without fetching when a model step cancels before input confirmation', async ({
   onTestFinished,
@@ -342,4 +342,4 @@ test('shows unavailable without fetching when a model step cancels before input 
 
   expect(within(inspector).getByText('Model input unavailable')).toBeVisible();
   expect(inputRequests).toBe(0);
-}, 10_000);
+});

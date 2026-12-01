@@ -21,6 +21,8 @@
     "dev": "tsc --watch --preserveWatchOutput",
     "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json",
     "test": "vitest run",
+    "test:unit": "vitest run",
+    "test:platform": "vitest run",
     "lint": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts . && eslint .",
     "lint:fix": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts --fix . && eslint --fix .",
     "test:watch": "vitest"

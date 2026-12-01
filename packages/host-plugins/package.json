@@ -86,6 +86,8 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:platform": "vitest run --project unit --project integration-platform",
     "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json",
     "lint": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts . && eslint .",
     "lint:fix": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts --fix . && eslint --fix .",

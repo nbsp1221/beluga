@@ -11,6 +11,7 @@
     "lint": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts . && eslint .",
     "lint:fix": "pnpm --filter \"{.}^...\" run --if-present build && oxlint --config ../../oxlint.config.mts --fix . && eslint --fix .",
     "test": "vitest run",
+    "test:platform": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {

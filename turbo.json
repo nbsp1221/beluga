@@ -16,6 +16,16 @@
       "env": ["CI"],
       "passThroughEnv": ["SystemRoot"]
     },
+    "test:unit": {
+      "dependsOn": ["^build"],
+      "env": ["CI"],
+      "passThroughEnv": ["SystemRoot"]
+    },
+    "test:platform": {
+      "dependsOn": ["^build"],
+      "env": ["CI"],
+      "passThroughEnv": ["SystemRoot"]
+    },
     "dev": {
       "dependsOn": ["^build"],
       "env": ["PORT", "HOST_URL"],
