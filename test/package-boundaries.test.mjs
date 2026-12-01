@@ -198,6 +198,33 @@ describe('workspace import boundaries', () => {
         {
           source: 'packages/host-plugins/src/agent-presets/contract.ts',
           contents:
+            "const presetService = 'agentPresets'; declare module '@workspace/runtime' { interface Services { [presetService]: B; } }",
+        },
+      ]),
+    ).toEqual([
+      expect.stringContaining('Duplicate @workspace/runtime Services key "agentPresets"'),
+    ]);
+
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
+            "import { key } from './keys.js'; declare module '@workspace/runtime' { interface Services { [key]: B; } }",
+        },
+      ]),
+    ).toEqual([expect.stringContaining('Use a string literal key in @workspace/runtime Services')]);
+
+    expect(
+      findServiceCollisions([
+        {
+          source: 'packages/client/src/features/agent-presets/contract.ts',
+          contents:
+            "declare module '@workspace/runtime' { interface Services { agentPresets: A; } }",
+        },
+        {
+          source: 'packages/host-plugins/src/agent-presets/contract.ts',
+          contents:
             "declare module '@workspace/runtime' { interface Services { hostAgentPresets: B; } }",
         },
       ]),

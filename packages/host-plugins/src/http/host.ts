@@ -26,11 +26,11 @@ function withNoStore(response: Response) {
   }
 }
 
-async function stripHeadBody(request: Request, response: Response) {
+function stripHeadBody(request: Request, response: Response) {
   if (request.method !== 'HEAD' || response.body === null) {
     return response;
   }
-  await response.body.cancel();
+  void response.body.cancel().catch(() => {});
   return new Response(null, {
     status: response.status,
     statusText: response.statusText,
@@ -72,7 +72,10 @@ export const httpHost: Plugin = {
             return stripHeadBody(request, await route.fetch(request));
           }
         }
-        return new Response(request.method === 'HEAD' ? null : '404 Not Found', { status: 404 });
+        return new Response(request.method === 'HEAD' ? null : '404 Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        });
       },
     });
   },

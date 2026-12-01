@@ -212,11 +212,74 @@ test('returns bodyless responses for HEAD requests on error and matched routes',
   expect(unauthorized.headers.get('cache-control')).toBe('no-store');
   expect((await unauthorized.arrayBuffer()).byteLength).toBe(0);
 
-  const missing = await http.fetch(new Request('http://host/api/not-found', { method: 'HEAD' }));
-  expect(missing.status).toBe(404);
-  expect((await missing.arrayBuffer()).byteLength).toBe(0);
+  const missingGet = await http.fetch(new Request('http://host/api/not-found'));
+  const missingHead = await http.fetch(
+    new Request('http://host/api/not-found', { method: 'HEAD' }),
+  );
+  expect(missingHead.status).toBe(404);
+  expect(missingHead.headers.get('content-type')).toBe(missingGet.headers.get('content-type'));
+  expect((await missingHead.arrayBuffer()).byteLength).toBe(0);
 
   const status = await http.fetch(new Request('http://host/api/status', { method: 'HEAD' }));
   expect(status.status).toBe(200);
   expect((await status.arrayBuffer()).byteLength).toBe(0);
+});
+
+test('returns HEAD headers immediately for tee’d or rejecting streams without blocking', async ({
+  onTestFinished,
+}) => {
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('streamed'));
+    },
+  });
+  const [routeBranch, openBranch] = source.tee();
+  onTestFinished(() => openBranch.cancel().catch(() => {}));
+
+  const rejectingStream = new ReadableStream<Uint8Array>({
+    cancel() {
+      return Promise.reject(new Error('cancel failed'));
+    },
+  });
+
+  const streamed: Plugin = {
+    id: 'streamed-head',
+    requires: ['httpRoutes'],
+    setup(context) {
+      const routes = context.get('httpRoutes');
+      context.onDispose(
+        routes.register({
+          id: 'teed',
+          match: (pathname) => pathname === '/api/teed',
+          fetch: () =>
+            new Response(routeBranch, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+        }),
+      );
+      context.onDispose(
+        routes.register({
+          id: 'rejecting',
+          match: (pathname) => pathname === '/api/rejecting',
+          fetch: () => new Response(rejectingStream, { status: 200 }),
+        }),
+      );
+    },
+  };
+
+  const runtime = await createRuntime([httpHost, streamed]);
+  onTestFinished(() => runtime.dispose());
+
+  const http = runtime.get('http');
+  const teedResponse = await http.fetch(new Request('http://host/api/teed', { method: 'HEAD' }));
+  expect(teedResponse.status).toBe(200);
+  expect(teedResponse.headers.get('content-type')).toBe('text/event-stream');
+  expect((await teedResponse.arrayBuffer()).byteLength).toBe(0);
+
+  const rejectingResponse = await http.fetch(
+    new Request('http://host/api/rejecting', { method: 'HEAD' }),
+  );
+  expect(rejectingResponse.status).toBe(200);
+  expect((await rejectingResponse.arrayBuffer()).byteLength).toBe(0);
 });

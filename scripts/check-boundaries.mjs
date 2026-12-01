@@ -259,9 +259,37 @@ export function findBoundaryViolations(source, contents) {
   });
 }
 
+function stringLiteralValue(expression) {
+  if (!expression) {
+    return undefined;
+  }
+  if (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression)) {
+    return stringLiteralValue(expression.expression);
+  }
+  if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression)) {
+    return expression.text;
+  }
+}
+
 function runtimeServiceKeys(source, contents) {
   const file = ts.createSourceFile(source, contents, ts.ScriptTarget.Latest);
+  const localStringConstants = new Map();
+  for (const statement of file.statements) {
+    if (
+      ts.isVariableStatement(statement) &&
+      (statement.declarationList.flags & ts.NodeFlags.Const) !== 0
+    ) {
+      for (const declaration of statement.declarationList.declarations) {
+        const value = stringLiteralValue(declaration.initializer);
+        if (ts.isIdentifier(declaration.name) && value !== undefined) {
+          localStringConstants.set(declaration.name.text, value);
+        }
+      }
+    }
+  }
+
   const keys = [];
+  const errors = [];
 
   function visit(node) {
     if (
@@ -274,12 +302,29 @@ function runtimeServiceKeys(source, contents) {
       for (const statement of node.body.statements) {
         if (ts.isInterfaceDeclaration(statement) && statement.name.text === 'Services') {
           for (const member of statement.members) {
+            if (!ts.isPropertySignature(member) && !ts.isMethodSignature(member)) {
+              continue;
+            }
             if (
-              (ts.isPropertySignature(member) || ts.isMethodSignature(member)) &&
-              member.name &&
-              (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
+              ts.isIdentifier(member.name) ||
+              ts.isStringLiteral(member.name) ||
+              ts.isNoSubstitutionTemplateLiteral(member.name)
             ) {
               keys.push(member.name.text);
+            } else if (ts.isComputedPropertyName(member.name)) {
+              const expression = member.name.expression;
+              const resolved =
+                stringLiteralValue(expression) ??
+                (ts.isIdentifier(expression)
+                  ? localStringConstants.get(expression.text)
+                  : undefined);
+              if (resolved !== undefined) {
+                keys.push(resolved);
+              } else {
+                errors.push(
+                  `${source}: Use a string literal key in @workspace/runtime Services declarations.`,
+                );
+              }
             }
           }
         }
@@ -289,11 +334,12 @@ function runtimeServiceKeys(source, contents) {
   }
 
   visit(file);
-  return keys;
+  return { keys, errors };
 }
 
 export function findServiceCollisions(files) {
   const owners = new Map();
+  const errors = [];
   for (const { source, contents } of files) {
     const from = workspaceOf(source);
     if (
@@ -302,19 +348,24 @@ export function findServiceCollisions(files) {
     ) {
       continue;
     }
-    for (const key of runtimeServiceKeys(source, contents)) {
+    const result = runtimeServiceKeys(source, contents);
+    errors.push(...result.errors);
+    for (const key of result.keys) {
       const sources = owners.get(key) ?? new Set();
       sources.add(source);
       owners.set(key, sources);
     }
   }
-  return [...owners.entries()].flatMap(([key, sources]) =>
-    sources.size > 1
-      ? [
-          `Duplicate @workspace/runtime Services key "${key}" declared in ${[...sources].join(', ')}. Use distinct service keys across Host and Client.`,
-        ]
-      : [],
-  );
+  return [
+    ...errors,
+    ...[...owners.entries()].flatMap(([key, sources]) =>
+      sources.size > 1
+        ? [
+            `Duplicate @workspace/runtime Services key "${key}" declared in ${[...sources].join(', ')}. Use distinct service keys across Host and Client.`,
+          ]
+        : [],
+    ),
+  ];
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
