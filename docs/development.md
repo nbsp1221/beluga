@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-02
 ---
 
 # Development
@@ -99,11 +99,18 @@ The portable ZIP, optional NSIS installer and their SHA-256 checksums are under 
 
 ## Checks
 
-[CI](../.github/workflows/ci.yml) runs `pnpm check` on Linux and Windows for
-pull requests to `main`. [Release](../.github/workflows/release.yml) calls the
-same checks on pushes to `main`. The Linux job also checks release metadata,
-GitHub Actions workflows, and shell scripts under `scripts/`.
-See [release verification](releasing.md) for native packaging.
+[CI](../.github/workflows/ci.yml) runs two OS jobs on pull requests to `main`, and
+[Release](../.github/workflows/release.yml) calls the same workflow on pushes to `main`:
+
+- **Linux (`Check (ubuntu-24.04)`)**: runs the full `pnpm check` gate (formatting,
+  boundary checks, linting, typechecking, all unit/integration/web/product tests, and
+  builds), plus `pnpm release:check`, `actionlint`, and `shellcheck` on `scripts/`.
+- **Windows (`Check (windows-2025)`)**: runs `pnpm check:windows` (typechecking, all
+  unit tests, Windows/OS-boundary Host integration suites, web tests, root product
+  integration suites, and full builds) plus Tauri Rust formatting and `cargo check`.
+  OS-agnostic multi-turn Host integration suites (such as compaction and 1,000-skill
+  catalog suites) run in Linux CI and local `pnpm check`.
+  See [release verification](releasing.md) for native packaging.
 
 Before running tests, CI installs fd and ripgrep with apt on Linux. On Windows,
 CI downloads versioned ZIPs from the upstream GitHub releases and checks their
@@ -139,15 +146,15 @@ settings. The Host build emits JavaScript, and browser packages keep bundler
 resolution. Type checks and tests build the workspace declarations they consume.
 Check for another verification run before running the whole suite.
 
-Run `pnpm test` for the package suites, workspace boundary tests, and the connected
-Host and web integration test. To run an individual suite, use
-`pnpm --filter <package> test:watch` after the first build for local feedback.
-Runtime and Host integration tests use the Node environment. Host tests
-exercise real temporary SQLite databases and filesystem operations with a
-deterministic model provider. Web tests live beside the behavior they cover
-and use Testing Library in jsdom. Use Chromium for layout and browser
-behavior that jsdom cannot simulate. The TypeScript checks include the test
-sources separately from the application build.
+Run `pnpm test:unit` for the fast unit suites (`@workspace/runtime`, `@workspace/client`,
+and `@workspace/host-plugins` `unit` project without Pi startup). Run `pnpm test` for all
+package suites, workspace boundary tests, and the connected Host and web integration tests.
+To run an individual suite, use `pnpm --filter <package> test:watch` after the first build
+for local feedback. Runtime and Host tests use the Node environment. Host integration tests
+exercise real temporary SQLite databases and filesystem operations with a deterministic
+model provider. Web tests live beside the behavior they cover and use Testing Library in
+jsdom. Use Chromium for layout and browser behavior that jsdom cannot simulate. The
+TypeScript checks include the test sources separately from the application build.
 
 Declare feature-specific dependencies with exact versions in the owning package.
 Use `catalog:` for shared dependencies whose versions should move together and
@@ -160,9 +167,31 @@ Git checks out text files with LF on every platform. Editors that support
 
 ### Write and review tests
 
+Organize tests by the lightest tier that proves the contract:
+
+- **Unit (`pnpm test:unit`)**: pure state/projection/HTTP-router/helper logic and
+  Pi-free single-module Host contracts (`packages/runtime/test/`, `packages/client/test/`,
+  and the `unit` project in [packages/host-plugins/vitest.config.mts](../packages/host-plugins/vitest.config.mts):
+  `src/filesystem/read.test.ts`, `auth`, `desktop-auth`, `http-routes`, `model-providers`,
+  `workspace`). Keep Pi, native search/shell tools, and `setupHarness` out of this tier
+  so local TDD stays fast and offline-capable.
+- **Platform Host integration (`integration-platform` project in `packages/host-plugins`)**:
+  Pi-backed tool adapters (`src/filesystem/{edit,glob,grep,write}.test.ts`,
+  `src/process/shell.test.ts`) and Host harness suites that exercise OS-sensitive paths,
+  links/junctions, permissions, or native tools (`agent-instructions`, `agent-skills-roots`,
+  `pi-tools`, `workspace-read`). Runs on both Linux and Windows CI.
+- **OS-agnostic Host integration (`integration` project in `packages/host-plugins`)**:
+  multi-turn Flue/SQLite/compaction/skills/presets/trajectory suites. New
+  `packages/host-plugins/test/*.test.ts` files belong here by default; register a file in
+  `unit` or `integration-platform` in `vitest.config.mts` when it fits that tier.
+- **Web UI and root product integration (`apps/web/src/*.test.tsx`, `test/*.test.{ts,mjs}`)**:
+  Testing Library/jsdom component workflows and full Host+web contracts (`connected-product`,
+  `desktop-connections`, `package-boundaries`).
+
 `pnpm test` runs the Host package tests before the product integration suite.
-Windows CI runs up to two Host test files at a time to bound the number of
-live Host fixtures on the runner.
+Windows CI runs up to two Host test files at a time to bound live Host fixtures on the
+runner, and [setup-pi.ts](../packages/host-plugins/test/fixtures/setup-pi.ts) preloads Pi
+once per integration worker outside individual test timeouts.
 
 To run just the product suite, build its workspace dependencies first.
 
