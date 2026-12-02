@@ -170,13 +170,16 @@ Git checks out text files with LF on every platform. Editors that support
 Organize tests by the lightest tier that proves the contract:
 
 - **Unit (`pnpm test:unit`)**: pure state/projection/HTTP-router/helper logic and
-  single-module Host contracts (`packages/runtime/test/`, `packages/client/test/`, and
-  the `unit` project in [packages/host-plugins/vitest.config.mts](../packages/host-plugins/vitest.config.mts):
-  `src/**/*.test.ts`, `auth`, `desktop-auth`, `http-routes`, `model-providers`, `workspace`).
-  Keep Pi and full `setupHarness` out of this tier so local TDD stays in the low-second range.
+  Pi-free single-module Host contracts (`packages/runtime/test/`, `packages/client/test/`,
+  and the `unit` project in [packages/host-plugins/vitest.config.mts](../packages/host-plugins/vitest.config.mts):
+  `src/filesystem/read.test.ts`, `auth`, `desktop-auth`, `http-routes`, `model-providers`,
+  `workspace`). Keep Pi, native search/shell tools, and `setupHarness` out of this tier
+  so local TDD stays fast and offline-capable.
 - **Platform Host integration (`integration-platform` project in `packages/host-plugins`)**:
-  Host harness suites that exercise OS-sensitive paths, links, permissions, or native tools
-  (`agent-instructions`, `pi-tools`, `workspace-read`). Runs on both Linux and Windows CI.
+  Pi-backed tool adapters (`src/filesystem/{edit,glob,grep,write}.test.ts`,
+  `src/process/shell.test.ts`) and Host harness suites that exercise OS-sensitive paths,
+  links/junctions, permissions, or native tools (`agent-instructions`, `agent-skills-roots`,
+  `pi-tools`, `workspace-read`). Runs on both Linux and Windows CI.
 - **OS-agnostic Host integration (`integration` project in `packages/host-plugins`)**:
   multi-turn Flue/SQLite/compaction/skills/presets/trajectory suites. New
   `packages/host-plugins/test/*.test.ts` files belong here by default; register a file in

@@ -6,7 +6,7 @@ const piSetup = fileURLToPath(new URL('./test/fixtures/setup-pi.ts', import.meta
 const windowsCi = Boolean(process.env.CI) && process.platform === 'win32';
 
 const unitTests = [
-  'src/**/*.test.ts',
+  'src/filesystem/read.test.ts',
   'test/auth.test.ts',
   'test/desktop-auth.test.ts',
   'test/http-routes.test.ts',
@@ -15,7 +15,13 @@ const unitTests = [
 ];
 
 const platformIntegrationTests = [
+  'src/filesystem/edit.test.ts',
+  'src/filesystem/glob.test.ts',
+  'src/filesystem/grep.test.ts',
+  'src/filesystem/write.test.ts',
+  'src/process/shell.test.ts',
   'test/agent-instructions.test.ts',
+  'test/agent-skills-roots.test.ts',
   'test/pi-tools.test.ts',
   'test/workspace-read.test.ts',
 ];
@@ -53,7 +59,7 @@ export default defineConfig({
         root,
         test: {
           name: 'integration',
-          include: ['test/**/*.test.ts'],
+          include: ['src/**/*.test.ts', 'test/**/*.test.ts'],
           exclude: [...unitTests, ...platformIntegrationTests],
           ...harnessTestConfig,
         },
