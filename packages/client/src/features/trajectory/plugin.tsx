@@ -39,10 +39,10 @@ function TrajectoryPane({
     client?.getSnapshot(session.id),
   );
   useEffect(() => {
-    if (active && !session.isDraft && valid) {
+    if (active && !session.isDraft && !session.savingDraft && valid) {
       return client?.observe(session.id, term);
     }
-  }, [client, active, session.id, session.isDraft, term, valid]);
+  }, [client, active, session.id, session.isDraft, session.savingDraft, term, valid]);
 
   return (
     <Suspense fallback={<TrajectoryViewFrame />}>

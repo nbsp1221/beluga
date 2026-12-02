@@ -418,7 +418,8 @@ function createSubmissionClient({
         ...draft,
         ...created,
         isDraft: false,
-        savingDraft: false,
+        // Keep savingDraft active until the first Flue submission is accepted.
+        savingDraft: true,
       }));
     } catch (error) {
       // An uncertain transport outcome keeps the original binding available for retry.
@@ -444,7 +445,8 @@ function createSubmissionClient({
       if (!session || !text) {
         return;
       }
-      if (session.isDraft) {
+      const wasDraft = Boolean(session.isDraft);
+      if (wasDraft) {
         await saveDraftSession(id, session);
       }
 
@@ -453,15 +455,24 @@ function createSubmissionClient({
       const delivery = existing?.text === text ? existing : { text, key: uuid() };
       pendingDeliveries.set(id, delivery);
       const client = connect(id);
-      const receipt = await client.send({
-        message: { kind: 'user', body: text },
-        idempotencyKey: delivery.key,
-        signal,
-      });
+      let receipt: Awaited<ReturnType<typeof client.send>>;
+      try {
+        receipt = await client.send({
+          message: { kind: 'user', body: text },
+          idempotencyKey: delivery.key,
+          signal,
+        });
+      } catch (error) {
+        if (wasDraft) {
+          update(id, (current) => ({ ...current, savingDraft: false }));
+        }
+        throw error;
+      }
 
       pendingDeliveries.delete(id);
       update(id, (session) => ({
         ...session,
+        ...(wasDraft ? { savingDraft: false } : {}),
         draft: session.draft.trim() === text ? '' : session.draft,
       }));
       refreshActive(id);

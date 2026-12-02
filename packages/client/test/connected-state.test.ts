@@ -1,4 +1,8 @@
-import type { ConversationUsage, SessionSummary } from '@workspace/protocol/host';
+import {
+  type ConversationUsage,
+  type SessionSummary,
+  createSessionSchema,
+} from '@workspace/protocol/host';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
 import type { HostRequest } from '../src/transport/host-http.js';
@@ -197,4 +201,78 @@ test('connected trajectory plugin consumes hostTransport and aborts on runtime d
 
   await runtime.dispose();
   expect(transport.signal.aborted).toBe(true);
+});
+
+test('keeps savingDraft active until the first Flue submission finishes and clears it on failure', async ({
+  onTestFinished,
+}) => {
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const firstSend = deferred<Response>();
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>(() => firstSend.promise);
+  const client = createConnectedConversation({
+    signal: new AbortController().signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'workspace', name: 'Workspace', path: '/workspace' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('workspace');
+  client.setDraft(draftId, 'Hello Beluga');
+
+  const sending = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(fetchHost).toHaveBeenCalledTimes(1));
+
+  // After POST /api/conversations succeeds, savingDraft remains true until Flue accepts or fails.
+  const midFlight = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(midFlight?.isDraft).toBe(false);
+  expect(midFlight?.savingDraft).toBe(true);
+
+  firstSend.resolve(new Response(JSON.stringify({ error: 'Unavailable' }), { status: 503 }));
+  await expect(sending).rejects.toThrow();
+
+  const afterFailure = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(afterFailure?.isDraft).toBe(false);
+  expect(afterFailure?.savingDraft).toBe(false);
+  expect(afterFailure?.draft).toBe('Hello Beluga');
 });

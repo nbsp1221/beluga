@@ -111,7 +111,7 @@ export function Conversation({
   }
 
   const session = snapshot.sessions.find((item) => item.id === id);
-  const observableId = session?.isDraft ? undefined : session?.id;
+  const observableId = session?.isDraft || session?.savingDraft ? undefined : session?.id;
   useEffect(() => client.activity?.observe(), [client]);
   useEffect(() => {
     if (observableId) {
