@@ -334,32 +334,15 @@ export function Composer({
                 onChange={(settings) => void changeRunSettings(settings)}
               />
             )}
-            <ShellButton
-              label={
-                stopping
-                  ? 'Stopping response'
-                  : canStop
-                    ? 'Stop response'
-                    : submitting
-                      ? 'Sending message'
-                      : 'Send message'
-              }
-              size="icon-lg"
-              variant={showStopAction ? 'secondary' : 'default'}
-              className="rounded-full"
-              focusableWhenDisabled={submitting || stopping}
-              disabled={stopping || (!canStop && (submitting || sendingBlocked))}
-              type={showStopAction ? 'button' : 'submit'}
-              onClick={canStop ? () => void stop() : undefined}
-            >
-              {showProgress ? (
-                <Spinner aria-hidden="true" className="motion-reduce:animate-none" />
-              ) : canStop ? (
-                <Square aria-hidden="true" className="fill-current" />
-              ) : (
-                <ArrowUp />
-              )}
-            </ShellButton>
+            <ComposerActionButton
+              stopping={stopping}
+              submitting={submitting}
+              canStop={canStop}
+              showStopAction={showStopAction}
+              showProgress={showProgress}
+              sendingBlocked={sendingBlocked}
+              onStop={() => void stop()}
+            />
           </div>
         </div>
       </div>
@@ -369,6 +352,53 @@ export function Composer({
         settingsError={settingsError}
       />
     </form>
+  );
+}
+
+function ComposerActionButton({
+  stopping,
+  submitting,
+  canStop,
+  showStopAction,
+  showProgress,
+  sendingBlocked,
+  onStop,
+}: {
+  stopping: boolean;
+  submitting: boolean;
+  canStop: boolean;
+  showStopAction: boolean;
+  showProgress: boolean;
+  sendingBlocked: boolean;
+  onStop: () => void;
+}) {
+  return (
+    <ShellButton
+      label={
+        stopping
+          ? 'Stopping response'
+          : canStop
+            ? 'Stop response'
+            : submitting
+              ? 'Sending message'
+              : 'Send message'
+      }
+      size="icon-lg"
+      variant={showStopAction ? 'secondary' : 'default'}
+      className="rounded-full"
+      focusableWhenDisabled={submitting || stopping}
+      disabled={stopping || (!canStop && (submitting || sendingBlocked))}
+      type={showStopAction ? 'button' : 'submit'}
+      onClick={canStop ? onStop : undefined}
+    >
+      {showProgress ? (
+        <Spinner aria-hidden="true" className="motion-reduce:animate-none" />
+      ) : canStop ? (
+        <Square aria-hidden="true" className="fill-current" />
+      ) : (
+        <ArrowUp />
+      )}
+    </ShellButton>
   );
 }
 
