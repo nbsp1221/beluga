@@ -37,5 +37,19 @@ export default defineConfig({
       },
     }),
   ],
-  vite: { plugins: [tailwindcss()] },
+  vite: {
+    plugins: [tailwindcss()],
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              // Streamdown loads this parser with Markdown, independent of the site demo shell.
+              { name: 'markdown-html-parser', test: /[\\/]node_modules[\\/]parse5[\\/]/ },
+            ],
+          },
+        },
+      },
+    },
+  },
 });

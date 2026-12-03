@@ -1,4 +1,8 @@
-import type { ConversationUsage, SessionSummary } from '@workspace/protocol/host';
+import {
+  type ConversationUsage,
+  type SessionSummary,
+  createSessionSchema,
+} from '@workspace/protocol/host';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
 import type { HostRequest } from '../src/transport/host-http.js';
@@ -197,4 +201,190 @@ test('connected trajectory plugin consumes hostTransport and aborts on runtime d
 
   await runtime.dispose();
   expect(transport.signal.aborted).toBe(true);
+});
+
+test('keeps savingDraft active until the first Flue submission finishes and clears it on failure', async ({
+  onTestFinished,
+}) => {
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const firstSend = deferred<Response>();
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>(() => firstSend.promise);
+  const client = createConnectedConversation({
+    signal: new AbortController().signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'workspace', name: 'Workspace', path: '/workspace' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('workspace');
+  client.setDraft(draftId, 'Hello Beluga');
+
+  const sending = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(fetchHost).toHaveBeenCalledTimes(1));
+
+  // After POST /api/conversations succeeds, savingDraft remains true until Flue accepts or fails.
+  const midFlight = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(midFlight?.isDraft).toBe(false);
+  expect(midFlight?.savingDraft).toBe(true);
+
+  firstSend.resolve(new Response(JSON.stringify({ error: 'Unavailable' }), { status: 503 }));
+  await expect(sending).rejects.toThrow();
+
+  const afterFailure = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(afterFailure?.isDraft).toBe(false);
+  expect(afterFailure?.savingDraft).toBe(false);
+  expect(afterFailure?.draft).toBe('Hello Beluga');
+});
+
+test('clears savingDraft when an accepted retry finishes before the initial first send', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const firstSend = deferred<Response>();
+  const retrySend = deferred<Response>();
+  const idempotencyKeys: unknown[] = [];
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (typeof parsed === 'object' && parsed !== null && 'idempotencyKey' in parsed) {
+        idempotencyKeys.push(parsed.idempotencyKey);
+      }
+      return idempotencyKeys.length === 1 ? firstSend.promise : retrySend.promise;
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'workspace', name: 'Workspace', path: '/workspace' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('workspace');
+  client.setDraft(draftId, 'Hello Beluga');
+
+  const first = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(1));
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+
+  const retry = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
+  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
+
+  retrySend.resolve(
+    Response.json(
+      {
+        submissionId: 'sub-1',
+        streamUrl: `http://localhost/api/conversations/${draftId}`,
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+
+  await vi.waitFor(() => {
+    const accepted = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+    expect(accepted?.savingDraft).toBe(false);
+    expect(accepted?.draft).toBe('');
+  });
+
+  firstSend.resolve(new Response(JSON.stringify({ error: 'Timeout' }), { status: 504 }));
+  await expect(first).rejects.toThrow();
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
+
+  controller.abort();
+  await retry.catch(() => undefined);
 });

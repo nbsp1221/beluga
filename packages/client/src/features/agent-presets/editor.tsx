@@ -25,7 +25,15 @@ import {
 import { Spinner } from '@workspace/ui/components/spinner';
 import { Textarea } from '@workspace/ui/components/textarea';
 import { ArrowLeft, Check, Plus } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { AgentPresetsClient } from './contract.js';
 
 const blankPreset: AgentPresetInput = {
@@ -159,83 +167,18 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
       !original &&
       Boolean(draft.name || draft.description || draft.instructions || draft.capabilities.length);
     return (
-      <FieldGroup>
-        {catalog.presets.length > 0 && (
-          <Field orientation="responsive">
-            <FieldLabel htmlFor={id + '-default'}>Default for new chats</FieldLabel>
-            <Select
-              value={catalog.defaultPresetId}
-              disabled={settingDefault}
-              onValueChange={(value) => {
-                if (value && value !== catalog.defaultPresetId) {
-                  void setDefault(value);
-                }
-              }}
-            >
-              <SelectTrigger id={id + '-default'} className="touch-target min-w-0">
-                <SelectValue placeholder="Choose an agent preset">
-                  {catalog.presets.find(({ id }) => id === catalog.defaultPresetId)?.name}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent align="end" alignItemWithTrigger={false}>
-                <SelectGroup>
-                  {catalog.presets.map((preset) => (
-                    <SelectItem key={preset.id} value={preset.id} className="touch-target">
-                      {preset.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          </Field>
-        )}
-        <Button
-          ref={listButtonRef}
-          type="button"
-          variant="outline"
-          className="touch-target w-full"
-          onClick={() => edit()}
-        >
-          <Plus data-icon="inline-start" /> {newDraft ? 'Resume new preset' : 'New preset'}
-        </Button>
-        {catalog.presets.length ? (
-          <ul className="divide-y">
-            {catalog.presets.map((preset) => (
-              <li key={preset.id} className="py-3 first:pt-0 last:pb-0">
-                <Field orientation="responsive">
-                  <FieldContent>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <FieldTitle>{preset.name}</FieldTitle>
-                      {preset.id === catalog.defaultPresetId && (
-                        <Badge variant="secondary">Default for new chats</Badge>
-                      )}
-                    </div>
-                    {preset.description && (
-                      <FieldDescription>{preset.description}</FieldDescription>
-                    )}
-                  </FieldContent>
-                  <Button
-                    id={id + '-edit-' + preset.id}
-                    type="button"
-                    variant="outline"
-                    className="touch-target"
-                    aria-label={`Edit ${preset.name}`}
-                    onClick={() => edit(preset)}
-                  >
-                    Edit
-                  </Button>
-                </Field>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <FieldDescription>No agent presets yet.</FieldDescription>
-        )}
-        <FieldError>{error}</FieldError>
-        <span role="status" className="sr-only">
-          {status}
-        </span>
-      </FieldGroup>
+      <AgentPresetList
+        id={id}
+        presets={catalog.presets}
+        defaultPresetId={catalog.defaultPresetId}
+        settingDefault={settingDefault}
+        newDraft={newDraft}
+        listButtonRef={listButtonRef}
+        error={error}
+        status={status}
+        onSetDefault={(value) => void setDefault(value)}
+        onEdit={edit}
+      />
     );
   }
 
@@ -356,5 +299,107 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
         </div>
       </FieldGroup>
     </form>
+  );
+}
+
+function AgentPresetList({
+  id,
+  presets,
+  defaultPresetId,
+  settingDefault,
+  newDraft,
+  listButtonRef,
+  error,
+  status,
+  onSetDefault,
+  onEdit,
+}: {
+  id: string;
+  presets: readonly AgentPreset[];
+  defaultPresetId: string | null;
+  settingDefault: boolean;
+  newDraft: boolean;
+  listButtonRef: RefObject<HTMLButtonElement | null>;
+  error: string;
+  status: string;
+  onSetDefault: (presetId: string) => void;
+  onEdit: (preset?: AgentPreset) => void;
+}) {
+  return (
+    <FieldGroup>
+      {presets.length > 0 && (
+        <Field orientation="responsive">
+          <FieldLabel htmlFor={id + '-default'}>Default for new chats</FieldLabel>
+          <Select
+            value={defaultPresetId}
+            disabled={settingDefault}
+            onValueChange={(value) => {
+              if (value && value !== defaultPresetId) {
+                onSetDefault(value);
+              }
+            }}
+          >
+            <SelectTrigger id={id + '-default'} className="touch-target min-w-0">
+              <SelectValue placeholder="Choose an agent preset">
+                {presets.find((preset) => preset.id === defaultPresetId)?.name}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end" alignItemWithTrigger={false}>
+              <SelectGroup>
+                {presets.map((preset) => (
+                  <SelectItem key={preset.id} value={preset.id} className="touch-target">
+                    {preset.name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
+      )}
+      <Button
+        ref={listButtonRef}
+        type="button"
+        variant="outline"
+        className="touch-target w-full"
+        onClick={() => onEdit()}
+      >
+        <Plus data-icon="inline-start" /> {newDraft ? 'Resume new preset' : 'New preset'}
+      </Button>
+      {presets.length ? (
+        <ul className="divide-y">
+          {presets.map((preset) => (
+            <li key={preset.id} className="py-3 first:pt-0 last:pb-0">
+              <Field orientation="responsive">
+                <FieldContent>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FieldTitle>{preset.name}</FieldTitle>
+                    {preset.id === defaultPresetId && (
+                      <Badge variant="secondary">Default for new chats</Badge>
+                    )}
+                  </div>
+                  {preset.description && <FieldDescription>{preset.description}</FieldDescription>}
+                </FieldContent>
+                <Button
+                  id={id + '-edit-' + preset.id}
+                  type="button"
+                  variant="outline"
+                  className="touch-target"
+                  aria-label={`Edit ${preset.name}`}
+                  onClick={() => onEdit(preset)}
+                >
+                  Edit
+                </Button>
+              </Field>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <FieldDescription>No agent presets yet.</FieldDescription>
+      )}
+      <FieldError>{error}</FieldError>
+      <span role="status" className="sr-only">
+        {status}
+      </span>
+    </FieldGroup>
   );
 }

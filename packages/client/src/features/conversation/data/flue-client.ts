@@ -1,9 +1,9 @@
 import { type FlueConversationPart, type FlueConversationState, createFlueClient } from '@flue/sdk';
 import {
   CONVERSATION_PATH,
+  conversationFailureMessage,
   skillInvocationAttributesSchema,
   workspaceInstructionChanges,
-  conversationFailureMessage,
 } from '@workspace/protocol/host';
 import type { AssistantMessagePart, Message, TurnActivity } from '../contract.js';
 

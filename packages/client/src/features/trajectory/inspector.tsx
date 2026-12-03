@@ -268,6 +268,103 @@ function InstructionContextDetails({
   );
 }
 
+function SummaryMetadata({
+  record,
+  request,
+  model,
+  modelRequest,
+  status,
+  linkedModelRequest,
+  onTurn,
+  onRecord,
+  onModelRequest,
+}: {
+  record?: TrajectoryRecord;
+  request: TrajectoryRequest;
+  model?: Extract<TrajectoryRecord, { kind: 'assistant' }>;
+  modelRequest: boolean;
+  status: TrajectoryRequest['status'];
+  linkedModelRequest?: TrajectoryRecord;
+  onTurn: () => void;
+  onRecord: (record: TrajectoryRecord) => void;
+  onModelRequest: (record: TrajectoryRecord) => void;
+}) {
+  return (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1">
+      {record && (
+        <>
+          <dt className="text-muted-foreground">Hierarchy</dt>
+          <dd>
+            <Button size="xs" variant="link" className="touch-target px-0" onClick={onTurn}>
+              Turn
+              <ChevronRight />
+            </Button>
+            {linkedModelRequest && (
+              <Button
+                size="xs"
+                variant="link"
+                className="touch-target"
+                onClick={() => onModelRequest(linkedModelRequest)}
+              >
+                Model request
+                <ChevronRight />
+              </Button>
+            )}
+          </dd>
+        </>
+      )}
+      {record?.kind !== 'user' && (
+        <>
+          <dt className="text-muted-foreground">Status</dt>
+          <dd className={status === 'failed' ? 'text-destructive' : undefined}>
+            {statusLabels[status]}
+          </dd>
+        </>
+      )}
+      {modelRequest && model?.model && (
+        <>
+          <dt className="text-muted-foreground">Model</dt>
+          <dd>{model.model}</dd>
+        </>
+      )}
+      {modelRequest && model?.provider && (
+        <>
+          <dt className="text-muted-foreground">Provider</dt>
+          <dd>{model.provider}</dd>
+        </>
+      )}
+      {model?.contextCompacted && (
+        <>
+          <dt className="text-muted-foreground">Context</dt>
+          <dd>Includes a compaction summary</dd>
+        </>
+      )}
+      {modelRequest && model?.text && (
+        <>
+          <dt className="text-muted-foreground">Result</dt>
+          <dd>
+            <Button
+              size="xs"
+              variant="link"
+              className="touch-target px-0"
+              onClick={() => onRecord(model)}
+            >
+              {model.compactionId ? 'Summary result' : 'Assistant message'}
+              <ChevronRight />
+            </Button>
+          </dd>
+        </>
+      )}
+      {!record && (
+        <>
+          <dt className="text-muted-foreground">Tool calls</dt>
+          <dd>{request.records.filter((item) => item.kind === 'tool').length}</dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
 export function TrajectoryInspector({
   sessionId,
   loadModelInput,
@@ -299,7 +396,7 @@ export function TrajectoryInspector({
   const message = record?.kind === 'user' || record?.kind === 'assistant' ? record : undefined;
   const status = tool?.status ?? model?.status ?? compaction?.status ?? request.status;
   const parentId = (tool ?? context)?.modelRequestId;
-  const parent = parentId && request.records.find(({ id }) => id === parentId);
+  const parent = parentId ? request.records.find(({ id }) => id === parentId) : undefined;
   const linkedModelRequest = parent ?? (modelRequest ? undefined : model);
   const error = tool?.error ?? compaction?.error ?? (!record ? request.error : undefined);
 
@@ -433,78 +530,17 @@ export function TrajectoryInspector({
         ))}
       </PaneTabsList>
       <TabsContent value="Summary" className={`${tabBody} space-y-3`}>
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1">
-          {record && (
-            <>
-              <dt className="text-muted-foreground">Hierarchy</dt>
-              <dd>
-                <Button size="xs" variant="link" className="touch-target px-0" onClick={onTurn}>
-                  Turn
-                  <ChevronRight />
-                </Button>
-                {linkedModelRequest && (
-                  <Button
-                    size="xs"
-                    variant="link"
-                    className="touch-target"
-                    onClick={() => onModelRequest(linkedModelRequest)}
-                  >
-                    Model request
-                    <ChevronRight />
-                  </Button>
-                )}
-              </dd>
-            </>
-          )}
-          {record?.kind !== 'user' && (
-            <>
-              <dt className="text-muted-foreground">Status</dt>
-              <dd className={status === 'failed' ? 'text-destructive' : undefined}>
-                {statusLabels[status]}
-              </dd>
-            </>
-          )}
-          {modelRequest && model?.model && (
-            <>
-              <dt className="text-muted-foreground">Model</dt>
-              <dd>{model.model}</dd>
-            </>
-          )}
-          {modelRequest && model?.provider && (
-            <>
-              <dt className="text-muted-foreground">Provider</dt>
-              <dd>{model.provider}</dd>
-            </>
-          )}
-          {model?.contextCompacted && (
-            <>
-              <dt className="text-muted-foreground">Context</dt>
-              <dd>Includes a compaction summary</dd>
-            </>
-          )}
-          {modelRequest && model?.text && (
-            <>
-              <dt className="text-muted-foreground">Result</dt>
-              <dd>
-                <Button
-                  size="xs"
-                  variant="link"
-                  className="touch-target px-0"
-                  onClick={() => onRecord(model)}
-                >
-                  {model.compactionId ? 'Summary result' : 'Assistant message'}
-                  <ChevronRight />
-                </Button>
-              </dd>
-            </>
-          )}
-          {!record && (
-            <>
-              <dt className="text-muted-foreground">Tool calls</dt>
-              <dd>{request.records.filter((item) => item.kind === 'tool').length}</dd>
-            </>
-          )}
-        </dl>
+        <SummaryMetadata
+          record={record}
+          request={request}
+          model={model}
+          modelRequest={modelRequest}
+          status={status}
+          linkedModelRequest={linkedModelRequest}
+          onTurn={onTurn}
+          onRecord={onRecord}
+          onModelRequest={onModelRequest}
+        />
         {compaction && (
           <CompactionSummary
             record={compaction}

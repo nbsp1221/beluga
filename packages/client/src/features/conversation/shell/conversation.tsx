@@ -111,7 +111,8 @@ export function Conversation({
   }
 
   const session = snapshot.sessions.find((item) => item.id === id);
-  const observableId = session?.isDraft ? undefined : session?.id;
+  const persistedId = session?.isDraft ? undefined : session?.id;
+  const observableId = session?.savingDraft ? undefined : persistedId;
   useEffect(() => client.activity?.observe(), [client]);
   useEffect(() => {
     if (observableId) {
@@ -127,15 +128,10 @@ export function Conversation({
     session?.isDraft ? session.id : undefined,
   );
   useEffect(() => {
-    if (
-      !routeId &&
-      !mobile &&
-      client.initialSessionId &&
-      observableId === client.initialSessionId
-    ) {
-      void navigate(`/chat/${observableId}`, { replace: true });
+    if (!routeId && !mobile && client.initialSessionId && persistedId === client.initialSessionId) {
+      void navigate(`/chat/${persistedId}`, { replace: true });
     }
-  }, [client.initialSessionId, mobile, navigate, observableId, routeId]);
+  }, [client.initialSessionId, mobile, navigate, persistedId, routeId]);
 
   const [search, setSearch] = useSearchParams();
   const [mode, setMode] = useState('Standard mode');

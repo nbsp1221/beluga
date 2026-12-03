@@ -13,6 +13,10 @@ import { type Components, Streamdown, defaultComponents } from 'streamdown';
 
 function FencedCode({ value, language }: { value: string; language: string }) {
   const lines = useHighlightedCode(value, language);
+  const numberedLines = lines.map((content, position) => ({
+    lineKey: `${language}:${position + 1}`,
+    content,
+  }));
   return (
     <CodeBlock>
       <CodeBlockHeader>
@@ -26,8 +30,8 @@ function FencedCode({ value, language }: { value: string; language: string }) {
         </CodeBlockActions>
       </CodeBlockHeader>
       <CodeBlockContent lineNumbers>
-        {lines.map((line, index) => (
-          <CodeBlockLine key={index}>{line}</CodeBlockLine>
+        {numberedLines.map(({ lineKey, content }) => (
+          <CodeBlockLine key={lineKey}>{content}</CodeBlockLine>
         ))}
       </CodeBlockContent>
     </CodeBlock>
