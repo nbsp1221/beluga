@@ -464,7 +464,9 @@ function createSubmissionClient({
         });
       } catch (error) {
         if (wasDraft) {
-          update(id, (current) => ({ ...current, savingDraft: false }));
+          update(id, (current) =>
+            current.savingDraft ? { ...current, savingDraft: false } : current,
+          );
         }
         throw error;
       }
@@ -472,7 +474,7 @@ function createSubmissionClient({
       pendingDeliveries.delete(id);
       update(id, (session) => ({
         ...session,
-        ...(wasDraft ? { savingDraft: false } : {}),
+        ...(session.savingDraft ? { savingDraft: false } : {}),
         draft: session.draft.trim() === text ? '' : session.draft,
       }));
       refreshActive(id);
