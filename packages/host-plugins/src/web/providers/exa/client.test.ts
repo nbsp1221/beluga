@@ -293,3 +293,119 @@ test('classifies caller abort and timeout failures that occur while reading a re
     code: 'WEB_TIMEOUT',
   });
 });
+
+test('ignores uncorrelated SSE events before a matching reply and preserves null-ID JSON-RPC errors', async () => {
+  const sseWithNoise = [
+    'event: message',
+    'data: {"jsonrpc":"2.0","error":{"code":-32000,"message":"Transient notice"}}',
+    '',
+    'event: message',
+    'data: {"jsonrpc":"2.0","result":{"content":[]}}',
+    '',
+    'event: message',
+    `data: ${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              results: [{ url: 'https://matched.example/doc', title: 'Matched Result' }],
+            }),
+          },
+        ],
+      },
+    })}`,
+    '',
+    '',
+  ].join('\n');
+
+  const matchedSearch = createExaSearchClient({
+    fetch: () =>
+      Promise.resolve(
+        new Response(sseWithNoise, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ),
+  });
+  expect(await matchedSearch({ query: 'matched' })).toEqual({
+    sources: [{ url: 'https://matched.example/doc', title: 'Matched Result' }],
+    truncated: false,
+  });
+
+  const standaloneNullIdError = createExaSearchClient({
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: 'Rate limit exceeded' },
+        }),
+      ),
+  });
+  await expect(standaloneNullIdError({ query: 'null id' })).rejects.toMatchObject({
+    code: 'WEB_RATE_LIMITED',
+    message: 'Rate limit exceeded',
+  });
+});
+
+test('parses a large fragmented SSE line in small chunks and rejects asynchronously when apiKey resolver throws', async () => {
+  const largeSnippet = 'a'.repeat(120_000);
+  const sseText = `event: message\ndata: ${JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    result: {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            results: [
+              {
+                url: 'https://chunked.example/page',
+                title: 'Chunked Page',
+                highlights: [largeSnippet],
+              },
+            ],
+          }),
+        },
+      ],
+    },
+  })}\n\n`;
+  const bytes = Buffer.from(sseText, 'utf8');
+
+  const fragmented = createExaSearchClient({
+    fetch: () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              for (let offset = 0; offset < bytes.length; offset += 1024) {
+                controller.enqueue(bytes.subarray(offset, offset + 1024));
+              }
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      ),
+  });
+  const result = await fragmented({ query: 'fragmented' });
+  expect(result.sources[0]?.url).toBe('https://chunked.example/page');
+  expect(result.sources[0]?.snippet?.length).toBe(120_000);
+
+  const throwingResolver = createExaSearchClient({
+    apiKey: () => {
+      throw new Error('Credential store locked');
+    },
+    fetch: vi.fn<typeof fetch>(),
+  });
+  let caught: unknown;
+  const promise = throwingResolver({ query: 'locked' }).catch((error: unknown) => {
+    caught = error;
+  });
+  await promise;
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught instanceof Error ? caught.message : '').toBe('Credential store locked');
+});

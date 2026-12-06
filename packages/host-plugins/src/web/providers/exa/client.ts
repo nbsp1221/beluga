@@ -155,15 +155,25 @@ function isRateLimitMessage(message: string) {
   return /\b429\b|rate\s*limit|too many requests|quota/i.test(message);
 }
 
-function matchMcpEnvelope(candidate: unknown, expectedId: number): McpEnvelope | undefined {
+type ClassifiedMcpEnvelope =
+  | { kind: 'match'; envelope: McpEnvelope }
+  | { kind: 'uncorrelated-error'; envelope: McpEnvelope };
+
+function classifyMcpEnvelope(
+  candidate: unknown,
+  expectedId: number,
+): ClassifiedMcpEnvelope | undefined {
   const parsed = v.safeParse(mcpEnvelopeSchema, candidate);
   if (!parsed.success || (!parsed.output.result && !parsed.output.error)) {
     return undefined;
   }
-  if (parsed.output.id !== undefined && parsed.output.id !== expectedId) {
-    return undefined;
+  if (parsed.output.id === expectedId) {
+    return { kind: 'match', envelope: parsed.output };
   }
-  return parsed.output;
+  if (parsed.output.error && (parsed.output.id === null || parsed.output.id === undefined)) {
+    return { kind: 'uncorrelated-error', envelope: parsed.output };
+  }
+  return undefined;
 }
 
 function decodeMcpEnvelope(envelope: McpEnvelope): WebSearchResult {
@@ -203,7 +213,7 @@ function decodeMcpEnvelope(envelope: McpEnvelope): WebSearchResult {
 function parseSseDataEvent(
   dataLines: readonly string[],
   expectedId: number,
-): McpEnvelope | undefined {
+): ClassifiedMcpEnvelope | undefined {
   if (dataLines.length === 0) {
     return undefined;
   }
@@ -211,16 +221,7 @@ function parseSseDataEvent(
   if (!raw || raw === '[DONE]') {
     return undefined;
   }
-  return matchMcpEnvelope(parseJsonSafe(raw), expectedId);
-}
-
-function extractSseLine(buffer: string) {
-  const newline = buffer.indexOf('\n');
-  if (newline === -1) {
-    return undefined;
-  }
-  const line = buffer.slice(0, newline).replace(/\r$/, '');
-  return { line, rest: buffer.slice(newline + 1) };
+  return classifyMcpEnvelope(parseJsonSafe(raw), expectedId);
 }
 
 async function readMcpSseResponse(
@@ -235,17 +236,43 @@ async function readMcpSseResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let total = 0;
-  let lineBuffer = '';
+  let lineParts: string[] = [];
   let dataLines: string[] = [];
+  let fallbackError: McpEnvelope | undefined;
 
-  function processLine(line: string): McpEnvelope | undefined {
-    if (line === '') {
-      const envelope = parseSseDataEvent(dataLines, expectedId);
+  function flushLine(line: string): McpEnvelope | undefined {
+    const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (normalized === '') {
+      const classified = parseSseDataEvent(dataLines, expectedId);
       dataLines = [];
-      return envelope;
+      if (classified?.kind === 'match') {
+        return classified.envelope;
+      }
+      if (classified?.kind === 'uncorrelated-error') {
+        fallbackError ??= classified.envelope;
+      }
+      return undefined;
     }
-    if (line.startsWith('data:')) {
-      dataLines.push(line.slice(5).trimStart());
+    if (normalized.startsWith('data:')) {
+      dataLines.push(normalized.slice(5).trimStart());
+    }
+    return undefined;
+  }
+
+  function feedText(text: string): McpEnvelope | undefined {
+    let start = 0;
+    for (let nl = text.indexOf('\n', start); nl !== -1; nl = text.indexOf('\n', start)) {
+      const fragment = text.slice(start, nl);
+      const line = lineParts.length > 0 ? `${lineParts.join('')}${fragment}` : fragment;
+      lineParts = [];
+      const matched = flushLine(line);
+      if (matched) {
+        return matched;
+      }
+      start = nl + 1;
+    }
+    if (start < text.length) {
+      lineParts.push(text.slice(start));
     }
     return undefined;
   }
@@ -261,27 +288,36 @@ async function readMcpSseResponse(
         await reader.cancel().catch(() => undefined);
         throw new WebError('WEB_PROVIDER_ERROR', 'Exa search response exceeded the size limit.');
       }
-      lineBuffer += decoder.decode(value, { stream: true });
-      for (let next = extractSseLine(lineBuffer); next; next = extractSseLine(lineBuffer)) {
-        lineBuffer = next.rest;
-        const envelope = processLine(next.line);
-        if (envelope) {
-          await reader.cancel().catch(() => undefined);
-          return decodeMcpEnvelope(envelope);
-        }
+      const matched = feedText(decoder.decode(value, { stream: true }));
+      if (matched) {
+        await reader.cancel().catch(() => undefined);
+        return decodeMcpEnvelope(matched);
       }
     }
 
-    lineBuffer += decoder.decode();
-    if (lineBuffer.length > 0) {
-      const envelope = processLine(lineBuffer.replace(/\r$/, ''));
-      if (envelope) {
-        return decodeMcpEnvelope(envelope);
+    const trailingText = decoder.decode();
+    if (trailingText) {
+      const matched = feedText(trailingText);
+      if (matched) {
+        return decodeMcpEnvelope(matched);
       }
     }
-    const trailing = parseSseDataEvent(dataLines, expectedId);
-    if (trailing) {
-      return decodeMcpEnvelope(trailing);
+    if (lineParts.length > 0) {
+      const matched = flushLine(lineParts.join(''));
+      lineParts = [];
+      if (matched) {
+        return decodeMcpEnvelope(matched);
+      }
+    }
+    const finalEvent = parseSseDataEvent(dataLines, expectedId);
+    if (finalEvent?.kind === 'match') {
+      return decodeMcpEnvelope(finalEvent.envelope);
+    }
+    if (finalEvent?.kind === 'uncorrelated-error') {
+      fallbackError ??= finalEvent.envelope;
+    }
+    if (fallbackError) {
+      return decodeMcpEnvelope(fallbackError);
     }
   } finally {
     reader.releaseLock();
@@ -357,7 +393,7 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
     return raw?.trim() || undefined;
   }
 
-  return function search(
+  return async function search(
     request: WebSearchRequest,
     callerSignal?: AbortSignal,
   ): Promise<WebSearchResult> {
@@ -423,11 +459,11 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
         return readMcpSseResponse(response, MCP_REQUEST_ID);
       }
       const body = await readBoundedText(response);
-      const envelope = matchMcpEnvelope(parseJsonSafe(body), MCP_REQUEST_ID);
-      if (!envelope) {
+      const classified = classifyMcpEnvelope(parseJsonSafe(body), MCP_REQUEST_ID);
+      if (!classified) {
         throw new WebError('WEB_PROVIDER_ERROR', 'Exa MCP returned an unreadable response.');
       }
-      return decodeMcpEnvelope(envelope);
+      return decodeMcpEnvelope(classified.envelope);
     });
   };
 }
