@@ -86,6 +86,7 @@ export async function setupHarness(
   initial = [fileReadCapability],
   beforeToolCall?: Parameters<typeof fixtureProvider>[1],
   makeProvider = fixtureProvider,
+  extraPlugins: readonly Plugin[] = [],
 ) {
   const timings: string[] = [];
   const setupStarted = performance.now();
@@ -167,6 +168,7 @@ export async function setupHarness(
       createAgentPresetsHost(registered.map(({ service }) => service)),
       createHarnessHost({ origin, databasePath }),
       ...registered.map(({ plugin }) => plugin),
+      ...extraPlugins,
       workspaceFileAccessPolicy,
       createWorkspaceHost(`${databasePath}.catalog`),
       createFixtureAuth(sessions),

@@ -5,6 +5,7 @@ import { fileReadCapability } from '@workspace/host-plugins/agent-capabilities/f
 import { fileSearchCapability } from '@workspace/host-plugins/agent-capabilities/file/search';
 import { fileWriteCapability } from '@workspace/host-plugins/agent-capabilities/file/write';
 import { shellExecCapability } from '@workspace/host-plugins/agent-capabilities/shell';
+import { webSearchCapability } from '@workspace/host-plugins/agent-capabilities/web/search';
 import { agentInstructionsCapability } from '@workspace/host-plugins/agent-instructions/host';
 import { createAgentPresetsHost } from '@workspace/host-plugins/agent-presets/host';
 import { agentSkillsCapability } from '@workspace/host-plugins/agent-skills/host';
@@ -13,6 +14,8 @@ import { createHarnessHost } from '@workspace/host-plugins/harness/host';
 import { authenticatedHttpHost, httpHost } from '@workspace/host-plugins/http/host';
 import { createModelProvidersHost } from '@workspace/host-plugins/model-providers/host';
 import { createTrajectoryHost } from '@workspace/host-plugins/trajectory/host';
+import { createWebHost } from '@workspace/host-plugins/web/host';
+import { createExaWebSearchHost } from '@workspace/host-plugins/web/providers/exa';
 import { workspaceFileAccessPolicy } from '@workspace/host-plugins/workspace/file-mutations/host';
 import { createWorkspaceHost, workspaceCatalogPath } from '@workspace/host-plugins/workspace/host';
 import initialAgentPreset from './initial-agent-preset.json' with { type: 'json' };
@@ -22,6 +25,7 @@ const toolCapabilities = [
   fileSearchCapability,
   fileWriteCapability,
   shellExecCapability,
+  webSearchCapability,
 ];
 
 export interface HostHarnessOptions {
@@ -53,6 +57,8 @@ export function hostPlugins(options: HostOptions): Plugin[] {
       workspaceFileAccessPolicy,
       createTrajectoryHost(`${options.harness.databasePath}.trajectory`),
       createModelProvidersHost(options.harness.openProviders),
+      createWebHost(),
+      createExaWebSearchHost(),
       ...agentCapabilities.map(({ plugin }) => plugin),
       createAgentPresetsHost(
         agentCapabilities.map(({ service }) => service),

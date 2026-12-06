@@ -55,6 +55,18 @@
       "types": "./dist/agent-capabilities/shell/host.d.ts",
       "default": "./dist/agent-capabilities/shell/host.js"
     },
+    "./agent-capabilities/web/search": {
+      "types": "./dist/agent-capabilities/web/search/host.d.ts",
+      "default": "./dist/agent-capabilities/web/search/host.js"
+    },
+    "./web/host": {
+      "types": "./dist/web/host.d.ts",
+      "default": "./dist/web/host.js"
+    },
+    "./web/providers/exa": {
+      "types": "./dist/web/providers/exa/host.d.ts",
+      "default": "./dist/web/providers/exa/host.js"
+    },
     "./auth/host": {
       "types": "./dist/auth/host.d.ts",
       "default": "./dist/auth/host.js"

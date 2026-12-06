@@ -3,19 +3,13 @@ import type { Plugin, Services } from '@workspace/runtime';
 import type { workspaceToolAccess } from '../workspace/tool-access.js';
 import type { AgentToolRegistration, OnFiles } from './tool.js';
 
-export type AgentCapability = AgentToolCapability | AgentContextCapability;
-
-interface AgentToolCapability {
+export interface AgentCapability {
   metadata: AgentCapabilityMetadata;
-  createTools(
+  createTools?(
     this: void,
     access: Pick<ReturnType<typeof workspaceToolAccess>, 'cwd' | 'checkPermission'>,
   ): readonly AgentToolRegistration[];
-}
-
-export interface AgentContextCapability {
-  metadata: AgentCapabilityMetadata;
-  useContext(
+  useContext?(
     cwd: string | undefined,
     sessionId: string,
     contextWindow?: number,

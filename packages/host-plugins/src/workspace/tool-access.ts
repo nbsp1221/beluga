@@ -36,13 +36,15 @@ export function workspaceToolAccess(
     cwd,
     checkPermission,
     authorize: async () => {
-      const current = await realpath(cwd).catch(() => undefined);
-      if (
-        !current ||
-        relative(cwd, current) ||
-        sessions.workspaceRootForSession(sessionId) !== cwd
-      ) {
-        throw new Error('The workspace is unavailable.');
+      if (access !== undefined) {
+        const current = await realpath(cwd).catch(() => undefined);
+        if (
+          !current ||
+          relative(cwd, current) ||
+          sessions.workspaceRootForSession(sessionId) !== cwd
+        ) {
+          throw new Error('The workspace is unavailable.');
+        }
       }
       checkPermission();
     },

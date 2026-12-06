@@ -357,12 +357,10 @@ function createPresetAgent(
       settings.model.slice(0, separator),
       settings.model.slice(separator + 1),
     );
-    const fileHooks = capabilities
-      .filter((capability) => 'useContext' in capability)
-      .flatMap((capability) => {
-        const { onFiles } = capability.useContext(cwd, sessionId, window);
-        return onFiles ? [onFiles] : [];
-      });
+    const fileHooks = capabilities.flatMap((capability) => {
+      const { onFiles } = capability.useContext?.(cwd, sessionId, window) ?? {};
+      return onFiles ? [onFiles] : [];
+    });
     const onFiles =
       fileHooks.length > 0
         ? async (paths: readonly string[], toolCallId: string, signal?: AbortSignal) => {
@@ -372,19 +370,19 @@ function createPresetAgent(
           }
         : undefined;
     const mode = catalog.sessionAccessMode(sessionId);
-    const tools = capabilities
-      .filter((capability) => 'createTools' in capability)
-      .flatMap(({ metadata, createTools }) => {
-        if (!allowsTools(metadata.access, mode)) {
-          return [];
-        }
-        const { cwd, checkPermission, authorize } = workspaceToolAccess(
-          sessions,
-          sessionId,
-          metadata,
-        );
-        return createTools({ cwd, checkPermission }).map((tool) => tool.bind(authorize, onFiles));
-      });
+    const tools = capabilities.flatMap((capability) => {
+      if (!capability.createTools || !allowsTools(capability.metadata.access, mode)) {
+        return [];
+      }
+      const { cwd, checkPermission, authorize } = workspaceToolAccess(
+        sessions,
+        sessionId,
+        capability.metadata,
+      );
+      return capability
+        .createTools({ cwd, checkPermission })
+        .map((tool) => tool.bind(authorize, onFiles));
+    });
     tools.forEach(useTool);
     return preset.instructions;
   }

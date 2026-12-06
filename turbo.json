@@ -44,7 +44,7 @@
     "dev": {
       "dependsOn": ["^build"],
       "env": ["PORT", "HOST_URL"],
-      "passThroughEnv": ["CODEX_HOME", "SystemRoot"],
+      "passThroughEnv": ["CODEX_HOME", "EXA_API_KEY", "SystemRoot"],
       "cache": false,
       "persistent": true
     },
