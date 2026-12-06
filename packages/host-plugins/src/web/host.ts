@@ -1,4 +1,5 @@
 import type { Plugin } from '@workspace/runtime';
+import './contract.js';
 import {
   WebError,
   type WebSearchProvider,
@@ -9,6 +10,10 @@ import {
 
 export interface WebHostOptions {
   searchProvider?: string;
+}
+
+interface RegisteredSearchProvider {
+  readonly provider: WebSearchProvider;
 }
 
 function capSearchResult(result: WebSearchResult, maxResults?: number): WebSearchResult {
@@ -31,28 +36,28 @@ export function createWebHost(options: WebHostOptions = {}): Plugin {
     requires: [],
     provides: ['web'],
     setup(context) {
-      const providers = new Map<string, WebSearchProvider>();
+      const providers = new Map<string, RegisteredSearchProvider>();
       const configuredId = options.searchProvider?.trim() || undefined;
 
       function resolveProvider(): WebSearchProvider {
         if (configuredId) {
-          const provider = providers.get(configuredId);
-          if (!provider) {
+          const entry = providers.get(configuredId);
+          if (!entry) {
             throw new WebError(
               'WEB_PROVIDER_CONFIGURED_MISSING',
               `Configured web search provider "${configuredId}" is not registered.`,
             );
           }
-          if (!isUsable(provider)) {
+          if (!isUsable(entry.provider)) {
             throw new WebError(
               'WEB_PROVIDER_CONFIGURED_UNAVAILABLE',
               `Configured web search provider "${configuredId}" is unavailable.`,
             );
           }
-          return provider;
+          return entry.provider;
         }
 
-        const usable = [...providers.values()].filter(isUsable);
+        const usable = [...providers.values()].map(({ provider }) => provider).filter(isUsable);
         if (usable.length === 0) {
           throw new WebError(
             'WEB_PROVIDER_UNAVAILABLE',
@@ -81,15 +86,21 @@ export function createWebHost(options: WebHostOptions = {}): Plugin {
               `Duplicate web search provider: ${provider.id}`,
             );
           }
-          providers.set(provider.id, provider);
+          const entry: RegisteredSearchProvider = { provider };
+          providers.set(provider.id, entry);
+          let active = true;
           return () => {
-            if (providers.get(provider.id) === provider) {
+            if (!active) {
+              return;
+            }
+            active = false;
+            if (providers.get(provider.id) === entry) {
               providers.delete(provider.id);
             }
           };
         },
         listSearchProviders(): readonly WebSearchProviderInfo[] {
-          return [...providers.values()].map(({ id, title, description }) => ({
+          return [...providers.values()].map(({ provider: { id, title, description } }) => ({
             id,
             ...(title ? { title } : {}),
             ...(description ? { description } : {}),

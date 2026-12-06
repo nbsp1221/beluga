@@ -1,5 +1,15 @@
+import type { Socket } from 'node:net';
+import { type RequestListener, createServer } from 'node:http';
 import { expect, test, vi } from 'vitest';
 import { DEFAULT_EXA_MCP_URL, DEFAULT_EXA_REST_URL, createExaSearchClient } from './client.js';
+
+function serverPort(server: ReturnType<typeof createServer>) {
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Expected an IP server address.');
+  }
+  return address.port;
+}
 
 function sseResponse(payload: unknown) {
   return new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, {
@@ -164,5 +174,122 @@ test('handles empty MCP results and classifies rate limits, JSON-RPC errors, and
   });
   await expect(abortedSearch({ query: 'cancelled' }, controller.signal)).rejects.toMatchObject({
     code: 'WEB_ABORTED',
+  });
+});
+
+test('rejects malformed REST responses missing results while accepting an empty results array', async () => {
+  const malformed = createExaSearchClient({
+    apiKey: 'exa-test-key',
+    fetch: () => Promise.resolve(Response.json({ message: 'Search temporarily unavailable' })),
+  });
+  await expect(malformed({ query: 'outage' })).rejects.toMatchObject({
+    code: 'WEB_PROVIDER_ERROR',
+  });
+
+  const empty = createExaSearchClient({
+    apiKey: 'exa-test-key',
+    fetch: () => Promise.resolve(Response.json({ results: [] })),
+  });
+  expect(await empty({ query: 'empty' })).toEqual({ sources: [], truncated: false });
+});
+
+async function startLocalServer(
+  handler: RequestListener,
+  onTestFinished: (fn: () => Promise<void>) => void,
+) {
+  const openSockets = new Set<Socket>();
+  const server = createServer(handler);
+  server.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  onTestFinished(async () => {
+    for (const socket of openSockets) {
+      socket.destroy();
+    }
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+  });
+  return serverPort(server);
+}
+
+test('finishes SSE MCP searches as soon as the matching response arrives even if the stream stays open', async ({
+  onTestFinished,
+}) => {
+  const port = await startLocalServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n');
+    res.write(
+      `event: message\ndata: ${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                results: [{ url: 'https://stream.example/ok', title: 'Streamed Result' }],
+              }),
+            },
+          ],
+        },
+      })}\n\n`,
+    );
+    // Intentionally keep the SSE response open after sending the matching result.
+  }, onTestFinished);
+
+  const search = createExaSearchClient({
+    mcpUrl: `http://127.0.0.1:${port}/mcp`,
+    timeoutMs: 2_000,
+  });
+
+  const result = await search({ query: 'open stream' });
+  expect(result).toEqual({
+    sources: [{ url: 'https://stream.example/ok', title: 'Streamed Result' }],
+    truncated: false,
+  });
+});
+
+test('classifies caller abort and timeout failures that occur while reading a response body', async ({
+  onTestFinished,
+}) => {
+  let flushedBody: (() => void) | undefined;
+  const port = await startLocalServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"results":[');
+    flushedBody?.();
+  }, onTestFinished);
+
+  const restUrl = `http://127.0.0.1:${port}/search`;
+
+  const abortController = new AbortController();
+  flushedBody = () => {
+    setTimeout(() => abortController.abort(), 20);
+  };
+  const abortClient = createExaSearchClient({
+    apiKey: 'exa-test-key',
+    restUrl,
+    timeoutMs: 5_000,
+  });
+  await expect(
+    abortClient({ query: 'cancel mid-body' }, abortController.signal),
+  ).rejects.toMatchObject({
+    code: 'WEB_ABORTED',
+  });
+
+  flushedBody = undefined;
+  const timeoutClient = createExaSearchClient({
+    apiKey: 'exa-test-key',
+    restUrl,
+    timeoutMs: 80,
+  });
+  await expect(timeoutClient({ query: 'timeout mid-body' })).rejects.toMatchObject({
+    code: 'WEB_TIMEOUT',
   });
 });

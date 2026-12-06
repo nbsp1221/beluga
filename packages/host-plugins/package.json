@@ -59,6 +59,10 @@
       "types": "./dist/agent-capabilities/web/search/host.d.ts",
       "default": "./dist/agent-capabilities/web/search/host.js"
     },
+    "./web/contract": {
+      "types": "./dist/web/contract.d.ts",
+      "default": "./dist/web/contract.js"
+    },
     "./web/host": {
       "types": "./dist/web/host.d.ts",
       "default": "./dist/web/host.js"

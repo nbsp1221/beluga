@@ -36,11 +36,34 @@ function truncateText(text: string, maxChars: number) {
   if (text.length <= maxChars) {
     return text;
   }
-  return `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  if (maxChars <= 0) {
+    return '';
+  }
+  if (maxChars === 1) {
+    return '…';
+  }
+  let end = maxChars - 1;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return `${text.slice(0, end).trimEnd()}…`;
 }
 
 function escapeLinkLabel(label: string) {
   return label.replace(/[[\]\r\n]/g, ' ').trim();
+}
+
+function formatMarkdownDestination(url: string) {
+  if (!/[()<>\\\s]/.test(url)) {
+    return url;
+  }
+  const safe = url
+    .replaceAll('\\', '%5C')
+    .replaceAll('<', '%3C')
+    .replaceAll('>', '%3E')
+    .replace(/\s/g, (char) => encodeURIComponent(char));
+  return `<${safe}>`;
 }
 
 function mergeRoundRobin(
@@ -91,9 +114,10 @@ function formatSearchOutput({
     lines.push('Sources:');
     for (const source of sources) {
       const label = escapeLinkLabel(source.title || source.url) || source.url;
+      const destination = formatMarkdownDestination(source.url);
       const snippet = source.snippet ? ` — ${truncateText(source.snippet, snippetMaxChars)}` : '';
       const date = source.publishedAt ? ` (${source.publishedAt})` : '';
-      lines.push(`- [${label}](${source.url})${snippet}${date}`);
+      lines.push(`- [${label}](${destination})${snippet}${date}`);
     }
     if (truncated) {
       lines.push('', `(Showing the first ${sources.length} sources. Refine the query for more.)`);

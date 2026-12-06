@@ -125,3 +125,42 @@ test('checks authorization before executing searches', async ({ onTestFinished }
   );
   expect(search).not.toHaveBeenCalled();
 });
+
+test('preserves URLs with parentheses in markdown citations and avoids invalid Unicode truncation', async ({
+  onTestFinished,
+}) => {
+  const emojiBoundary = `${'a'.repeat(698)}📄 trailing details`;
+  const { runtime, run } = await setupTool(() =>
+    Promise.resolve({
+      sources: [
+        {
+          url: 'https://example.org/docs?q=)',
+          title: 'Paren Docs',
+          snippet: emojiBoundary,
+        },
+      ],
+      truncated: false,
+    }),
+  );
+  onTestFinished(() => runtime.dispose());
+
+  const output = await run({ queries: ['parens and emoji'] }, 'call-7');
+  expect(output).toContain('- [Paren Docs](<https://example.org/docs?q=)>)');
+  expect(
+    typeof output === 'string' && Buffer.from(output, 'utf8').toString('utf8') === output,
+  ).toBe(true);
+  expect(output).toContain(`${'a'.repeat(698)}…`);
+
+  const oneChar = await setupTool(
+    () =>
+      Promise.resolve({
+        sources: [{ url: 'https://example.org/one', title: 'One', snippet: 'abcdef' }],
+        truncated: false,
+      }),
+    { snippetMaxChars: 1 },
+  );
+  onTestFinished(() => oneChar.runtime.dispose());
+
+  const tiny = await oneChar.run({ queries: ['tiny'] }, 'call-8');
+  expect(tiny).toContain('- [One](https://example.org/one) — …');
+});

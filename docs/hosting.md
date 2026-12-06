@@ -159,9 +159,9 @@ Expand a skill in Chat to read the loaded instructions. In Trajectory, **System 
 
 ## Web search
 
-Select **Web search** (`web.search`) in an agent preset to give conversations the `web_search` tool. New installations include it in Standard; existing presets and conversations keep their saved capabilities until you edit them.
+Select **Web search** (`web.search`) in an agent preset to give conversations the `web_search` tool. New installations include it in Standard. Existing presets keep their saved capabilities until you edit them, and existing conversations remain pinned to the preset version they started with.
 
-By default, Beluga sends search queries from the Host to Exa's public MCP endpoint (`https://mcp.exa.ai/mcp`) without requiring an API key. Anonymous usage shares public rate limits, and queries leave the Host—disable **Web search** in presets used for strictly private or offline work. To use your own Exa account and higher limits, set `EXA_API_KEY` in the Host environment; Beluga then routes searches through Exa's REST API (`https://api.exa.ai/search`) using that key.
+By default, Beluga sends search queries from the Host to Exa's public MCP endpoint (`https://mcp.exa.ai/mcp`) without requiring an API key. Anonymous usage shares public rate limits, and queries leave the Host. For strictly private or offline work, disable **Web search** in the preset and start a new conversation with the edited preset (or choose a preset without **Web search**), because editing a preset does not remove tools from conversations already pinned to an earlier version. To use your own Exa account and higher limits, set `EXA_API_KEY` in the Host environment; Beluga then routes searches through Exa's REST API (`https://api.exa.ai/search`) using that key.
 
 ## Diagnose connection problems
 

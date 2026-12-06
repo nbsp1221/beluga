@@ -35,9 +35,8 @@ test('registers, lists, and disposes search providers while rejecting duplicates
   unregister();
   expect(web.listSearchProviders()).toEqual([]);
 
-  // A stale remover cannot remove a later registration with the same id.
-  const replacement = makeProvider('exa');
-  web.registerSearchProvider(replacement);
+  // A stale remover cannot remove a later registration, even for the same provider object.
+  web.registerSearchProvider(first);
   unregister();
   expect(web.listSearchProviders()).toHaveLength(1);
 });

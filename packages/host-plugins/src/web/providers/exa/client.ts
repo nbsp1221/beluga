@@ -11,6 +11,7 @@ export const DEFAULT_EXA_REST_URL = 'https://api.exa.ai/search';
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_NUM_RESULTS = 10;
+const MCP_REQUEST_ID = 1;
 
 export interface ExaSearchOptions {
   apiKey?: string | (() => string | undefined);
@@ -30,7 +31,7 @@ const exaResultItemSchema = v.object({
 });
 
 const exaPayloadSchema = v.object({
-  results: v.optional(v.array(exaResultItemSchema)),
+  results: v.array(exaResultItemSchema),
 });
 
 const mcpContentBlockSchema = v.object({
@@ -39,6 +40,7 @@ const mcpContentBlockSchema = v.object({
 });
 
 const mcpEnvelopeSchema = v.object({
+  id: v.optional(v.nullable(v.union([v.string(), v.number()]))),
   result: v.optional(
     v.object({
       content: v.optional(v.array(mcpContentBlockSchema)),
@@ -52,6 +54,8 @@ const mcpEnvelopeSchema = v.object({
     }),
   ),
 });
+
+type McpEnvelope = v.InferOutput<typeof mcpEnvelopeSchema>;
 
 function collapseWhitespace(value: string) {
   return value.replace(/\s+/g, ' ').trim();
@@ -87,7 +91,7 @@ function normalizeExaResults(raw: unknown): WebSearchResult {
 
   const seen = new Set<string>();
   const sources: WebSearchSource[] = [];
-  for (const item of parsed.output.results ?? []) {
+  for (const item of parsed.output.results) {
     const url = item.url.trim();
     if (!url || !isHttpUrl(url) || seen.has(url)) {
       continue;
@@ -139,37 +143,6 @@ async function readBoundedText(response: Response, maxBytes = MAX_RESPONSE_BYTES
   return Buffer.concat(chunks, total).toString('utf8');
 }
 
-function parseSseJsonPayloads(body: string): unknown[] {
-  const payloads: unknown[] = [];
-  let dataLines: string[] = [];
-
-  function flush() {
-    if (dataLines.length === 0) {
-      return;
-    }
-    const raw = dataLines.join('\n').trim();
-    dataLines = [];
-    if (!raw || raw === '[DONE]') {
-      return;
-    }
-    try {
-      payloads.push(JSON.parse(raw));
-    } catch {
-      // Ignore non-JSON SSE control/keepalive lines.
-    }
-  }
-
-  for (const line of body.split(/\r?\n/)) {
-    if (line === '') {
-      flush();
-    } else if (line.startsWith('data:')) {
-      dataLines.push(line.slice(5).trimStart());
-    }
-  }
-  flush();
-  return payloads;
-}
-
 function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -182,22 +155,18 @@ function isRateLimitMessage(message: string) {
   return /\b429\b|rate\s*limit|too many requests|quota/i.test(message);
 }
 
-function decodeMcpResponse(body: string, contentType: string): WebSearchResult {
-  const candidates = contentType.includes('text/event-stream')
-    ? parseSseJsonPayloads(body)
-    : [parseJsonSafe(body)];
-
-  let envelope: v.InferOutput<typeof mcpEnvelopeSchema> | undefined;
-  for (const candidate of candidates) {
-    const parsed = v.safeParse(mcpEnvelopeSchema, candidate);
-    if (parsed.success && (parsed.output.result || parsed.output.error)) {
-      envelope = parsed.output;
-    }
+function matchMcpEnvelope(candidate: unknown, expectedId: number): McpEnvelope | undefined {
+  const parsed = v.safeParse(mcpEnvelopeSchema, candidate);
+  if (!parsed.success || (!parsed.output.result && !parsed.output.error)) {
+    return undefined;
   }
-
-  if (!envelope) {
-    throw new WebError('WEB_PROVIDER_ERROR', 'Exa MCP returned an unreadable response.');
+  if (parsed.output.id !== undefined && parsed.output.id !== expectedId) {
+    return undefined;
   }
+  return parsed.output;
+}
+
+function decodeMcpEnvelope(envelope: McpEnvelope): WebSearchResult {
   if (envelope.error) {
     const message = envelope.error.message?.trim() || 'Exa MCP search failed.';
     throw new WebError(
@@ -231,6 +200,96 @@ function decodeMcpResponse(body: string, contentType: string): WebSearchResult {
   return normalizeExaResults(payload);
 }
 
+function parseSseDataEvent(
+  dataLines: readonly string[],
+  expectedId: number,
+): McpEnvelope | undefined {
+  if (dataLines.length === 0) {
+    return undefined;
+  }
+  const raw = dataLines.join('\n').trim();
+  if (!raw || raw === '[DONE]') {
+    return undefined;
+  }
+  return matchMcpEnvelope(parseJsonSafe(raw), expectedId);
+}
+
+function extractSseLine(buffer: string) {
+  const newline = buffer.indexOf('\n');
+  if (newline === -1) {
+    return undefined;
+  }
+  const line = buffer.slice(0, newline).replace(/\r$/, '');
+  return { line, rest: buffer.slice(newline + 1) };
+}
+
+async function readMcpSseResponse(
+  response: Response,
+  expectedId: number,
+  maxBytes = MAX_RESPONSE_BYTES,
+): Promise<WebSearchResult> {
+  if (!response.body) {
+    throw new WebError('WEB_PROVIDER_ERROR', 'Exa MCP returned an unreadable response.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let total = 0;
+  let lineBuffer = '';
+  let dataLines: string[] = [];
+
+  function processLine(line: string): McpEnvelope | undefined {
+    if (line === '') {
+      const envelope = parseSseDataEvent(dataLines, expectedId);
+      dataLines = [];
+      return envelope;
+    }
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+    return undefined;
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new WebError('WEB_PROVIDER_ERROR', 'Exa search response exceeded the size limit.');
+      }
+      lineBuffer += decoder.decode(value, { stream: true });
+      for (let next = extractSseLine(lineBuffer); next; next = extractSseLine(lineBuffer)) {
+        lineBuffer = next.rest;
+        const envelope = processLine(next.line);
+        if (envelope) {
+          await reader.cancel().catch(() => undefined);
+          return decodeMcpEnvelope(envelope);
+        }
+      }
+    }
+
+    lineBuffer += decoder.decode();
+    if (lineBuffer.length > 0) {
+      const envelope = processLine(lineBuffer.replace(/\r$/, ''));
+      if (envelope) {
+        return decodeMcpEnvelope(envelope);
+      }
+    }
+    const trailing = parseSseDataEvent(dataLines, expectedId);
+    if (trailing) {
+      return decodeMcpEnvelope(trailing);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  throw new WebError('WEB_PROVIDER_ERROR', 'Exa MCP returned an unreadable response.');
+}
+
 function classifyHttpError(status: number, body: string): WebError {
   const detail = collapseWhitespace(body).slice(0, 240);
   if (status === 429) {
@@ -255,13 +314,11 @@ function classifyHttpError(status: number, body: string): WebError {
   );
 }
 
-async function runRequest(
-  fetchImpl: typeof fetch,
-  url: string,
-  init: RequestInit,
+async function executeRequest<T>(
   callerSignal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<Response> {
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   if (callerSignal?.aborted) {
     throw new WebError('WEB_ABORTED', 'Web search was aborted.');
   }
@@ -269,7 +326,7 @@ async function runRequest(
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 
   try {
-    return await fetchImpl(url, { ...init, redirect: 'error', signal });
+    return await run(signal);
   } catch (error) {
     if (error instanceof WebError) {
       throw error;
@@ -300,18 +357,16 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
     return raw?.trim() || undefined;
   }
 
-  return async function search(
+  return function search(
     request: WebSearchRequest,
-    signal?: AbortSignal,
+    callerSignal?: AbortSignal,
   ): Promise<WebSearchResult> {
     const numResults = request.maxResults ?? DEFAULT_NUM_RESULTS;
     const apiKey = resolveApiKey();
 
-    if (apiKey) {
-      const response = await runRequest(
-        fetchImpl,
-        restUrl,
-        {
+    return executeRequest(callerSignal, timeoutMs, async (signal) => {
+      if (apiKey) {
+        const response = await fetchImpl(restUrl, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -323,25 +378,21 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
             numResults,
             contents: { highlights: true },
           }),
-        },
-        signal,
-        timeoutMs,
-      );
-      const body = await readBoundedText(response);
-      if (!response.ok) {
-        throw classifyHttpError(response.status, body);
+          redirect: 'error',
+          signal,
+        });
+        const body = await readBoundedText(response);
+        if (!response.ok) {
+          throw classifyHttpError(response.status, body);
+        }
+        const payload = parseJsonSafe(body);
+        if (payload === undefined) {
+          throw new WebError('WEB_PROVIDER_ERROR', 'Exa REST API returned invalid JSON.');
+        }
+        return normalizeExaResults(payload);
       }
-      const payload = parseJsonSafe(body);
-      if (payload === undefined) {
-        throw new WebError('WEB_PROVIDER_ERROR', 'Exa REST API returned invalid JSON.');
-      }
-      return normalizeExaResults(payload);
-    }
 
-    const response = await runRequest(
-      fetchImpl,
-      mcpUrl,
-      {
+      const response = await fetchImpl(mcpUrl, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -349,7 +400,7 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
-          id: 1,
+          id: MCP_REQUEST_ID,
           method: 'tools/call',
           params: {
             name: 'web_search_advanced_exa',
@@ -361,14 +412,22 @@ export function createExaSearchClient(options: ExaSearchOptions = {}) {
             },
           },
         }),
-      },
-      signal,
-      timeoutMs,
-    );
-    const body = await readBoundedText(response);
-    if (!response.ok) {
-      throw classifyHttpError(response.status, body);
-    }
-    return decodeMcpResponse(body, response.headers.get('content-type') ?? '');
+        redirect: 'error',
+        signal,
+      });
+      if (!response.ok) {
+        throw classifyHttpError(response.status, await readBoundedText(response));
+      }
+      const contentType = response.headers.get('content-type') ?? '';
+      if (contentType.includes('text/event-stream')) {
+        return readMcpSseResponse(response, MCP_REQUEST_ID);
+      }
+      const body = await readBoundedText(response);
+      const envelope = matchMcpEnvelope(parseJsonSafe(body), MCP_REQUEST_ID);
+      if (!envelope) {
+        throw new WebError('WEB_PROVIDER_ERROR', 'Exa MCP returned an unreadable response.');
+      }
+      return decodeMcpEnvelope(envelope);
+    });
   };
 }
