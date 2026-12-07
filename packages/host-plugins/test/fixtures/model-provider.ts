@@ -14,6 +14,7 @@ const toolInput = v.objectWithRest(
     v.string(),
     v.number(),
     v.boolean(),
+    v.array(v.string()),
     v.array(v.object({ oldText: v.string(), newText: v.string() })),
   ]),
 );

@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-11-26
+last_reviewed: 2026-12-04
 ---
 
 # Host a Beluga server
@@ -156,6 +156,12 @@ Type `/` at the start of the composer to find a skill, or type `/<name>` as a wo
 Beluga loads the full `SKILL.md` body on invocation. The source file can be up to 1 MiB, and the full request is subject to the model's context window. Keep longer reference material in separate files. After compaction, the current catalog is available for another invocation. Earlier skill bodies follow the conversation's normal compaction behavior.
 
 Expand a skill in Chat to read the loaded instructions. In Trajectory, **System Prompt** shows the list offered to the model. A manual invocation appears in a **Context** row, and a model invocation appears in the **skill** tool result. You can search Trajectory by skill name.
+
+## Web search
+
+Select **Web search** (`web.search`) in an agent preset to give conversations the `web_search` tool. New installations include it in Standard. Existing presets keep their saved capabilities until you edit them, and existing conversations remain pinned to the preset version they started with.
+
+By default, Beluga sends search queries from the Host to Exa's public MCP endpoint (`https://mcp.exa.ai/mcp`) without requiring an API key. Anonymous usage shares public rate limits, and queries leave the Host. For strictly private or offline work, disable **Web search** in the preset and start a new conversation with the edited preset (or choose a preset without **Web search**), because editing a preset does not remove tools from conversations already pinned to an earlier version. To use your own Exa account and higher limits, set `EXA_API_KEY` in the Host environment; Beluga then routes searches through Exa's REST API (`https://api.exa.ai/search`) using that key.
 
 ## Diagnose connection problems
 

@@ -6,7 +6,10 @@ const piSetup = fileURLToPath(new URL('./test/fixtures/setup-pi.ts', import.meta
 const windowsCi = Boolean(process.env.CI) && process.platform === 'win32';
 
 const unitTests = [
+  'src/agent-capabilities/web/search/host.test.ts',
   'src/filesystem/read.test.ts',
+  'src/web/host.test.ts',
+  'src/web/providers/exa/client.test.ts',
   'test/auth.test.ts',
   'test/desktop-auth.test.ts',
   'test/http-routes.test.ts',

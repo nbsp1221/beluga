@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-04
 ---
 
 # 현재 아키텍처
@@ -100,6 +100,8 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 **제품 플러그인**은 Host나 웹의 시작 시점에 서비스와 자원 수명을 연결한다. 프리셋에서 고르는 **에이전트 기능**은 제품 플러그인이 제공하는 [서비스 계약](../packages/host-plugins/src/agent-capabilities/host.ts)이다. 기능은 안정적인 ID와 편집기용 메타데이터를 제공하고, 선택한 에이전트에 도구 또는 컨텍스트를 등록한다. Host 조립이 플러그인과 서비스 이름을 한 목록에서 선택한다.
 
 [하네스 Host](../packages/host-plugins/src/harness/host.ts)는 세션에 고정된 프리셋과 접근 모드에 따라 도구를 골라 Flue `useTool`로 등록한다. 기능 플러그인의 `host.ts`가 모델 이름을 정하고 [공통 등록 함수](../packages/host-plugins/src/agent-capabilities/tool.ts)에서 [Pi 어댑터](../packages/host-plugins/src/pi/tool.ts)와 [세션 권한](../packages/host-plugins/src/workspace/tool-access.ts)을 연결한다. 어댑터는 Pi의 스키마·인자 준비·실행 결과를 변환하고, 등록 함수는 호출 ID와 중단 신호를 넘긴다. 현재 연결은 텍스트 결과를 지원한다. 중복 기능 ID는 Host 시작 시 거절하고, 필요한 기능이 빠진 세션의 새 생성·전송도 거절한다. [Flue 도구 등록](https://flueframework.com/docs/guide/tools/)
+
+[웹 서비스 플러그인](../packages/host-plugins/src/web/host.ts)은 공급자 중립 검색 [계약](../packages/host-plugins/src/web/contract.ts)과 공급자 등록·선택·결과 상한 정책을 소유하며 자체 네트워크 호출을 하지 않는다. [Exa 검색 공급자 플러그인](../packages/host-plugins/src/web/providers/exa/host.ts)이 `web` 서비스에 기본 검색 백엔드를 등록한다(기본값은 키 없는 Exa 공개 MCP, `EXA_API_KEY`가 설정되면 Exa REST API 사용). [Web search 기능 플러그인](../packages/host-plugins/src/agent-capabilities/web/search/host.ts)(`web.search`)은 프리셋에 포함된 세션에서만 `web_search` 도구와 비신뢰 데이터·출처 인용 지침(`useInstruction`)을 등록한다. 파일·셸 권한과 독립이므로 모든 실행 모드에서 사용할 수 있으며, 외부 통신 안내와 선택 환경변수는 [Host 운영](hosting.md#web-search)에 둔다.
 
 [프로젝트 지침 플러그인](../packages/host-plugins/src/agent-instructions/host.ts)은 프리셋에 포함된 세션에서만 전역·프로젝트 지침을 읽는다. 첫 요청에서 초기 지침을, 성공한 파일 작업 뒤에는 변경된 지침을 출처가 붙은 Flue 신호로 추가한다. 파일 작업은 병렬로 실행하고, 같은 대화의 지침 탐색·상태 반영·신호 발행은 순서대로 처리한다. 모델은 신호를 사용자 역할의 컨텍스트로 받고, SDK 이력의 신호는 Chat에 표시한다. [Flue 2.3.1 패치](../patches/@flue__runtime@2.3.1.patch)는 시작 훅의 상태 반영과 요청에 포함되는 지침 신호 관찰을 지원한다. 재시작과 압축 뒤에는 모델에 보이는 이력과 전송 대기열의 지침 신호에서 적용 중인 경로와 버전을 복원한다. 저장 상태는 압축에서 빠진 범위와 읽었던 본문을 다시 확인하는 데 사용한다. 재시작·압축과 파일 작업은 같은 코드로 지침 범위를 읽고 추가·변경·제거를 계산한다. 읽을 수 없는 범위에서는 모델에 보이는 버전을 유지하고, 컨텍스트 초과 재시도를 포함한 다음 요청에 확인된 변경만 보낸다. Trajectory는 해당 요청의 출처를 기록하고 파일명과 본문을 기존 서버 검색에 포함한다. 파일 위치와 사용 규칙은 [Host 운영](hosting.md#project-instructions)에 둔다.
 
