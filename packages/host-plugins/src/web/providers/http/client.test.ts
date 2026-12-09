@@ -1,0 +1,200 @@
+import { expect, test, vi } from 'vitest';
+import type { DnsLookupFn } from './ssrf.js';
+import { type HttpFetchTransport, createHttpFetchClient } from './client.js';
+
+function makeStreamResponse(
+  chunks: Uint8Array[],
+  init: { status?: number; headers?: Record<string, string> } = {},
+) {
+  const status = init.status ?? 200;
+  const headers = new Headers(init.headers);
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+
+  return {
+    response: {
+      status,
+      ok: status >= 200 && status < 300,
+      headers,
+      body,
+      arrayBuffer: () => {
+        const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return Promise.resolve(out.buffer);
+      },
+    },
+    wasCancelled: () => cancelled,
+  };
+}
+
+test('fetches markdown directly and follows safe redirects while reporting finalUrl', async () => {
+  const transport = vi.fn<HttpFetchTransport>((url) => {
+    if (url === 'https://docs.example/start') {
+      return Promise.resolve(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/final' },
+        }),
+      );
+    }
+    return Promise.resolve(
+      new Response('# Final Page\n\nBody text.', {
+        status: 200,
+        headers: { 'content-type': 'text/markdown; charset=utf-8' },
+      }),
+    );
+  });
+
+  const client = createHttpFetchClient({ fetch: transport });
+  const result = await client.fetch({ url: 'https://docs.example/start' });
+
+  expect(result).toEqual({
+    url: 'https://docs.example/start',
+    finalUrl: 'https://docs.example/final',
+    contentType: 'text/markdown',
+    redirectCount: 1,
+    content: '# Final Page\n\nBody text.',
+    truncated: false,
+  });
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(transport.mock.calls[0]?.[1].headers.Accept).toContain('text/markdown');
+  await client.close();
+});
+
+test('blocks redirects targeting private or metadata IPs and enforces maxRedirects', async () => {
+  const ssrfRedirect = vi.fn<HttpFetchTransport>(() =>
+    Promise.resolve(
+      new Response(null, {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+      }),
+    ),
+  );
+
+  const client1 = createHttpFetchClient({ fetch: ssrfRedirect });
+  await expect(client1.fetch({ url: 'https://docs.example/bounce' })).rejects.toMatchObject({
+    code: 'WEB_BLOCKED_URL',
+  });
+  expect(ssrfRedirect).toHaveBeenCalledTimes(1);
+  await client1.close();
+
+  const loopRedirect = vi.fn<HttpFetchTransport>(() =>
+    Promise.resolve(
+      new Response(null, {
+        status: 301,
+        headers: { location: 'https://docs.example/loop' },
+      }),
+    ),
+  );
+
+  const client2 = createHttpFetchClient({ fetch: loopRedirect, maxRedirects: 2 });
+  await expect(client2.fetch({ url: 'https://docs.example/loop' })).rejects.toMatchObject({
+    code: 'WEB_TOO_MANY_REDIRECTS',
+  });
+  expect(loopRedirect).toHaveBeenCalledTimes(3);
+  await client2.close();
+});
+
+test('blocks DNS rebinding to loopback through the real undici Agent lookup hook', async () => {
+  const rebindLookup = vi.fn<DnsLookupFn>((_host, _opts, cb) => {
+    cb(null, [{ address: '127.0.0.1', family: 4 }]);
+  });
+
+  const client = createHttpFetchClient({ lookup: rebindLookup, timeoutMs: 2_000 });
+  await expect(client.fetch({ url: 'http://rebind.example/secret' })).rejects.toMatchObject({
+    code: 'WEB_BLOCKED_URL',
+  });
+  expect(rebindLookup).toHaveBeenCalled();
+  await client.close();
+});
+
+test('rejects unsupported content types, rate limits, HTTP errors, and oversized bodies early', async () => {
+  const binary = makeStreamResponse([new Uint8Array([1, 2, 3])], {
+    headers: { 'content-type': 'image/png' },
+  });
+  const clientBinary = createHttpFetchClient({
+    fetch: () => Promise.resolve(binary.response),
+  });
+  await expect(clientBinary.fetch({ url: 'https://docs.example/logo.png' })).rejects.toMatchObject({
+    code: 'WEB_UNSUPPORTED_CONTENT_TYPE',
+  });
+  expect(binary.wasCancelled()).toBe(true);
+  await clientBinary.close();
+
+  const oversized = makeStreamResponse(
+    [new Uint8Array(64), new Uint8Array(64), new Uint8Array(64)],
+    { headers: { 'content-type': 'text/plain' } },
+  );
+  const clientLarge = createHttpFetchClient({
+    maxBytes: 100,
+    fetch: () => Promise.resolve(oversized.response),
+  });
+  await expect(clientLarge.fetch({ url: 'https://docs.example/huge.txt' })).rejects.toMatchObject({
+    code: 'WEB_RESPONSE_TOO_LARGE',
+  });
+  expect(oversized.wasCancelled()).toBe(true);
+  await clientLarge.close();
+
+  const clientRateLimited = createHttpFetchClient({
+    fetch: () => Promise.resolve(new Response('slow down', { status: 429 })),
+  });
+  await expect(
+    clientRateLimited.fetch({ url: 'https://docs.example/limited' }),
+  ).rejects.toMatchObject({
+    code: 'WEB_RATE_LIMITED',
+  });
+  await clientRateLimited.close();
+
+  const clientNotFound = createHttpFetchClient({
+    fetch: () => Promise.resolve(new Response('missing', { status: 404 })),
+  });
+  await expect(clientNotFound.fetch({ url: 'https://docs.example/missing' })).rejects.toMatchObject(
+    {
+      code: 'WEB_PROVIDER_ERROR',
+    },
+  );
+  await clientNotFound.close();
+});
+
+test('classifies timeouts and caller aborts cleanly across body reads', async () => {
+  const slowTransport: HttpFetchTransport = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        reject(
+          init.signal.reason instanceof Error
+            ? init.signal.reason
+            : new DOMException('Aborted', 'AbortError'),
+        );
+      });
+    });
+
+  const timeoutClient = createHttpFetchClient({ fetch: slowTransport, timeoutMs: 25 });
+  await expect(timeoutClient.fetch({ url: 'https://docs.example/slow' })).rejects.toMatchObject({
+    code: 'WEB_TIMEOUT',
+  });
+  await timeoutClient.close();
+
+  const abortController = new AbortController();
+  const abortClient = createHttpFetchClient({ fetch: slowTransport, timeoutMs: 5_000 });
+  const promise = abortClient.fetch({ url: 'https://docs.example/slow' }, abortController.signal);
+  abortController.abort();
+  await expect(promise).rejects.toMatchObject({
+    code: 'WEB_ABORTED',
+  });
+  await abortClient.close();
+});

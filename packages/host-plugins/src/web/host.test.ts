@@ -1,6 +1,6 @@
 import { createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
-import { WebError, type WebSearchProvider } from './contract.js';
+import { WebError, type WebFetchProvider, type WebSearchProvider } from './contract.js';
 import { createWebHost } from './host.js';
 
 function makeProvider(id: string, overrides: Partial<WebSearchProvider> = {}): WebSearchProvider {
@@ -10,6 +10,26 @@ function makeProvider(id: string, overrides: Partial<WebSearchProvider> = {}): W
     search: vi.fn(() =>
       Promise.resolve({
         sources: [{ url: `https://${id}.example/1`, title: `${id} result` }],
+        truncated: false,
+      }),
+    ),
+    ...overrides,
+  };
+}
+
+function makeFetchProvider(
+  id: string,
+  overrides: Partial<WebFetchProvider> = {},
+): WebFetchProvider {
+  return {
+    id,
+    title: id.toUpperCase(),
+    fetch: vi.fn<WebFetchProvider['fetch']>((request) =>
+      Promise.resolve({
+        url: request.url,
+        finalUrl: request.url,
+        contentType: 'text/markdown',
+        content: `content from ${id}`,
         truncated: false,
       }),
     ),
@@ -113,5 +133,91 @@ test('uses a configured searchProvider and enforces maxResults truncation', asyn
   aborted.abort();
   await expect(web.search({ query: 'beluga' }, aborted.signal)).rejects.toMatchObject({
     code: 'WEB_ABORTED',
+  });
+});
+
+test('registers, lists, and disposes fetch providers while rejecting duplicates', async ({
+  onTestFinished,
+}) => {
+  const runtime = await createRuntime([createWebHost()]);
+  onTestFinished(() => runtime.dispose());
+  const web = runtime.get('web');
+
+  const http = makeFetchProvider('http', { description: 'Direct HTTP fetch' });
+  const unregister = web.registerFetchProvider(http);
+
+  expect(web.listFetchProviders()).toEqual([
+    { id: 'http', title: 'HTTP', description: 'Direct HTTP fetch' },
+  ]);
+  expect(() => web.registerFetchProvider(makeFetchProvider('http'))).toThrowError(WebError);
+
+  unregister();
+  expect(web.listFetchProviders()).toEqual([]);
+
+  web.registerFetchProvider(http);
+  unregister();
+  expect(web.listFetchProviders()).toHaveLength(1);
+});
+
+test('resolves fetch providers and enforces maxChars with surrogate-pair safety', async ({
+  onTestFinished,
+}) => {
+  const runtime = await createRuntime([createWebHost({ fetchProvider: 'http' })]);
+  onTestFinished(() => runtime.dispose());
+  const web = runtime.get('web');
+
+  await expect(web.fetch({ url: 'https://beluga.example' })).rejects.toMatchObject({
+    code: 'WEB_PROVIDER_CONFIGURED_MISSING',
+  });
+
+  web.registerFetchProvider(
+    makeFetchProvider('http', {
+      fetch: (request) =>
+        Promise.resolve({
+          url: request.url,
+          finalUrl: request.url,
+          contentType: 'text/plain',
+          content: 'ab😀cd',
+          truncated: false,
+        }),
+    }),
+  );
+  web.registerFetchProvider(makeFetchProvider('exa'));
+
+  // 'ab😀cd' has '😀' at UTF-16 indices 2..3; capping at 3 must not split the surrogate pair.
+  const capped = await web.fetch({ url: 'https://beluga.example', maxChars: 3 });
+  expect(capped.truncated).toBe(true);
+  expect(capped.content).toBe('ab');
+  expect(Buffer.from(capped.content, 'utf8').toString('utf8')).toBe(capped.content);
+
+  await expect(web.fetch({ url: 'https://beluga.example', maxChars: 0 })).rejects.toMatchObject({
+    code: 'WEB_PROVIDER_ERROR',
+  });
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await expect(web.fetch({ url: 'https://beluga.example' }, aborted.signal)).rejects.toMatchObject({
+    code: 'WEB_ABORTED',
+  });
+});
+
+test('auto-selects a unique usable fetch provider and rejects ambiguity', async ({
+  onTestFinished,
+}) => {
+  const runtime = await createRuntime([createWebHost()]);
+  onTestFinished(() => runtime.dispose());
+  const web = runtime.get('web');
+
+  await expect(web.fetch({ url: 'https://beluga.example' })).rejects.toMatchObject({
+    code: 'WEB_PROVIDER_UNAVAILABLE',
+  });
+
+  web.registerFetchProvider(makeFetchProvider('http'));
+  const result = await web.fetch({ url: 'https://beluga.example' });
+  expect(result.content).toBe('content from http');
+
+  web.registerFetchProvider(makeFetchProvider('exa'));
+  await expect(web.fetch({ url: 'https://beluga.example' })).rejects.toMatchObject({
+    code: 'WEB_PROVIDER_AMBIGUOUS',
   });
 });

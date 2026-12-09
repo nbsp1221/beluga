@@ -59,6 +59,10 @@
       "types": "./dist/agent-capabilities/web/search/host.d.ts",
       "default": "./dist/agent-capabilities/web/search/host.js"
     },
+    "./agent-capabilities/web/fetch": {
+      "types": "./dist/agent-capabilities/web/fetch/host.d.ts",
+      "default": "./dist/agent-capabilities/web/fetch/host.js"
+    },
     "./web/contract": {
       "types": "./dist/web/contract.d.ts",
       "default": "./dist/web/contract.js"
@@ -70,6 +74,10 @@
     "./web/providers/exa": {
       "types": "./dist/web/providers/exa/host.d.ts",
       "default": "./dist/web/providers/exa/host.js"
+    },
+    "./web/providers/http": {
+      "types": "./dist/web/providers/http/host.d.ts",
+      "default": "./dist/web/providers/http/host.js"
     },
     "./auth/host": {
       "types": "./dist/auth/host.d.ts",
@@ -117,8 +125,11 @@
     "@flue/runtime": "2.3.1",
     "@workspace/protocol": "workspace:*",
     "@workspace/runtime": "workspace:*",
+    "defuddle": "0.19.13",
     "hono": "catalog:",
+    "linkedom": "0.18.15",
     "typebox": "1.3.27",
+    "undici": "8.14.1",
     "valibot": "1.5.0"
   },
   "devDependencies": {
