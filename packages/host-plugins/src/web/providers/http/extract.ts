@@ -1,6 +1,6 @@
 import htmlEncodingSniffer from 'html-encoding-sniffer';
 import { WebError } from '../../contract.js';
-import { extractHtmlContent } from './extract-worker.js';
+import { extractHtmlContent } from './extract-html.js';
 
 export interface ExtractedWebContent {
   readonly contentType: string;

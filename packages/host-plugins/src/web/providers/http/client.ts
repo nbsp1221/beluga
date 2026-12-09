@@ -7,7 +7,7 @@ import {
   fetch as undiciFetch,
 } from 'undici';
 import { WebError, type WebFetchRequest, type WebFetchResult } from '../../contract.js';
-import type { ExtractHtmlInput, ExtractHtmlOutput } from './extract-worker.js';
+import type { ExtractHtmlInput, ExtractHtmlOutput } from './extract-html.js';
 import {
   type ExtractedWebContent,
   decodeDirectText,
@@ -202,7 +202,17 @@ function extractHtmlInWorker(
   }
 
   return new Promise<ExtractHtmlOutput>((resolve, reject) => {
-    const worker = new Worker(EXTRACT_WORKER_URL, { execArgv: [] });
+    if (signal.aborted) {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'),
+      );
+      return;
+    }
+
+    const worker = new Worker(EXTRACT_WORKER_URL, {
+      execArgv: [],
+      workerData: { belugaHttpExtractWorker: true },
+    });
     activeWorkers.add(worker);
     let settled = false;
 
@@ -279,24 +289,43 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
   });
   const transport: HttpFetchTransport = options.fetch ?? defaultUndiciTransport;
   const activeWorkers = new Set<Worker>();
+  const shutdownController = new AbortController();
+  const inFlight = new Set<Promise<unknown>>();
+
+  function isClosed() {
+    return shutdownController.signal.aborted;
+  }
 
   async function executeRequest<T>(
     run: (signal: AbortSignal) => Promise<T>,
     callerSignal?: AbortSignal,
   ): Promise<T> {
+    if (isClosed()) {
+      throw new WebError('WEB_ABORTED', 'Web fetch client has been closed.');
+    }
     if (callerSignal?.aborted) {
       throw new WebError('WEB_ABORTED', 'Web fetch was aborted.');
     }
 
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+    const signals: AbortSignal[] = [timeoutSignal, shutdownController.signal];
+    if (callerSignal) {
+      signals.push(callerSignal);
+    }
+    const signal = AbortSignal.any(signals);
+
+    const pending = run(signal);
+    inFlight.add(pending);
 
     try {
-      return await run(signal);
+      return await pending;
     } catch (error) {
       const existing = findWebError(error);
       if (existing) {
         throw existing;
+      }
+      if (isClosed()) {
+        throw new WebError('WEB_ABORTED', 'Web fetch client has been closed.', { cause: error });
       }
       if (callerSignal?.aborted) {
         throw new WebError('WEB_ABORTED', 'Web fetch was aborted.', { cause: error });
@@ -313,6 +342,8 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
       throw new WebError('WEB_PROVIDER_ERROR', `Web fetch network error: ${message}`, {
         cause: error,
       });
+    } finally {
+      inFlight.delete(pending);
     }
   }
 
@@ -433,11 +464,18 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
       }, callerSignal);
     },
     async close() {
-      const workers = [...activeWorkers];
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort(new WebError('WEB_ABORTED', 'Web fetch client has been closed.'));
+      }
+      const currentWorkers = [...activeWorkers];
+      activeWorkers.clear();
+      await Promise.all(currentWorkers.map((worker) => worker.terminate().catch(() => {})));
+      await Promise.allSettled(inFlight);
+      const remainingWorkers = [...activeWorkers];
       activeWorkers.clear();
       await Promise.all([
         agent.close(),
-        ...workers.map((worker) => worker.terminate().catch(() => {})),
+        ...remainingWorkers.map((worker) => worker.terminate().catch(() => {})),
       ]);
     },
   };

@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import { fetch as undiciFetch } from 'undici';
 import { expect, test, vi } from 'vitest';
 import type { DnsLookupFn } from './ssrf.js';
@@ -252,4 +253,85 @@ test('enforces fetch timeout during worker HTML extraction without blocking the 
     code: 'WEB_TIMEOUT',
   });
   await client.close();
+});
+
+test('aborts in-flight body reads on close() so no worker starts after shutdown', async () => {
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+    },
+  });
+
+  const client = createHttpFetchClient({
+    timeoutMs: 10_000,
+    fetch: (_url, init) => {
+      init.signal.addEventListener(
+        'abort',
+        () => {
+          try {
+            streamController?.error(new DOMException('Closed', 'AbortError'));
+          } catch {
+            // Stream already closed.
+          }
+        },
+        { once: true },
+      );
+      return Promise.resolve({
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        body,
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+      });
+    },
+  });
+
+  const pending = client.fetch({ url: 'https://docs.example/slow-body.html' });
+  await Promise.resolve();
+  await client.close();
+
+  await expect(pending).rejects.toMatchObject({ code: 'WEB_ABORTED' });
+  await expect(client.fetch({ url: 'https://docs.example/after-close' })).rejects.toMatchObject({
+    code: 'WEB_ABORTED',
+  });
+});
+
+test('importing HTML extraction or worker modules inside another Node worker does not hijack parentPort', async () => {
+  const extractHtmlUrl = new URL('./extract-html.ts', import.meta.url).href;
+  const extractWorkerUrl = new URL('./extract-worker.ts', import.meta.url).href;
+  const worker = new Worker(
+    `
+      import { parentPort } from 'node:worker_threads';
+      await import(${JSON.stringify(extractHtmlUrl)});
+      await import(${JSON.stringify(extractWorkerUrl)});
+      parentPort.on('message', (msg) => {
+        parentPort.postMessage({ echo: msg });
+      });
+      parentPort.postMessage({ ready: true });
+    `,
+    { eval: true, execArgv: [] },
+  );
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      worker.once('error', reject);
+      worker.once('message', (msg: { ready?: boolean }) => {
+        if (msg.ready) {
+          resolve();
+        }
+      });
+    });
+
+    const replies: unknown[] = [];
+    worker.on('message', (msg) => replies.push(msg));
+    worker.postMessage({ hello: 'app-worker' });
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 100);
+    });
+    expect(replies).toEqual([{ echo: { hello: 'app-worker' } }]);
+  } finally {
+    await worker.terminate();
+  }
 });

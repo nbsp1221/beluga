@@ -152,7 +152,11 @@ test('supports character offset pagination without splitting surrogate pairs or 
   );
   onTestFinished(() => rt2.dispose());
 
-  const trailingSurrogate = await run2({ url: 'https://docs.example/end-emoji', offset: 4 });
+  await run2({ url: 'https://docs.example/end-emoji' }, 'call-e1');
+  const trailingSurrogate = await run2(
+    { url: 'https://docs.example/end-emoji', offset: 4 },
+    'call-e2',
+  );
   assert(typeof trailingSurrogate === 'string');
   expect(trailingSurrogate).toContain(
     'Offset 4 is past the end of the extracted document (5 characters).',
@@ -239,6 +243,157 @@ test('keeps paginated reads consistent via snapshot cache and detects content ch
   await expect(
     uncachedRun({ url: 'https://feed.example/live', offset: 11, version }, 'call-3'),
   ).rejects.toThrowError(/changed since version/);
+
+  await expect(
+    uncachedRun({ url: 'https://feed.example/live', offset: 11 }, 'call-4'),
+  ).rejects.toThrowError(/No cached snapshot/);
+});
+
+test('isolates snapshot caches across conversations while preserving multi-turn cache within one session', async ({
+  onTestFinished,
+}) => {
+  const fetchMock = vi.fn(({ url }: WebFetchRequest) =>
+    Promise.resolve<WebFetchResult>({
+      url,
+      finalUrl: 'https://docs.example/shared-final',
+      redirectCount: url === 'https://docs.example/private?token=secret' ? 1 : 0,
+      contentType: 'text/plain',
+      content: 'first part second part',
+      truncated: false,
+    }),
+  );
+
+  const capability = createWebFetchCapability({ maxChars: 10, maxDocumentChars: 100 });
+  const runtime = await createRuntime([createWebHost(), capability.plugin]);
+  onTestFinished(() => runtime.dispose());
+  runtime.get('web').registerFetchProvider({ id: 'mock', fetch: fetchMock });
+  const cap = runtime.get('webFetchTools');
+
+  const bindFor = (sessionId?: string) => {
+    const tool = cap.createTools?.({
+      cwd: '/workspace',
+      checkPermission: () => {},
+      ...(sessionId ? { sessionId } : {}),
+    })[0];
+    assert(tool);
+    return tool.bind(() => Promise.resolve());
+  };
+
+  const sessionATurn1 = bindFor('session-a');
+  const a1 = await sessionATurn1.run({
+    data: { url: 'https://docs.example/private?token=secret' },
+    toolCallId: 'a-1',
+    signal: new AbortController().signal,
+    log: noopLog,
+  });
+  assert(typeof a1 === 'string');
+  expect(a1).toContain('Redirected from: https://docs.example/private?token=secret');
+
+  // Same session across a new turn reuses its own cached snapshot.
+  const sessionATurn2 = bindFor('session-a');
+  const a2 = await sessionATurn2.run({
+    data: { url: 'https://docs.example/shared-final', offset: 10 },
+    toolCallId: 'a-2',
+    signal: new AbortController().signal,
+    log: noopLog,
+  });
+  assert(typeof a2 === 'string');
+  expect(a2).toContain('second');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  // A different session or separately bound tool must NOT receive session A's cached redirect source.
+  const sessionB = bindFor('session-b');
+  await expect(
+    sessionB.run({
+      data: { url: 'https://docs.example/shared-final', offset: 10 },
+      toolCallId: 'b-1',
+      signal: new AbortController().signal,
+      log: noopLog,
+    }),
+  ).rejects.toThrowError(/No cached snapshot/);
+
+  const unboundB = bindFor();
+  await expect(
+    unboundB.run({
+      data: { url: 'https://docs.example/shared-final', offset: 10 },
+      toolCallId: 'u-1',
+      signal: new AbortController().signal,
+      log: noopLog,
+    }),
+  ).rejects.toThrowError(/No cached snapshot/);
+});
+
+test('keeps citation targets unbroken when a redirected finalUrl exceeds display limits and respects smaller budgets', async ({
+  onTestFinished,
+}) => {
+  const longFinal = `https://cdn.example/${'a'.repeat(1_080)}/guide`;
+  const { runtime, run } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url,
+        finalUrl: longFinal,
+        redirectCount: 1,
+        contentType: 'text/markdown',
+        title: 'T'.repeat(500),
+        content: 'body '.repeat(300),
+        truncated: false,
+      }),
+    { maxChars: 800, maxDocumentChars: 5_000 },
+  );
+  onTestFinished(() => runtime.dispose());
+
+  const output = await run({ url: 'https://short.example/go' });
+  assert(typeof output === 'string');
+  expect(output.length).toBeLessThanOrEqual(800);
+  expect(output).toContain('URL: https://short.example/go');
+  expect(output).toContain('Final URL (truncated for display; cite the URL above instead):');
+  expect(output).toContain('Cite the URL above as a markdown link');
+});
+
+test('honors caller abort occurring during authorization before returning a cached continuation', async ({
+  onTestFinished,
+}) => {
+  let releaseAuth: (() => void) | undefined;
+  let blockAuth = false;
+
+  const { runtime, bound } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url,
+        finalUrl: url,
+        contentType: 'text/plain',
+        content: 'first chunk second chunk',
+        truncated: false,
+      }),
+    { maxChars: 11, maxDocumentChars: 100 },
+    () =>
+      blockAuth
+        ? new Promise<void>((resolve) => {
+            releaseAuth = resolve;
+          })
+        : Promise.resolve(),
+  );
+  onTestFinished(() => runtime.dispose());
+
+  await bound.run({
+    data: { url: 'https://docs.example/abort-cache' },
+    toolCallId: 'c-1',
+    signal: new AbortController().signal,
+    log: noopLog,
+  });
+
+  blockAuth = true;
+  const controller = new AbortController();
+  const continuation = bound.run({
+    data: { url: 'https://docs.example/abort-cache', offset: 11 },
+    toolCallId: 'c-2',
+    signal: controller.signal,
+    log: noopLog,
+  });
+  controller.abort(new DOMException('Cancelled', 'AbortError'));
+  releaseAuth?.();
+
+  await expect(continuation).rejects.toThrowError(/Cancelled|Abort/);
 });
 
 test('validates url and offset arguments and enforces authorization before calling web.fetch', async ({
