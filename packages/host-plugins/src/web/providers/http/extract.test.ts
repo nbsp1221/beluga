@@ -21,15 +21,27 @@ test('parses content types and rejects binary MIME types', () => {
   expect(isSupportedContentType('application/octet-stream')).toBe(false);
 });
 
-test('passes markdown, plain text, and JSON straight through without HTML parsing', async () => {
+test('preserves raw whitespace and indentation for direct text, markdown, CSV, and JSON', async () => {
+  const indentedMarkdown = '    const a = 1;\n    const b = 2;\n\n\n\n# Heading\n';
   const markdown = await extractWebContent({
-    bytes: encoder.encode('# Beluga\n\n\n\nDirect markdown content.\n'),
+    bytes: encoder.encode(indentedMarkdown),
     contentTypeHeader: 'text/markdown; charset=utf-8',
     url: 'https://docs.example/readme.md',
   });
   expect(markdown).toEqual({
     contentType: 'text/markdown',
-    content: '# Beluga\n\nDirect markdown content.',
+    content: indentedMarkdown,
+  });
+
+  const csvWithNewlines = 'col1,col2\n"line1\n\n\nline2",ok\n';
+  const csv = await extractWebContent({
+    bytes: encoder.encode(csvWithNewlines),
+    contentTypeHeader: 'text/csv; charset=utf-8',
+    url: 'https://data.example/report.csv',
+  });
+  expect(csv).toEqual({
+    contentType: 'text/csv',
+    content: csvWithNewlines,
   });
 
   const json = await extractWebContent({
@@ -82,19 +94,65 @@ test('extracts main HTML article content as Markdown while removing boilerplate'
   expect(extracted.content).not.toContain('.nav { color: red; }');
 });
 
-test('falls back to plain text when HTML has minimal structure and respects non-UTF-8 charsets', async () => {
-  const minimalHtml =
-    '<html><head><title>Status</title></head><body><script>bad()</script><div>OK</div></body></html>';
-  const extracted = await extractWebContent({
-    bytes: encoder.encode(minimalHtml),
+test('handles HTML fragments, text-only HTML, and empty HTML without throwing', async () => {
+  const fragment = await extractWebContent({
+    bytes: encoder.encode('<p>Service is available</p>'),
     contentTypeHeader: 'text/html',
-    url: 'https://status.example/',
+    url: 'https://status.example/fragment',
   });
+  expect(fragment.content).toContain('Service is available');
+  expect(fragment.sourceContentType).toBe('text/html');
 
-  expect(extracted.content).toContain('OK');
-  expect(extracted.content).not.toContain('bad()');
+  const textOnly = await extractWebContent({
+    bytes: encoder.encode('No service'),
+    contentTypeHeader: 'text/html',
+    url: 'https://status.example/plain',
+  });
+  expect(textOnly.content).toContain('No service');
 
-  // ISO-8859-1 byte 0xe9 decodes to 'é'.
+  const empty = await extractWebContent({
+    bytes: encoder.encode(''),
+    contentTypeHeader: 'text/html',
+    url: 'https://status.example/empty',
+  });
+  expect(empty.content).toBe('');
+});
+
+test('detects HTML encoding from meta charset, http-equiv, and BOM when header omits charset', async () => {
+  const prefix = encoder.encode(
+    '<!doctype html><html><head><meta charset="windows-1252"><title>Menu</title></head><body><main><p>caf',
+  );
+  const suffix = encoder.encode('</p></main></body></html>');
+  const win1252Bytes = new Uint8Array(prefix.length + 1 + suffix.length);
+  win1252Bytes.set(prefix, 0);
+  win1252Bytes[prefix.length] = 0xe9; // 'é' in windows-1252
+  win1252Bytes.set(suffix, prefix.length + 1);
+
+  const metaDecoded = await extractWebContent({
+    bytes: win1252Bytes,
+    contentTypeHeader: 'text/html',
+    url: 'https://example.com/cafe.html',
+  });
+  expect(metaDecoded.content).toContain('café');
+  expect(metaDecoded.content).not.toContain('\ufffd');
+
+  // UTF-16LE BOM + "<p>Hi</p>"
+  const utf16Text = '<p>Hi</p>';
+  const utf16Bytes = new Uint8Array(2 + utf16Text.length * 2);
+  utf16Bytes[0] = 0xff;
+  utf16Bytes[1] = 0xfe;
+  for (let i = 0; i < utf16Text.length; i += 1) {
+    utf16Bytes[2 + i * 2] = utf16Text.charCodeAt(i);
+    utf16Bytes[2 + i * 2 + 1] = 0;
+  }
+  const bomDecoded = await extractWebContent({
+    bytes: utf16Bytes,
+    contentTypeHeader: 'text/html',
+    url: 'https://example.com/utf16.html',
+  });
+  expect(bomDecoded.content).toContain('Hi');
+
+  // Direct text still honors HTTP header charset.
   const latin1 = await extractWebContent({
     bytes: new Uint8Array([0x63, 0x61, 0x66, 0xe9]),
     contentTypeHeader: 'text/plain; charset=iso-8859-1',

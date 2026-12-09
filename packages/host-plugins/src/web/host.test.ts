@@ -177,6 +177,7 @@ test('resolves fetch providers and enforces maxChars with surrogate-pair safety'
           url: request.url,
           finalUrl: request.url,
           contentType: 'text/plain',
+          title: 'T'.repeat(500),
           content: 'ab😀cd',
           truncated: false,
         }),
@@ -188,6 +189,7 @@ test('resolves fetch providers and enforces maxChars with surrogate-pair safety'
   const capped = await web.fetch({ url: 'https://beluga.example', maxChars: 3 });
   expect(capped.truncated).toBe(true);
   expect(capped.content).toBe('ab');
+  expect(capped.title?.length).toBeLessThanOrEqual(300);
   expect(Buffer.from(capped.content, 'utf8').toString('utf8')).toBe(capped.content);
 
   await expect(web.fetch({ url: 'https://beluga.example', maxChars: 0 })).rejects.toMatchObject({

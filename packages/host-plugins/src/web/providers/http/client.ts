@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import {
   Agent,
   type Dispatcher,
@@ -6,7 +7,14 @@ import {
   fetch as undiciFetch,
 } from 'undici';
 import { WebError, type WebFetchRequest, type WebFetchResult } from '../../contract.js';
-import { extractWebContent, isSupportedContentType, parseContentTypeHeader } from './extract.js';
+import type { ExtractHtmlInput, ExtractHtmlOutput } from './extract-worker.js';
+import {
+  type ExtractedWebContent,
+  decodeDirectText,
+  isHtmlMime,
+  isSupportedContentType,
+  parseContentTypeHeader,
+} from './extract.js';
 import { type DnsLookupFn, createSafeLookup, parseAndValidateUrl } from './ssrf.js';
 
 export const DEFAULT_HTTP_FETCH_TIMEOUT_MS = 20_000;
@@ -18,6 +26,14 @@ export const DEFAULT_HTTP_FETCH_ACCEPT =
   'text/markdown, text/plain;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.7, application/json;q=0.7, */*;q=0.1';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const EXTRACT_WORKER_URL = new URL(
+  import.meta.url.endsWith('.ts') ? './extract-worker.ts' : './extract-worker.js',
+  import.meta.url,
+);
+
+type ExtractWorkerMessage =
+  | { readonly ok: true; readonly result: ExtractHtmlOutput }
+  | { readonly ok: false; readonly message: string };
 
 export interface HttpFetchBodyLike {
   getReader(): {
@@ -174,20 +190,95 @@ function defaultUndiciTransport(
   return undiciFetch(input, undiciInit);
 }
 
+function extractHtmlInWorker(
+  input: ExtractHtmlInput,
+  signal: AbortSignal,
+  activeWorkers: Set<Worker>,
+): Promise<ExtractHtmlOutput> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'),
+    );
+  }
+
+  return new Promise<ExtractHtmlOutput>((resolve, reject) => {
+    const worker = new Worker(EXTRACT_WORKER_URL, { execArgv: [] });
+    activeWorkers.add(worker);
+    let settled = false;
+
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+      activeWorkers.delete(worker);
+      void worker.terminate().catch(() => {});
+    };
+
+    const finishResolve = (result: ExtractHtmlOutput) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const finishReject = (error: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onAbort = () => {
+      finishReject(
+        signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'),
+      );
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    worker.once('message', (message: ExtractWorkerMessage) => {
+      if (message.ok) {
+        finishResolve(message.result);
+      } else {
+        finishReject(
+          new WebError('WEB_PROVIDER_ERROR', `HTML extraction failed: ${message.message}`),
+        );
+      }
+    });
+
+    worker.once('error', (error) => {
+      finishReject(error instanceof Error ? error : new Error(String(error)));
+    });
+
+    worker.once('exit', (code) => {
+      if (!settled) {
+        finishReject(
+          new WebError(
+            'WEB_PROVIDER_ERROR',
+            `HTML extraction worker exited unexpectedly (code ${code}).`,
+          ),
+        );
+      }
+    });
+
+    worker.postMessage(input);
+  });
+}
+
 export function createHttpFetchClient(options: HttpFetchClientOptions = {}): HttpFetchClient {
   const timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_FETCH_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? DEFAULT_HTTP_FETCH_MAX_BYTES;
   const maxRedirects = options.maxRedirects ?? DEFAULT_HTTP_FETCH_MAX_REDIRECTS;
   const userAgent = options.userAgent ?? DEFAULT_HTTP_FETCH_USER_AGENT;
-  const customFetch = options.fetch;
-  const agent = customFetch
-    ? undefined
-    : new Agent({
-        connect: {
-          lookup: createSafeLookup(options.lookup),
-        },
-      });
-  const transport: HttpFetchTransport = customFetch ?? defaultUndiciTransport;
+  const agent = new Agent({
+    connect: {
+      lookup: createSafeLookup(options.lookup),
+    },
+  });
+  const transport: HttpFetchTransport = options.fetch ?? defaultUndiciTransport;
+  const activeWorkers = new Set<Worker>();
 
   async function executeRequest<T>(
     run: (signal: AbortSignal) => Promise<T>,
@@ -241,7 +332,7 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
             },
             redirect: 'manual',
             signal,
-            ...(agent ? { dispatcher: agent } : {}),
+            dispatcher: agent,
           });
 
           if (REDIRECT_STATUSES.has(response.status)) {
@@ -301,11 +392,23 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
           }
 
           const bytes = await readBoundedBytes(response, maxBytes);
-          const extracted = await extractWebContent({
-            bytes,
-            contentTypeHeader,
-            url: currentUrl.href,
-          });
+          const { mime, charset } = parseContentTypeHeader(contentTypeHeader);
+          const extracted: ExtractedWebContent = isHtmlMime(mime)
+            ? await extractHtmlInWorker(
+                { bytes, mime, ...(charset ? { charset } : {}), url: currentUrl.href },
+                signal,
+                activeWorkers,
+              )
+            : {
+                contentType: mime,
+                content: decodeDirectText(bytes, mime, charset),
+              };
+
+          if (signal.aborted) {
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new DOMException('Aborted', 'AbortError');
+          }
 
           return {
             url: initialUrl.href,
@@ -330,9 +433,12 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
       }, callerSignal);
     },
     async close() {
-      if (agent) {
-        await agent.close();
-      }
+      const workers = [...activeWorkers];
+      activeWorkers.clear();
+      await Promise.all([
+        agent.close(),
+        ...workers.map((worker) => worker.terminate().catch(() => {})),
+      ]);
     },
   };
 }

@@ -78,7 +78,33 @@ test('exposes web.fetch metadata without filesystem access mode and formats fetc
   expect(output).toContain('Cite the URL above as a markdown link');
 });
 
-test('supports character offset pagination without splitting surrogate pairs', async ({
+test('bounds oversized metadata and keeps formatted tool output within maxChars budget', async ({
+  onTestFinished,
+}) => {
+  const fetchMock = vi.fn(({ url }: WebFetchRequest) =>
+    Promise.resolve<WebFetchResult>({
+      url,
+      finalUrl: url,
+      contentType: 'text/markdown',
+      sourceContentType: 'text/html',
+      title: 'A'.repeat(30_000),
+      author: 'B'.repeat(5_000),
+      content: 'ok ' + 'word '.repeat(6_000),
+      truncated: false,
+    }),
+  );
+
+  const { runtime, run } = await setupFetchTool(fetchMock, { maxChars: 20_000 });
+  onTestFinished(() => runtime.dispose());
+
+  const output = await run({ url: 'https://docs.example/huge-meta' });
+  assert(typeof output === 'string');
+  expect(output.length).toBeLessThanOrEqual(20_000);
+  expect(output).toContain('Title: ');
+  expect(output).not.toContain('A'.repeat(400));
+});
+
+test('supports character offset pagination without splitting surrogate pairs or reversing ranges', async ({
   onTestFinished,
 }) => {
   const fetchMock = vi.fn(({ url }: WebFetchRequest) =>
@@ -111,6 +137,27 @@ test('supports character offset pagination without splitting surrogate pairs', a
 
   const pastEnd = await run({ url: 'https://docs.example/emoji', offset: 20 }, 'call-3');
   expect(pastEnd).toContain('Offset 20 is past the end of the extracted document (10 characters).');
+
+  // Offset landing on the low surrogate of the final character must report past-end, not "6-5 of 5".
+  const { runtime: rt2, run: run2 } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url,
+        finalUrl: url,
+        contentType: 'text/plain',
+        content: 'abc😀',
+        truncated: false,
+      }),
+    { maxChars: 10, maxDocumentChars: 50 },
+  );
+  onTestFinished(() => rt2.dispose());
+
+  const trailingSurrogate = await run2({ url: 'https://docs.example/end-emoji', offset: 4 });
+  assert(typeof trailingSurrogate === 'string');
+  expect(trailingSurrogate).toContain(
+    'Offset 4 is past the end of the extracted document (5 characters).',
+  );
+  expect(trailingSurrogate).not.toContain('Showing characters 6-5');
 });
 
 test('snaps pagination cuts to paragraph boundaries instead of splitting markdown headings', async ({
@@ -143,6 +190,55 @@ test('snaps pagination cuts to paragraph boundaries instead of splitting markdow
   const page2 = await run({ url: 'https://docs.example/long', offset: nextOffset }, 'call-2');
   assert(typeof page2 === 'string');
   expect(page2).toContain('### Next Section\nDetails about the next section follow here.');
+});
+
+test('keeps paginated reads consistent via snapshot cache and detects content changes after expiry', async ({
+  onTestFinished,
+}) => {
+  let body = 'alpha beta gamma delta';
+  const fetchMock = vi.fn(({ url }: WebFetchRequest) =>
+    Promise.resolve<WebFetchResult>({
+      url,
+      finalUrl: url,
+      contentType: 'text/plain',
+      content: body,
+      truncated: false,
+    }),
+  );
+
+  // With snapshot cache enabled, continuation reads the original snapshot even if live content changes.
+  const { runtime, run } = await setupFetchTool(fetchMock, {
+    maxChars: 11,
+    maxDocumentChars: 100,
+    snapshotCacheSize: 4,
+    snapshotTtlMs: 60_000,
+  });
+  onTestFinished(() => runtime.dispose());
+
+  const page1 = await run({ url: 'https://feed.example/live' }, 'call-1');
+  assert(typeof page1 === 'string');
+  const versionMatch = page1.match(/version "([a-f0-9]+)"/);
+  assert(versionMatch?.[1]);
+  const version = versionMatch[1];
+
+  body = 'PREPENDED! alpha beta gamma delta';
+  const page2 = await run({ url: 'https://feed.example/live', offset: 11, version }, 'call-2');
+  assert(typeof page2 === 'string');
+  expect(page2).toContain('gamma delta');
+  expect(page2).not.toContain('PREPENDED!');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  // When cache is disabled/evicted and the remote page changed, a versioned continuation rejects cleanly.
+  const { runtime: uncachedRt, run: uncachedRun } = await setupFetchTool(fetchMock, {
+    maxChars: 11,
+    maxDocumentChars: 100,
+    snapshotCacheSize: 0,
+  });
+  onTestFinished(() => uncachedRt.dispose());
+
+  await expect(
+    uncachedRun({ url: 'https://feed.example/live', offset: 11, version }, 'call-3'),
+  ).rejects.toThrowError(/changed since version/);
 });
 
 test('validates url and offset arguments and enforces authorization before calling web.fetch', async ({

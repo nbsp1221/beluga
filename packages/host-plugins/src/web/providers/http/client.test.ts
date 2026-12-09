@@ -1,3 +1,4 @@
+import { fetch as undiciFetch } from 'undici';
 import { expect, test, vi } from 'vitest';
 import type { DnsLookupFn } from './ssrf.js';
 import { type HttpFetchTransport, createHttpFetchClient } from './client.js';
@@ -197,4 +198,58 @@ test('classifies timeouts and caller aborts cleanly across body reads', async ()
     code: 'WEB_ABORTED',
   });
   await abortClient.close();
+});
+
+test('keeps SSRF lookup protection active when a custom fetch wrapper forwards to undici', async () => {
+  const rebindLookup = vi.fn<DnsLookupFn>((_host, _opts, cb) => {
+    cb(null, [{ address: '127.0.0.1', family: 4 }]);
+  });
+  const forwardingWrapper = vi.fn<HttpFetchTransport>((input, init) => {
+    expect(init.dispatcher).toBeDefined();
+    return undiciFetch(input, {
+      method: init.method,
+      headers: init.headers,
+      redirect: init.redirect,
+      signal: init.signal,
+      dispatcher: init.dispatcher,
+    });
+  });
+
+  const client = createHttpFetchClient({
+    lookup: rebindLookup,
+    fetch: forwardingWrapper,
+    timeoutMs: 2_000,
+  });
+
+  await expect(client.fetch({ url: 'http://wrapped-rebind.example/' })).rejects.toMatchObject({
+    code: 'WEB_BLOCKED_URL',
+  });
+  expect(forwardingWrapper).toHaveBeenCalledTimes(1);
+  expect(rebindLookup).toHaveBeenCalled();
+  await client.close();
+});
+
+test('enforces fetch timeout during worker HTML extraction without blocking the event loop', async () => {
+  const paragraphs = Array.from(
+    { length: 400 },
+    (_, i) =>
+      `<p>Paragraph ${i}: Beluga fetches public pages safely with worker-isolated HTML extraction.</p>`,
+  ).join('\n');
+  const html = `<!doctype html><html><head><title>Large</title></head><body><main><article>${paragraphs}</article></main></body></html>`;
+
+  const client = createHttpFetchClient({
+    timeoutMs: 5,
+    fetch: () =>
+      Promise.resolve(
+        new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      ),
+  });
+
+  await expect(client.fetch({ url: 'https://docs.example/large.html' })).rejects.toMatchObject({
+    code: 'WEB_TIMEOUT',
+  });
+  await client.close();
 });

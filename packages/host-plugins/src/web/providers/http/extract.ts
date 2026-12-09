@@ -1,6 +1,6 @@
-import { Defuddle } from 'defuddle/node';
-import { parseHTML } from 'linkedom';
+import htmlEncodingSniffer from 'html-encoding-sniffer';
 import { WebError } from '../../contract.js';
+import { extractHtmlContent } from './extract-worker.js';
 
 export interface ExtractedWebContent {
   readonly contentType: string;
@@ -11,12 +11,18 @@ export interface ExtractedWebContent {
   readonly publishedAt?: string;
 }
 
-interface ParsedContentType {
+export interface ParsedContentType {
   readonly mime: string;
   readonly charset?: string;
 }
 
 const HTML_MIMES = new Set(['text/html', 'application/xhtml+xml']);
+const XML_MIMES = new Set([
+  'text/xml',
+  'application/xml',
+  'application/rss+xml',
+  'application/atom+xml',
+]);
 const DIRECT_TEXT_MIMES = new Set([
   'text/markdown',
   'text/x-markdown',
@@ -61,6 +67,10 @@ export function parseContentTypeHeader(header: string | null | undefined): Parse
   return { mime, ...(charset ? { charset } : {}) };
 }
 
+export function isHtmlMime(mime: string): boolean {
+  return HTML_MIMES.has(mime);
+}
+
 export function isSupportedContentType(header: string | null | undefined): boolean {
   const { mime } = parseContentTypeHeader(header);
   if (HTML_MIMES.has(mime) || DIRECT_TEXT_MIMES.has(mime)) {
@@ -74,60 +84,34 @@ export function isSupportedContentType(header: string | null | undefined): boole
   );
 }
 
-function decodeText(bytes: Uint8Array, charset?: string): string {
-  if (charset) {
-    try {
-      return new TextDecoder(charset, { fatal: false }).decode(bytes);
-    } catch {
-      // Fall back to UTF-8 for unknown or malformed charset labels.
-    }
+function sniffBomEncoding(bytes: Uint8Array): string | undefined {
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return 'utf-8';
   }
-  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return 'utf-16be';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return 'utf-16le';
+  }
+  return undefined;
 }
 
-function cleanOptionalText(value: string | undefined): string | undefined {
-  const trimmed = value?.replace(/\s+/g, ' ').trim();
-  return trimmed || undefined;
-}
+export function decodeDirectText(bytes: Uint8Array, mime: string, charset?: string): string {
+  const encoding =
+    XML_MIMES.has(mime) || mime.endsWith('+xml')
+      ? htmlEncodingSniffer(bytes, {
+          xml: true,
+          ...(charset ? { transportLayerEncodingLabel: charset } : {}),
+          defaultEncoding: 'UTF-8',
+        })
+      : (sniffBomEncoding(bytes) ?? charset ?? 'utf-8');
 
-function normalizeBlankLines(text: string): string {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-function createLinkedomDocument(html: string, url: string): Document {
-  const { document } = parseHTML(html);
-  const styleSheets: unknown = Reflect.get(document, 'styleSheets');
-  if (!styleSheets) {
-    Reflect.set(document, 'styleSheets', []);
+  try {
+    return new TextDecoder(encoding, { fatal: false }).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
   }
-  const view = document.defaultView;
-  if (view) {
-    const getComputedStyle: unknown = Reflect.get(view, 'getComputedStyle');
-    if (typeof getComputedStyle !== 'function') {
-      Reflect.set(view, 'getComputedStyle', () => ({ display: '' }));
-    }
-  }
-  Reflect.set(document, 'URL', url);
-  return document;
-}
-
-function extractFallbackPlainText(html: string): { content: string; title?: string } {
-  const { document } = parseHTML(html);
-  const title = cleanOptionalText(document.title);
-  for (const node of document.querySelectorAll('script, style, noscript, svg, template')) {
-    node.remove();
-  }
-  const root = document.querySelector('main, article') ?? document.body;
-  const raw = root.textContent;
-  const lines = raw
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-    .filter(Boolean);
-  return { content: lines.join('\n'), ...(title ? { title } : {}) };
 }
 
 export async function extractWebContent({
@@ -148,53 +132,12 @@ export async function extractWebContent({
   }
 
   const { mime, charset } = parseContentTypeHeader(contentTypeHeader);
-  const decoded = decodeText(bytes, charset);
-
-  if (!HTML_MIMES.has(mime)) {
+  if (!isHtmlMime(mime)) {
     return {
       contentType: mime,
-      content: normalizeBlankLines(decoded),
+      content: decodeDirectText(bytes, mime, charset),
     };
   }
 
-  try {
-    const doc = createLinkedomDocument(decoded, url);
-    const extracted = await Defuddle(doc, url, {
-      markdown: true,
-      useAsync: false,
-    });
-    const content = normalizeBlankLines(extracted.content);
-    const title = cleanOptionalText(extracted.title);
-    const author = cleanOptionalText(extracted.author);
-    const publishedAt = cleanOptionalText(extracted.published);
-
-    if (content) {
-      return {
-        contentType: 'text/markdown',
-        sourceContentType: mime,
-        content,
-        ...(title ? { title } : {}),
-        ...(author ? { author } : {}),
-        ...(publishedAt ? { publishedAt } : {}),
-      };
-    }
-
-    const fallback = extractFallbackPlainText(decoded);
-    return {
-      contentType: 'text/plain',
-      sourceContentType: mime,
-      content: fallback.content,
-      ...((title ?? fallback.title) ? { title: title ?? fallback.title } : {}),
-      ...(author ? { author } : {}),
-      ...(publishedAt ? { publishedAt } : {}),
-    };
-  } catch {
-    const fallback = extractFallbackPlainText(decoded);
-    return {
-      contentType: 'text/plain',
-      sourceContentType: mime,
-      content: fallback.content,
-      ...(fallback.title ? { title: fallback.title } : {}),
-    };
-  }
+  return extractHtmlContent({ bytes, mime, ...(charset ? { charset } : {}), url });
 }

@@ -52,14 +52,30 @@ function sliceSafely(text: string, maxChars: number): string {
   return text.slice(0, end);
 }
 
-function capFetchResult(result: WebFetchResult, maxChars?: number): WebFetchResult {
-  if (maxChars === undefined || result.content.length <= maxChars) {
-    return result;
+const MAX_METADATA_TITLE_CHARS = 300;
+const MAX_METADATA_AUTHOR_CHARS = 150;
+const MAX_METADATA_PUBLISHED_CHARS = 100;
+
+function capOptionalMetadata(value: string | undefined, maxChars: number): string | undefined {
+  if (!value || value.length <= maxChars) {
+    return value;
   }
+  return `${sliceSafely(value, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function capFetchResult(result: WebFetchResult, maxChars?: number): WebFetchResult {
+  const title = capOptionalMetadata(result.title, MAX_METADATA_TITLE_CHARS);
+  const author = capOptionalMetadata(result.author, MAX_METADATA_AUTHOR_CHARS);
+  const publishedAt = capOptionalMetadata(result.publishedAt, MAX_METADATA_PUBLISHED_CHARS);
+  const contentTruncated = maxChars !== undefined && result.content.length > maxChars;
   return {
     ...result,
-    content: sliceSafely(result.content, maxChars),
-    truncated: true,
+    ...(title !== undefined ? { title } : {}),
+    ...(author !== undefined ? { author } : {}),
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(contentTruncated
+      ? { content: sliceSafely(result.content, maxChars), truncated: true }
+      : {}),
   };
 }
 

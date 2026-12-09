@@ -5,5 +5,5 @@
     "types": ["node"],
     "lib": ["ES2023", "DOM"]
   },
-  "include": ["*.test.ts", "fixtures/*.ts"]
+  "include": ["*.test.ts", "fixtures/*.ts", "../src/web/providers/http/html-encoding-sniffer.d.ts"]
 }

@@ -14,6 +14,7 @@ ipv4BlockList.addSubnet('10.0.0.0', 8, 'ipv4');
 ipv4BlockList.addSubnet('100.64.0.0', 10, 'ipv4');
 ipv4BlockList.addSubnet('127.0.0.0', 8, 'ipv4');
 ipv4BlockList.addSubnet('169.254.0.0', 16, 'ipv4');
+ipv4BlockList.addAddress('168.63.129.16', 'ipv4');
 ipv4BlockList.addSubnet('172.16.0.0', 12, 'ipv4');
 ipv4BlockList.addSubnet('192.0.0.0', 24, 'ipv4');
 ipv4BlockList.addSubnet('192.0.2.0', 24, 'ipv4');
