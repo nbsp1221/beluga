@@ -345,6 +345,39 @@ test('cancels stalled ReadableStream bodies that ignore init.signal on timeout a
   expect(await pendingError).toMatchObject({ code: 'WEB_ABORTED' });
 });
 
+test('does not block close() when an aborted transport resolves with an unread Response.clone()', async () => {
+  let resolveFetch: ((response: Response) => void) | undefined;
+  const original = new Response('0123456789', {
+    status: 200,
+    headers: { 'content-type': 'text/plain; charset=utf-8' },
+  });
+  const cloned = original.clone();
+
+  const client = createHttpFetchClient({
+    timeoutMs: 100,
+    fetch: () =>
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      }),
+  });
+
+  const pendingError = client.fetch({ url: 'https://docs.example/cloned-abort' }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  await Promise.resolve();
+
+  const closePromise = client.close();
+  resolveFetch?.(cloned);
+
+  // Must finish promptly without waiting for the unread sibling `original` branch.
+  await closePromise;
+  expect(await pendingError).toMatchObject({ code: 'WEB_ABORTED' });
+
+  // Clean up unread sibling branch after verifying close() already settled.
+  await original.body?.cancel();
+});
+
 test('awaits active HTML extraction worker termination before close() resolves', async () => {
   let markWorkerPosted: (() => void) | undefined;
   const workerPosted = new Promise<void>((resolve) => {

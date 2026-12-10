@@ -454,6 +454,65 @@ test('keeps redirected output strictly within small maxChars budgets such as 512
   expect(longRedirectPage.length).toBeLessThanOrEqual(512);
   expect(longRedirectPage).toContain('URL: https://short.example/');
   expect(longRedirectPage).toContain('Cite the URL above as a markdown link');
+
+  // A short page that fits completely in full mode must keep its title, redirect source, and citation.
+  const source82 = `https://source.example/${'s'.repeat(59)}`;
+  const target82 = `https://target.example/${'t'.repeat(59)}`;
+  expect(source82.length).toBe(82);
+  expect(target82.length).toBe(82);
+
+  const { runtime: rt3, run: run3 } = await setupFetchTool(
+    () =>
+      Promise.resolve<WebFetchResult>({
+        url: source82,
+        finalUrl: target82,
+        redirectCount: 1,
+        contentType: 'text/plain',
+        title: 'Short',
+        content: 'OK',
+        truncated: false,
+      }),
+    { maxChars: 400, maxDocumentChars: 5_000 },
+  );
+  onTestFinished(() => rt3.dispose());
+
+  const shortFull = await run3({ url: source82 }, 'small-4');
+  assert(typeof shortFull === 'string');
+  expect(shortFull.length).toBeLessThanOrEqual(400);
+  expect(shortFull).toContain(`URL: ${target82}`);
+  expect(shortFull).toContain(`Redirected from: ${source82} (1 redirect)`);
+  expect(shortFull).toContain('Title: Short');
+  expect(shortFull).toContain('\nOK\n');
+  expect(shortFull).toContain('Cite the URL above as a markdown link');
+
+  // At the minimum strict budget (320 chars), paginated continuation must also stay strictly <= 320.
+  const { runtime: rt4, run: run4 } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url: new URL(url).href,
+        finalUrl: new URL(url).href,
+        contentType: 'text/markdown',
+        content: 'Boundary pagination check text. '.repeat(200),
+        truncated: false,
+      }),
+    { maxChars: 320, maxDocumentChars: 10_000 },
+  );
+  onTestFinished(() => rt4.dispose());
+
+  const minPage1 = await run4({ url: 'https://min.example/p' }, 'small-5');
+  assert(typeof minPage1 === 'string');
+  expect(minPage1.length).toBeLessThanOrEqual(320);
+  const minOffset = minPage1.match(/offset (\d+)/)?.[1];
+  const minVersion = minPage1.match(/version "([a-f0-9]+)"/)?.[1];
+  assert(minOffset);
+  assert(minVersion);
+
+  const minPage2 = await run4(
+    { url: 'https://min.example/p', offset: Number(minOffset), version: minVersion },
+    'small-6',
+  );
+  assert(typeof minPage2 === 'string');
+  expect(minPage2.length).toBeLessThanOrEqual(320);
 });
 
 test('honors caller abort occurring during authorization before returning a cached continuation', async ({

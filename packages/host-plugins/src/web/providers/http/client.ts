@@ -99,9 +99,9 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-async function cancelBody(response: HttpFetchResponseLike): Promise<void> {
+function cancelBody(response: HttpFetchResponseLike): void {
   try {
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => {});
   } catch {
     // Ignore body cancellation errors during cleanup.
   }
@@ -121,7 +121,7 @@ async function readBoundedBytes(
   signal: AbortSignal,
 ): Promise<Uint8Array> {
   if (signal.aborted) {
-    await cancelBody(response);
+    cancelBody(response);
     throwIfSignalAborted(signal);
   }
 
@@ -129,7 +129,7 @@ async function readBoundedBytes(
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      await cancelBody(response);
+      cancelBody(response);
       throw new WebError(
         'WEB_RESPONSE_TOO_LARGE',
         `Response exceeded the ${maxBytes}-byte size limit.`,
@@ -173,7 +173,7 @@ async function readBoundedBytes(
       }
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         throw new WebError(
           'WEB_RESPONSE_TOO_LARGE',
           `Response exceeded the ${maxBytes}-byte size limit.`,
@@ -404,9 +404,14 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
             dispatcher: agent,
           });
 
+          if (signal.aborted) {
+            cancelBody(response);
+            throwIfSignalAborted(signal);
+          }
+
           if (REDIRECT_STATUSES.has(response.status)) {
             const location = response.headers.get('location');
-            await cancelBody(response);
+            cancelBody(response);
 
             if (!location) {
               throw new WebError(
@@ -435,7 +440,7 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
           }
 
           if (response.status === 429) {
-            await cancelBody(response);
+            cancelBody(response);
             throw new WebError(
               'WEB_RATE_LIMITED',
               `Remote server rate-limited request to ${currentUrl.href} (HTTP 429).`,
@@ -443,7 +448,7 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
           }
 
           if (!response.ok) {
-            await cancelBody(response);
+            cancelBody(response);
             throw new WebError(
               'WEB_PROVIDER_ERROR',
               `Remote server returned HTTP ${response.status} for ${currentUrl.href}.`,
@@ -452,7 +457,7 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
 
           const contentTypeHeader = response.headers.get('content-type');
           if (!isSupportedContentType(contentTypeHeader)) {
-            await cancelBody(response);
+            cancelBody(response);
             const { mime } = parseContentTypeHeader(contentTypeHeader);
             throw new WebError(
               'WEB_UNSUPPORTED_CONTENT_TYPE',
