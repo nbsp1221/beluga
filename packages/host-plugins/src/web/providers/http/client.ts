@@ -107,10 +107,24 @@ async function cancelBody(response: HttpFetchResponseLike): Promise<void> {
   }
 }
 
+function throwIfSignalAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('Aborted', 'AbortError');
+  }
+}
+
 async function readBoundedBytes(
   response: HttpFetchResponseLike,
   maxBytes: number,
+  signal: AbortSignal,
 ): Promise<Uint8Array> {
+  if (signal.aborted) {
+    await cancelBody(response);
+    throwIfSignalAborted(signal);
+  }
+
   const contentLengthHeader = response.headers.get('content-length');
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
@@ -125,6 +139,7 @@ async function readBoundedBytes(
 
   if (!response.body) {
     const buffer = new Uint8Array(await response.arrayBuffer());
+    throwIfSignalAborted(signal);
     if (buffer.byteLength > maxBytes) {
       throw new WebError(
         'WEB_RESPONSE_TOO_LARGE',
@@ -138,9 +153,18 @@ async function readBoundedBytes(
   const chunks: Uint8Array[] = [];
   let total = 0;
 
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+
+  signal.addEventListener('abort', onAbort, { once: true });
+
   try {
+    throwIfSignalAborted(signal);
+
     while (true) {
       const { done, value } = await reader.read();
+      throwIfSignalAborted(signal);
       if (done) {
         break;
       }
@@ -158,6 +182,7 @@ async function readBoundedBytes(
       chunks.push(value);
     }
   } finally {
+    signal.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 
@@ -194,6 +219,7 @@ function extractHtmlInWorker(
   input: ExtractHtmlInput,
   signal: AbortSignal,
   activeWorkers: Set<Worker>,
+  terminateWorker: (worker: Worker) => Promise<unknown>,
 ): Promise<ExtractHtmlOutput> {
   if (signal.aborted) {
     return Promise.reject(
@@ -218,8 +244,7 @@ function extractHtmlInWorker(
 
     const cleanup = () => {
       signal.removeEventListener('abort', onAbort);
-      activeWorkers.delete(worker);
-      void worker.terminate().catch(() => {});
+      void terminateWorker(worker);
     };
 
     const finishResolve = (result: ExtractHtmlOutput) => {
@@ -289,8 +314,21 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
   });
   const transport: HttpFetchTransport = options.fetch ?? defaultUndiciTransport;
   const activeWorkers = new Set<Worker>();
+  const pendingTerminations = new Set<Promise<unknown>>();
   const shutdownController = new AbortController();
   const inFlight = new Set<Promise<unknown>>();
+
+  function terminateWorker(worker: Worker): Promise<unknown> {
+    activeWorkers.delete(worker);
+    const termination = worker
+      .terminate()
+      .catch(() => {})
+      .finally(() => {
+        pendingTerminations.delete(termination);
+      });
+    pendingTerminations.add(termination);
+    return termination;
+  }
 
   function isClosed() {
     return shutdownController.signal.aborted;
@@ -422,13 +460,14 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
             );
           }
 
-          const bytes = await readBoundedBytes(response, maxBytes);
+          const bytes = await readBoundedBytes(response, maxBytes, signal);
           const { mime, charset } = parseContentTypeHeader(contentTypeHeader);
           const extracted: ExtractedWebContent = isHtmlMime(mime)
             ? await extractHtmlInWorker(
                 { bytes, mime, ...(charset ? { charset } : {}), url: currentUrl.href },
                 signal,
                 activeWorkers,
+                terminateWorker,
               )
             : {
                 contentType: mime,
@@ -467,16 +506,17 @@ export function createHttpFetchClient(options: HttpFetchClientOptions = {}): Htt
       if (!shutdownController.signal.aborted) {
         shutdownController.abort(new WebError('WEB_ABORTED', 'Web fetch client has been closed.'));
       }
-      const currentWorkers = [...activeWorkers];
-      activeWorkers.clear();
-      await Promise.all(currentWorkers.map((worker) => worker.terminate().catch(() => {})));
+      for (const worker of activeWorkers) {
+        void terminateWorker(worker);
+      }
       await Promise.allSettled(inFlight);
-      const remainingWorkers = [...activeWorkers];
-      activeWorkers.clear();
-      await Promise.all([
-        agent.close(),
-        ...remainingWorkers.map((worker) => worker.terminate().catch(() => {})),
-      ]);
+      while (activeWorkers.size > 0 || pendingTerminations.size > 0) {
+        for (const worker of activeWorkers) {
+          void terminateWorker(worker);
+        }
+        await Promise.allSettled(pendingTerminations);
+      }
+      await agent.close();
     },
   };
 }

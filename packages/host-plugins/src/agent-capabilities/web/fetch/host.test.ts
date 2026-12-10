@@ -350,6 +350,112 @@ test('keeps citation targets unbroken when a redirected finalUrl exceeds display
   expect(output).toContain('Cite the URL above as a markdown link');
 });
 
+test('hits snapshot cache when continuing with the normalized URL displayed after an oversized redirect', async ({
+  onTestFinished,
+}) => {
+  const longFinal = `https://cdn.example/${'a'.repeat(1_080)}/guide`;
+  const fetchMock = vi.fn(({ url }: WebFetchRequest) =>
+    Promise.resolve<WebFetchResult>({
+      url: new URL(url).href,
+      finalUrl: longFinal,
+      redirectCount: 1,
+      contentType: 'text/plain',
+      content: 'first-page-segment '.repeat(80),
+      truncated: false,
+    }),
+  );
+
+  const { runtime, run } = await setupFetchTool(fetchMock, {
+    maxChars: 800,
+    maxDocumentChars: 5_000,
+  });
+  onTestFinished(() => runtime.dispose());
+
+  const page1 = await run({ url: 'https://short.example' }, 'call-1');
+  assert(typeof page1 === 'string');
+  expect(page1).toContain('URL: https://short.example/');
+  const offsetMatch = page1.match(/offset (\d+)/);
+  const versionMatch = page1.match(/version "([a-f0-9]+)"/);
+  assert(offsetMatch?.[1]);
+  assert(versionMatch?.[1]);
+  const nextOffset = Number(offsetMatch[1]);
+  const version = versionMatch[1];
+
+  const page2 = await run({ url: 'https://short.example/', offset: nextOffset, version }, 'call-2');
+  assert(typeof page2 === 'string');
+  expect(page2).toContain('first-page-segment');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  const page3 = await run({ url: 'https://short.example/', offset: nextOffset }, 'call-3');
+  assert(typeof page3 === 'string');
+  expect(page3).toContain('first-page-segment');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test('keeps redirected output strictly within small maxChars budgets such as 512', async ({
+  onTestFinished,
+}) => {
+  const redirect121 = `https://redirect.example/${'a'.repeat(96)}`;
+  expect(redirect121.length).toBe(121);
+
+  const { runtime, run } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url: new URL(url).href,
+        finalUrl: redirect121,
+        redirectCount: 1,
+        contentType: 'text/markdown',
+        sourceContentType: 'text/html',
+        title: 'Long Article Title '.repeat(10),
+        author: 'Beluga Documentation Team',
+        publishedAt: '2026-12-10',
+        content: 'Alpha beta gamma delta epsilon zeta. '.repeat(80),
+        truncated: false,
+      }),
+    { maxChars: 512, maxDocumentChars: 5_000 },
+  );
+  onTestFinished(() => runtime.dispose());
+
+  const page1 = await run({ url: 'https://short.example' }, 'small-1');
+  assert(typeof page1 === 'string');
+  expect(page1.length).toBeLessThanOrEqual(512);
+  expect(page1).toContain(`URL: ${redirect121}`);
+  expect(page1).toContain('Cite the URL above as a markdown link');
+  const offsetMatch = page1.match(/offset (\d+)/);
+  const versionMatch = page1.match(/version "([a-f0-9]+)"/);
+  assert(offsetMatch?.[1]);
+  assert(versionMatch?.[1]);
+
+  const page2 = await run(
+    { url: redirect121, offset: Number(offsetMatch[1]), version: versionMatch[1] },
+    'small-2',
+  );
+  assert(typeof page2 === 'string');
+  expect(page2.length).toBeLessThanOrEqual(512);
+  expect(page2).toContain('Alpha beta');
+
+  // Even when finalUrl is 1,100 chars on a 512-char budget, output remains strictly <= 512.
+  const { runtime: rt2, run: run2 } = await setupFetchTool(
+    ({ url }) =>
+      Promise.resolve<WebFetchResult>({
+        url: new URL(url).href,
+        finalUrl: `https://cdn.example/${'b'.repeat(1_080)}/guide`,
+        redirectCount: 2,
+        contentType: 'text/markdown',
+        content: 'Compact fallback body text. '.repeat(60),
+        truncated: false,
+      }),
+    { maxChars: 512, maxDocumentChars: 5_000 },
+  );
+  onTestFinished(() => rt2.dispose());
+
+  const longRedirectPage = await run2({ url: 'https://short.example' }, 'small-3');
+  assert(typeof longRedirectPage === 'string');
+  expect(longRedirectPage.length).toBeLessThanOrEqual(512);
+  expect(longRedirectPage).toContain('URL: https://short.example/');
+  expect(longRedirectPage).toContain('Cite the URL above as a markdown link');
+});
+
 test('honors caller abort occurring during authorization before returning a cached continuation', async ({
   onTestFinished,
 }) => {

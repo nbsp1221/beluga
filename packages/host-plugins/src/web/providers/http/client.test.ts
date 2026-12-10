@@ -297,6 +297,121 @@ test('aborts in-flight body reads on close() so no worker starts after shutdown'
   });
 });
 
+test('cancels stalled ReadableStream bodies that ignore init.signal on timeout and close()', async () => {
+  const createUnresponsiveStream = () =>
+    new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never enqueues or closes and does not listen to init.signal.
+      },
+    });
+
+  const timeoutClient = createHttpFetchClient({
+    timeoutMs: 30,
+    fetch: () =>
+      Promise.resolve({
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/plain; charset=utf-8' }),
+        body: createUnresponsiveStream(),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+      }),
+  });
+
+  await expect(
+    timeoutClient.fetch({ url: 'https://docs.example/stalled-timeout' }),
+  ).rejects.toMatchObject({ code: 'WEB_TIMEOUT' });
+  await timeoutClient.close();
+
+  const closeClient = createHttpFetchClient({
+    timeoutMs: 10_000,
+    fetch: () =>
+      Promise.resolve({
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/plain; charset=utf-8' }),
+        body: createUnresponsiveStream(),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+      }),
+  });
+
+  const pendingError = closeClient.fetch({ url: 'https://docs.example/stalled-close' }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 15);
+  });
+  await closeClient.close();
+  expect(await pendingError).toMatchObject({ code: 'WEB_ABORTED' });
+});
+
+test('awaits active HTML extraction worker termination before close() resolves', async () => {
+  let markWorkerPosted: (() => void) | undefined;
+  const workerPosted = new Promise<void>((resolve) => {
+    markWorkerPosted = resolve;
+  });
+  let terminationFinished = false;
+  let terminateCalls = 0;
+
+  const postSpy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: Worker,
+    ...args: Parameters<Worker['postMessage']>
+  ) {
+    markWorkerPosted?.();
+    postSpy.mockRestore();
+    this.postMessage(...args);
+  });
+
+  const terminateSpy = vi.spyOn(Worker.prototype, 'terminate').mockImplementation(function (
+    this: Worker,
+  ) {
+    terminateCalls += 1;
+    terminateSpy.mockRestore();
+    return new Promise<number>((resolve, reject) => {
+      setTimeout(() => {
+        this.terminate().then((code) => {
+          terminationFinished = true;
+          resolve(code);
+        }, reject);
+      }, 40);
+    });
+  });
+
+  try {
+    const paragraphs = Array.from(
+      { length: 400 },
+      (_, i) =>
+        `<p>Paragraph ${i}: Beluga isolates HTML extraction in a dedicated worker thread for safe termination.</p>`,
+    ).join('\n');
+    const html = `<!doctype html><html><head><title>Large</title></head><body><main><article>${paragraphs}</article></main></body></html>`;
+
+    const client = createHttpFetchClient({
+      timeoutMs: 10_000,
+      fetch: () =>
+        Promise.resolve(
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+        ),
+    });
+
+    const pendingError = client.fetch({ url: 'https://docs.example/large-worker-close.html' }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await workerPosted;
+
+    await client.close();
+    expect(terminateCalls).toBe(1);
+    expect(terminationFinished).toBe(true);
+    expect(await pendingError).toMatchObject({ code: 'WEB_ABORTED' });
+  } finally {
+    postSpy.mockRestore();
+    terminateSpy.mockRestore();
+  }
+});
+
 test('importing HTML extraction or worker modules inside another Node worker does not hijack parentPort', async () => {
   const extractHtmlUrl = new URL('./extract-html.ts', import.meta.url).href;
   const extractWorkerUrl = new URL('./extract-worker.ts', import.meta.url).href;
