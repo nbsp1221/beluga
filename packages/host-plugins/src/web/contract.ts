@@ -4,6 +4,11 @@ export type WebErrorCode =
   | 'WEB_PROVIDER_UNAVAILABLE'
   | 'WEB_PROVIDER_AMBIGUOUS'
   | 'WEB_DUPLICATE_PROVIDER'
+  | 'WEB_INVALID_URL'
+  | 'WEB_BLOCKED_URL'
+  | 'WEB_UNSUPPORTED_CONTENT_TYPE'
+  | 'WEB_RESPONSE_TOO_LARGE'
+  | 'WEB_TOO_MANY_REDIRECTS'
   | 'WEB_ABORTED'
   | 'WEB_TIMEOUT'
   | 'WEB_RATE_LIMITED'
@@ -48,10 +53,42 @@ export interface WebSearchProvider extends WebSearchProviderInfo {
   search(this: void, request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;
 }
 
+export interface WebFetchRequest {
+  readonly url: string;
+  readonly maxChars?: number;
+}
+
+export interface WebFetchResult {
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly contentType: string;
+  readonly sourceContentType?: string;
+  readonly redirectCount?: number;
+  readonly content: string;
+  readonly title?: string;
+  readonly author?: string;
+  readonly publishedAt?: string;
+  readonly truncated: boolean;
+}
+
+export interface WebFetchProviderInfo {
+  readonly id: string;
+  readonly title?: string;
+  readonly description?: string;
+}
+
+export interface WebFetchProvider extends WebFetchProviderInfo {
+  available?(this: void): boolean;
+  fetch(this: void, request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>;
+}
+
 export interface WebService {
   registerSearchProvider(this: void, provider: WebSearchProvider): () => void;
   listSearchProviders(this: void): readonly WebSearchProviderInfo[];
   search(this: void, request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;
+  registerFetchProvider(this: void, provider: WebFetchProvider): () => void;
+  listFetchProviders(this: void): readonly WebFetchProviderInfo[];
+  fetch(this: void, request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>;
 }
 
 declare module '@workspace/runtime' {

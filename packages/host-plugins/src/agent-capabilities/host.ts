@@ -7,7 +7,9 @@ export interface AgentCapability {
   metadata: AgentCapabilityMetadata;
   createTools?(
     this: void,
-    access: Pick<ReturnType<typeof workspaceToolAccess>, 'cwd' | 'checkPermission'>,
+    access: Pick<ReturnType<typeof workspaceToolAccess>, 'cwd' | 'checkPermission'> & {
+      sessionId?: string;
+    },
   ): readonly AgentToolRegistration[];
   useContext?(
     cwd: string | undefined,

@@ -5,6 +5,7 @@ import { fileReadCapability } from '@workspace/host-plugins/agent-capabilities/f
 import { fileSearchCapability } from '@workspace/host-plugins/agent-capabilities/file/search';
 import { fileWriteCapability } from '@workspace/host-plugins/agent-capabilities/file/write';
 import { shellExecCapability } from '@workspace/host-plugins/agent-capabilities/shell';
+import { webFetchCapability } from '@workspace/host-plugins/agent-capabilities/web/fetch';
 import { webSearchCapability } from '@workspace/host-plugins/agent-capabilities/web/search';
 import { agentInstructionsCapability } from '@workspace/host-plugins/agent-instructions/host';
 import { createAgentPresetsHost } from '@workspace/host-plugins/agent-presets/host';
@@ -16,6 +17,7 @@ import { createModelProvidersHost } from '@workspace/host-plugins/model-provider
 import { createTrajectoryHost } from '@workspace/host-plugins/trajectory/host';
 import { createWebHost } from '@workspace/host-plugins/web/host';
 import { createExaWebSearchHost } from '@workspace/host-plugins/web/providers/exa';
+import { createHttpWebFetchHost } from '@workspace/host-plugins/web/providers/http';
 import { workspaceFileAccessPolicy } from '@workspace/host-plugins/workspace/file-mutations/host';
 import { createWorkspaceHost, workspaceCatalogPath } from '@workspace/host-plugins/workspace/host';
 import initialAgentPreset from './initial-agent-preset.json' with { type: 'json' };
@@ -26,6 +28,7 @@ const toolCapabilities = [
   fileWriteCapability,
   shellExecCapability,
   webSearchCapability,
+  webFetchCapability,
 ];
 
 export interface HostHarnessOptions {
@@ -59,6 +62,7 @@ export function hostPlugins(options: HostOptions): Plugin[] {
       createModelProvidersHost(options.harness.openProviders),
       createWebHost(),
       createExaWebSearchHost(),
+      createHttpWebFetchHost(),
       ...agentCapabilities.map(({ plugin }) => plugin),
       createAgentPresetsHost(
         agentCapabilities.map(({ service }) => service),

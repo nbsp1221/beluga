@@ -380,7 +380,7 @@ function createPresetAgent(
         capability.metadata,
       );
       return capability
-        .createTools({ cwd, checkPermission })
+        .createTools({ cwd, checkPermission, sessionId })
         .map((tool) => tool.bind(authorize, onFiles));
     });
     tools.forEach(useTool);
