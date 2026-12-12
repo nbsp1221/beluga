@@ -485,14 +485,17 @@ test('keeps redirected output strictly within small maxChars budgets such as 512
   expect(shortFull).toContain('\nOK\n');
   expect(shortFull).toContain('Cite the URL above as a markdown link');
 
-  // At the minimum strict budget (320 chars), paginated continuation must also stay strictly <= 320.
+  // At the minimum strict budget (320 chars), paginated redirect and continuation must stay <= 320
+  // while preserving a fitting destination URL and citation instruction.
+  const standardGuide = 'https://docs.example/standard-guide';
   const { runtime: rt4, run: run4 } = await setupFetchTool(
     ({ url }) =>
       Promise.resolve<WebFetchResult>({
         url: new URL(url).href,
-        finalUrl: new URL(url).href,
-        contentType: 'text/markdown',
-        content: 'Boundary pagination check text. '.repeat(200),
+        finalUrl: standardGuide,
+        redirectCount: 1,
+        contentType: 'text/plain',
+        content: 'Boundary pagination check text. '.repeat(160),
         truncated: false,
       }),
     { maxChars: 320, maxDocumentChars: 10_000 },
@@ -502,17 +505,22 @@ test('keeps redirected output strictly within small maxChars budgets such as 512
   const minPage1 = await run4({ url: 'https://min.example/p' }, 'small-5');
   assert(typeof minPage1 === 'string');
   expect(minPage1.length).toBeLessThanOrEqual(320);
+  expect(minPage1).toContain(`URL: ${standardGuide}`);
+  expect(minPage1).toContain('Cite the URL above as a markdown link');
+  expect(minPage1).toContain('Boundary');
   const minOffset = minPage1.match(/offset (\d+)/)?.[1];
   const minVersion = minPage1.match(/version "([a-f0-9]+)"/)?.[1];
   assert(minOffset);
   assert(minVersion);
 
   const minPage2 = await run4(
-    { url: 'https://min.example/p', offset: Number(minOffset), version: minVersion },
+    { url: standardGuide, offset: Number(minOffset), version: minVersion },
     'small-6',
   );
   assert(typeof minPage2 === 'string');
   expect(minPage2.length).toBeLessThanOrEqual(320);
+  expect(minPage2).toContain(`URL: ${standardGuide}`);
+  expect(minPage2).toContain('Cite the URL above as a markdown link');
 });
 
 test('honors caller abort occurring during authorization before returning a cached continuation', async ({
