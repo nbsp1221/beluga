@@ -5,7 +5,12 @@ import {
   skillInvocationAttributesSchema,
   workspaceInstructionChanges,
 } from '@workspace/protocol/host';
-import type { AssistantMessagePart, Message, TurnActivity } from '../contract.js';
+import type {
+  AssistantMessagePart,
+  Message,
+  MessageAttachment,
+  TurnActivity,
+} from '../contract.js';
 
 export function connectConversation(id: string, fetchHost: typeof fetch, prefix = '') {
   const url = new URL(
@@ -112,9 +117,31 @@ export function conversationMessages(
       const text = message.parts
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
         .join('');
-      const rows: Message[] = text
-        ? [{ id: message.id, role: 'user', text, sentAt: captureTime(message.timestamp) }]
-        : [];
+      const attachments: MessageAttachment[] = message.parts.flatMap((part) =>
+        part.type === 'file'
+          ? [
+              {
+                id: part.id,
+                mediaType: part.mediaType,
+                filename: part.filename,
+                size: part.size,
+                url: part.url,
+              },
+            ]
+          : [],
+      );
+      const rows: Message[] =
+        text || attachments.length
+          ? [
+              {
+                id: message.id,
+                role: 'user',
+                text,
+                ...(attachments.length ? { attachments } : {}),
+                sentAt: captureTime(message.timestamp),
+              },
+            ]
+          : [];
       if (
         activity &&
         activity.state !== 'completed' &&

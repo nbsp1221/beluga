@@ -22,6 +22,11 @@ import type { ConversationClient, ConversationSnapshot, Session } from '../contr
 import { createStore } from '../../../state/store.js';
 import { type HostRequest, HostRequestError } from '../../../transport/host-http.js';
 import { createConversationActivity } from './activity.js';
+import {
+  encodeDeliveredAttachments,
+  prepareDraftAttachments,
+  revokeDraftAttachment,
+} from './attachments.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
 export async function loadConversationCatalog(request: HostRequest) {
@@ -73,6 +78,7 @@ export function createConnectedConversation({
     ...session,
     messages: [],
     draft: '',
+    draftAttachments: [],
   });
 
   function draftSession(workspaceId: string | null): Session {
@@ -83,6 +89,7 @@ export function createConnectedConversation({
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
       isDraft: true,
       draft: '',
+      draftAttachments: [],
       messages: [],
     };
   }
@@ -145,6 +152,8 @@ export function createConnectedConversation({
       sessions: snapshot.sessions.map((session) => (session.id === id ? change(session) : session)),
     });
   };
+
+  const draftAttachmentActions = createDraftAttachmentActions(signal, getSnapshot, update);
 
   const draftBindings: DraftBindings = new Map();
 
@@ -250,6 +259,7 @@ export function createConnectedConversation({
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
+    ...draftAttachmentActions,
     observeSession(id) {
       rememberWorkspace(
         getSnapshot().sessions.find((session) => session.id === id)?.workspaceId ?? null,
@@ -271,10 +281,10 @@ export function createConnectedConversation({
           ({ outcome }) => outcome === 'completed',
         )?.submissionId;
         const messages = conversationMessages(history, submissionId);
-        const first = messages.find((message) => message.role === 'user')?.text;
+        const firstTitle = firstMessageTitle(messages);
         update(id, (session) => ({
           ...session,
-          title: session.title ?? first?.trim().slice(0, 60) ?? null,
+          title: session.title ?? firstTitle ?? null,
           messages,
           activeSubmissionId: submissionId,
           completedSubmissionId,
@@ -347,6 +357,71 @@ export function createConnectedConversation({
 
 type UpdateSession = (id: string, change: (session: Session) => Session) => void;
 
+function firstMessageTitle(messages: readonly Session['messages'][number][]): string | undefined {
+  const firstUser = messages.find((message) => message.role === 'user');
+  if (!firstUser) {
+    return undefined;
+  }
+  const text = firstUser.text.trim();
+  if (text) {
+    return text.slice(0, 60);
+  }
+  const firstAttachment = firstUser.attachments?.at(0);
+  if (firstAttachment?.filename) {
+    return firstAttachment.filename.slice(0, 60);
+  }
+  if (firstAttachment) {
+    return firstAttachment.mediaType === 'application/pdf' ? 'Attached PDF' : 'Attached image';
+  }
+  return undefined;
+}
+
+function createDraftAttachmentActions(
+  signal: AbortSignal,
+  getSnapshot: () => ConversationSnapshot,
+  update: UpdateSession,
+): Pick<ConversationClient, 'addDraftAttachments' | 'removeDraftAttachment'> {
+  signal.addEventListener(
+    'abort',
+    () => {
+      for (const session of getSnapshot().sessions) {
+        for (const attachment of session.draftAttachments ?? []) {
+          revokeDraftAttachment(attachment);
+        }
+      }
+    },
+    { once: true },
+  );
+
+  return {
+    addDraftAttachments(id, files) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      if (!session) {
+        return undefined;
+      }
+      const { accepted, error } = prepareDraftAttachments(session.draftAttachments ?? [], files);
+      if (accepted.length > 0) {
+        update(id, (item) => ({
+          ...item,
+          draftAttachments: [...(item.draftAttachments ?? []), ...accepted],
+        }));
+      }
+      return error;
+    },
+    removeDraftAttachment(id, attachmentId) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      const removed = session?.draftAttachments?.find((item) => item.id === attachmentId);
+      if (removed) {
+        revokeDraftAttachment(removed);
+      }
+      update(id, (item) => ({
+        ...item,
+        draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
+      }));
+    },
+  };
+}
+
 type DraftBindings = Map<
   string,
   {
@@ -380,7 +455,7 @@ function createSubmissionClient({
   modelProviders: ModelProvidersClient;
   refreshActive: (id: string) => void;
 }): Pick<ConversationClient, 'send' | 'stop'> {
-  const pendingDeliveries = new Map<string, { text: string; key: string }>();
+  const pendingDeliveries = new Map<string, { fingerprint: string; key: string }>();
 
   async function saveDraftSession(id: string, session: Session) {
     if (!session.workspaceId) {
@@ -438,27 +513,37 @@ function createSubmissionClient({
     async send(id, options) {
       const snapshot = getSnapshot();
       if (options.attachments.length) {
-        throw new Error('Attachments are not connected.');
+        throw new Error('Attachments must be added through the session draft.');
       }
       const session = snapshot.sessions.find((session) => session.id === id);
-      const text = session?.draft.trim();
-      if (!session || !text) {
+      const text = session?.draft.trim() ?? '';
+      const draftAttachments = session?.draftAttachments ?? [];
+      if (!session || (!text && !draftAttachments.length)) {
         return;
       }
+      const deliveredAttachments = draftAttachments.length
+        ? await encodeDeliveredAttachments(draftAttachments)
+        : [];
       const wasDraft = Boolean(session.isDraft);
       if (wasDraft) {
         await saveDraftSession(id, session);
       }
 
-      // Reuse the delivery key when retrying the same text.
+      // Reuse the delivery key when retrying the same text and attachments.
+      const fingerprint = `${text}\0${draftAttachments.map((item) => item.id).join(',')}`;
       const existing = pendingDeliveries.get(id);
-      const delivery = existing?.text === text ? existing : { text, key: uuid() };
+      const delivery =
+        existing?.fingerprint === fingerprint ? existing : { fingerprint, key: uuid() };
       pendingDeliveries.set(id, delivery);
       const client = connect(id);
       let receipt: Awaited<ReturnType<typeof client.send>>;
       try {
         receipt = await client.send({
-          message: { kind: 'user', body: text },
+          message: {
+            kind: 'user',
+            body: text,
+            ...(deliveredAttachments.length ? { attachments: deliveredAttachments } : {}),
+          },
           idempotencyKey: delivery.key,
           signal,
         });
@@ -472,10 +557,15 @@ function createSubmissionClient({
       }
 
       pendingDeliveries.delete(id);
+      const sentIds = new Set(draftAttachments.map((item) => item.id));
+      for (const item of draftAttachments) {
+        revokeDraftAttachment(item);
+      }
       update(id, (session) => ({
         ...session,
         ...(session.savingDraft ? { savingDraft: false } : {}),
         draft: session.draft.trim() === text ? '' : session.draft,
+        draftAttachments: (session.draftAttachments ?? []).filter((item) => !sentIds.has(item.id)),
       }));
       refreshActive(id);
 

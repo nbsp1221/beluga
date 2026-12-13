@@ -4,6 +4,7 @@ import { sqlite, start } from '@flue/runtime/node';
 import { createAgentRouter } from '@flue/runtime/routing';
 import {
   CONVERSATION_PATH,
+  MESSAGE_REQUEST_MAX_BYTES,
   accessModeInputSchema,
   availableAccessModes,
   createSessionSchema,
@@ -21,6 +22,11 @@ import type { WorkspaceCatalog, WorkspaceToolSessions } from '../workspace/servi
 import { primaryAgentName } from '../trajectory/contract.js';
 import { allowsTools, workspaceToolAccess } from '../workspace/tool-access.js';
 import { observeConversationActivity } from './activity.js';
+import {
+  type ParsedUserSubmission,
+  firstSubmissionTitle,
+  parseUserSubmission,
+} from './attachments.js';
 import './contract.js';
 
 const initialData = v.object({ sessionId: v.string() });
@@ -234,7 +240,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       app.on(
         productRoutes.sendMessage.method,
         productRoutes.sendMessage.path,
-        bodyLimit({ maxSize: 256 * 1024 }),
+        bodyLimit({ maxSize: MESSAGE_REQUEST_MAX_BYTES }),
         async (c) => {
           const id = c.req.param('id');
           const session = catalog.findSession(id);
@@ -253,23 +259,47 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             return c.json({ error: 'A capability used by this preset is unavailable.' }, 503);
           }
 
-          const message = await parseTextMessage(c.req.raw);
-          if (!message) {
-            return c.json({ error: 'Send a text message.' }, 400);
+          const parsed = await parseUserSubmission(c.req.raw);
+          if (!parsed.ok) {
+            return c.json({ error: parsed.error }, 400);
           }
+          const { message } = parsed;
           const response = await presetRouter.fetch(
             bindSession(c.req.raw, options.origin, id, message),
           );
           if (response.status === 202) {
-            catalog.setFirstTitle(id, message.body.trim().slice(0, 60));
+            catalog.setFirstTitle(
+              id,
+              firstSubmissionTitle(message.body, message.attachmentSummaries),
+            );
             const submissionId = await acceptedSubmissionId(response);
             if (submissionId !== undefined) {
-              trajectory.recordAcceptedInput(id, submissionId, message.body);
+              trajectory.recordAcceptedInput(
+                id,
+                submissionId,
+                message.body,
+                message.attachmentSummaries.length ? message.attachmentSummaries : undefined,
+              );
             }
           }
           return response;
         },
       );
+
+      app.on(productRoutes.readAttachment.method, productRoutes.readAttachment.path, async (c) => {
+        const response = await fetchPresetSession(c.req.param('id'), c.req.raw);
+        const headers = new Headers(response.headers);
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+        if (response.ok) {
+          headers.set('Cache-Control', 'private, max-age=31536000, immutable');
+        }
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      });
 
       const delegatedRoutes = [productRoutes.readConversation, productRoutes.abortConversation];
       for (const { method, path } of delegatedRoutes) {
@@ -392,43 +422,7 @@ function createPresetAgent(
   return BelugaPresetAgent;
 }
 
-async function parseTextMessage(request: Request) {
-  const value: unknown = await request
-    .clone()
-    .json()
-    .catch(() => null);
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    !('kind' in value) ||
-    value.kind !== 'user' ||
-    !('body' in value) ||
-    typeof value.body !== 'string' ||
-    !value.body.trim() ||
-    ('attachments' in value && hasAttachments(value.attachments))
-  ) {
-    return undefined;
-  }
-  return {
-    body: value.body,
-    uid: 'uid' in value ? value.uid : undefined,
-    idempotencyKey: 'idempotencyKey' in value ? value.idempotencyKey : undefined,
-  };
-}
-
-function hasAttachments(value: unknown) {
-  if (typeof value === 'string') {
-    return value.length > 0;
-  }
-  return Boolean(value && typeof value === 'object' && 'length' in value && value.length);
-}
-
-function bindSession(
-  request: Request,
-  origin: string,
-  id: string,
-  message: NonNullable<Awaited<ReturnType<typeof parseTextMessage>>>,
-) {
+function bindSession(request: Request, origin: string, id: string, message: ParsedUserSubmission) {
   const headers = new Headers(request.headers);
   headers.delete('Content-Length');
   const incoming = new URL(request.url);
@@ -443,6 +437,7 @@ function bindSession(
     body: JSON.stringify({
       kind: 'user',
       body: message.body,
+      ...(message.attachments.length ? { attachments: message.attachments } : {}),
       uid: message.uid,
       idempotencyKey: message.idempotencyKey,
       // Flue accepts creation data only when the request can create an instance.

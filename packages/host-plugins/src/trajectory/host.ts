@@ -53,7 +53,7 @@ export function createTrajectoryHost(databasePath: string): Plugin {
         bindModelContext(lookup) {
           contextWindow = lookup;
         },
-        recordAcceptedInput(sessionId, submissionId, text) {
+        recordAcceptedInput(sessionId, submissionId, text, attachments) {
           const recordId = `input:${submissionId}`;
           try {
             // A retry with the same receipt keeps the original record.
@@ -62,6 +62,7 @@ export function createTrajectoryHost(databasePath: string): Plugin {
                 id: recordId,
                 kind: 'user',
                 text,
+                ...(attachments?.length ? { attachments: [...attachments] } : {}),
                 timestamp: new Date().toISOString(),
               });
             }

@@ -38,8 +38,32 @@ export type TurnActivity =
   | { state: 'running'; startedAt?: number }
   | { state: 'completed' | 'failed' | 'aborted'; durationMs?: number; error?: string };
 
+export interface DraftAttachment {
+  readonly id: string;
+  readonly kind: 'image' | 'document';
+  readonly name: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly file?: File;
+  readonly previewUrl?: string;
+}
+
+export interface MessageAttachment {
+  readonly id?: string;
+  readonly mediaType: string;
+  readonly filename?: string;
+  readonly size?: number;
+  readonly url?: string;
+}
+
 export type Message =
-  | { id: string; role: 'user'; text: string; sentAt?: number }
+  | {
+      id: string;
+      role: 'user';
+      text: string;
+      attachments?: readonly MessageAttachment[];
+      sentAt?: number;
+    }
   | (ContextMessage & { role: 'context' })
   | {
       id: string;
@@ -66,9 +90,23 @@ export interface Session {
   usage?: ConversationUsage;
   messages: readonly Message[];
   draft: string;
+  draftAttachments?: readonly DraftAttachment[];
 }
 
 export const sessionTitle = ({ title }: Session) => title ?? 'New session';
+
+export function formatAttachmentSize(bytes?: number): string | undefined {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return undefined;
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export interface ConversationSnapshot {
   sessions: readonly Session[];
@@ -101,6 +139,8 @@ export interface ConversationClient {
   observeSession?(this: void, id: string): () => void;
   observeUsage?(this: void, id: string): () => void;
   setDraft(this: void, sessionId: string, text: string): void;
+  addDraftAttachments?(this: void, sessionId: string, files: readonly File[]): string | undefined;
+  removeDraftAttachment?(this: void, sessionId: string, attachmentId: string): void;
   listSkills?(
     this: void,
     session: Pick<

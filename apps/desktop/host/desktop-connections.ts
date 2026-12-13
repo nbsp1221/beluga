@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { AUTH_PATH, DESKTOP_CONNECTIONS_PATH, productRoutes } from '@workspace/protocol/host';
+import {
+  ATTACHMENT_MIME_TYPES,
+  AUTH_PATH,
+  DESKTOP_CONNECTIONS_PATH,
+  MESSAGE_REQUEST_MAX_BYTES,
+  productRoutes,
+} from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -25,6 +31,8 @@ const productRoutePattern = (path: string) =>
   );
 
 const conversationItem = productRoutePattern(productRoutes.sendMessage.path);
+const attachmentItem = productRoutePattern(productRoutes.readAttachment.path);
+const attachmentMimeTypes = new Set<string>(ATTACHMENT_MIME_TYPES);
 const apiRoutes = Object.values(productRoutes).map(({ method, path }) => ({
   method,
   pattern: productRoutePattern(path),
@@ -119,43 +127,65 @@ export function createDesktopConnections(
     return c.body(null, 204);
   });
 
-  app.all('/:id/*', bodyLimit({ maxSize: 256 * 1024 }), async (c) => {
-    const id = c.req.param('id');
-    const connection = id ? active.get(id) : undefined;
-    if (!id || !connection) {
-      return c.json({ error: 'Connection is no longer available.' }, 404);
-    }
-    const url = new URL(c.req.url);
-    const path = url.pathname.slice(DESKTOP_CONNECTIONS_PATH.length + id.length + 1);
-    if (
-      /%2f|%5c/i.test(path) ||
-      !apiRoutes.some(({ method, pattern }) => method === c.req.method && pattern.test(path))
-    ) {
-      return c.json({ error: 'Unknown Beluga API route.' }, 404);
-    }
+  const standardBodyLimit = bodyLimit({ maxSize: 256 * 1024 });
+  const messageBodyLimit = bodyLimit({ maxSize: MESSAGE_REQUEST_MAX_BYTES });
 
-    try {
-      const body = c.req.raw.body ? await c.req.text() : undefined;
-      const response = await remoteFetch(connection.origin, connection.token, path + url.search, {
-        method: c.req.method,
-        body,
-        headers: c.req.raw.headers,
-        signal: AbortSignal.any([lifetime.signal, c.req.raw.signal]),
-      });
-      if (response.status === 401) {
-        await response.body?.cancel();
-        return c.json(
-          { error: 'Remote session expired. Reconnect in Settings → Connections.' },
-          401,
-        );
+  app.all(
+    '/:id/*',
+    async (c, next) => {
+      const id = c.req.param('id');
+      const path = id
+        ? new URL(c.req.url).pathname.slice(DESKTOP_CONNECTIONS_PATH.length + id.length + 1)
+        : '';
+      const limit =
+        c.req.method === 'POST' && conversationItem.test(path)
+          ? messageBodyLimit
+          : standardBodyLimit;
+      return limit(c, next);
+    },
+    async (c) => {
+      const id = c.req.param('id');
+      const connection = id ? active.get(id) : undefined;
+      if (!id || !connection) {
+        return c.json({ error: 'Connection is no longer available.' }, 404);
       }
-      const receipt =
-        c.req.method === 'POST' && response.status === 202 && conversationItem.test(path);
-      return await productResponse(response, receipt ? localOrigin + url.pathname : undefined);
-    } catch {
-      return c.json({ error: 'The remote Host is unavailable.' }, 502);
-    }
-  });
+      const url = new URL(c.req.url);
+      const path = url.pathname.slice(DESKTOP_CONNECTIONS_PATH.length + id.length + 1);
+      if (
+        /%2f|%5c/i.test(path) ||
+        !apiRoutes.some(({ method, pattern }) => method === c.req.method && pattern.test(path))
+      ) {
+        return c.json({ error: 'Unknown Beluga API route.' }, 404);
+      }
+
+      try {
+        const body = c.req.raw.body ? await c.req.text() : undefined;
+        const response = await remoteFetch(connection.origin, connection.token, path + url.search, {
+          method: c.req.method,
+          body,
+          headers: c.req.raw.headers,
+          signal: AbortSignal.any([lifetime.signal, c.req.raw.signal]),
+        });
+        if (response.status === 401) {
+          await response.body?.cancel();
+          return c.json(
+            { error: 'Remote session expired. Reconnect in Settings → Connections.' },
+            401,
+          );
+        }
+        const receipt =
+          c.req.method === 'POST' && response.status === 202 && conversationItem.test(path);
+        const allowAttachment = c.req.method === 'GET' && attachmentItem.test(path);
+        return await productResponse(
+          response,
+          receipt ? localOrigin + url.pathname : undefined,
+          allowAttachment,
+        );
+      } catch {
+        return c.json({ error: 'The remote Host is unavailable.' }, 502);
+      }
+    },
+  );
 
   return {
     handle(request: Request) {
@@ -219,7 +249,7 @@ function readRemoteSession(response: Response) {
   }
 }
 
-async function productResponse(upstream: Response, streamUrl?: string) {
+async function productResponse(upstream: Response, streamUrl?: string, allowAttachment = false) {
   const headers = new Headers({
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
@@ -232,6 +262,7 @@ async function productResponse(upstream: Response, streamUrl?: string) {
     'Stream-Cursor',
     'Flue-Error-Ref',
     'ETag',
+    ...(allowAttachment ? ['Content-Disposition'] : []),
   ]) {
     const value = upstream.headers.get(name);
     if (value !== null) {
@@ -242,7 +273,11 @@ async function productResponse(upstream: Response, streamUrl?: string) {
   if (upstream.body === null) {
     return new Response(null, { status: upstream.status, headers });
   }
-  if (contentType !== 'application/json' && contentType !== 'text/event-stream') {
+  const allowedType =
+    contentType === 'application/json' ||
+    contentType === 'text/event-stream' ||
+    (allowAttachment && Boolean(contentType && attachmentMimeTypes.has(contentType)));
+  if (!allowedType || !contentType) {
     await upstream.body.cancel();
     return Response.json(
       { error: 'The remote Host returned an unsupported response.' },
@@ -258,6 +293,9 @@ async function productResponse(upstream: Response, streamUrl?: string) {
       throw new Error('Invalid Flue admission.');
     }
     return Response.json({ ...receipt, streamUrl }, { status: upstream.status, headers });
+  }
+  if (allowAttachment && upstream.ok && attachmentMimeTypes.has(contentType)) {
+    headers.set('Cache-Control', 'private, max-age=31536000, immutable');
   }
   headers.set('Content-Type', contentType);
   return new Response(upstream.body, { status: upstream.status, headers });

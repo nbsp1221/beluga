@@ -63,7 +63,7 @@ sidebar는 component와 description을 함께 등록하며 제목은 목적지 l
 
 창을 닫으면 화면과 Host를 트레이에 유지한다. 트레이의 **Exit**는 새 요청을 막고 이미 들어온 변경 요청을 정리한 뒤 Flue의 실행 취소를 기록한다. Windows Job Object가 앱이 시작한 Node와 그 자식 프로세스의 수명을 제한한다. 강제 종료로 취소를 기록하지 못한 경우 Flue의 기존 복구 규칙이 적용된다. 독립 실행 Host는 이 수명에 포함되지 않는다.
 
-기존 React **Settings → Connections**에서 HTTP 또는 HTTPS Host를 선택한다. 화면과 설정은 하나의 로컬 WebView2에 남고, [데스크톱 Host의 연결 어댑터](../apps/desktop/host/desktop-connections.ts)가 선택된 Host의 제품 API와 Flue 스트림에 요청을 전달한다. 각 연결의 요청 경로와 인증 값은 해당 Host에만 연결된다. WebView2의 HttpOnly 쿠키에는 원격 세션 값만 저장한다. 만료와 재접속 갱신은 원격 Host의 기존 인증 정책을 따른다. 앱에서 로컬로 돌아오거나 종료해도 원격 Host의 작업은 계속된다.
+기존 React **Settings → Connections**에서 HTTP 또는 HTTPS Host를 선택한다. 화면과 설정은 하나의 로컬 WebView2에 남고, [데스크톱 Host의 연결 어댑터](../apps/desktop/host/desktop-connections.ts)가 선택된 Host의 제품 API와 Flue 스트림, 허용된 바이너리 첨부 다운로드(`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`)에 요청을 전달한다. 각 연결의 요청 경로와 인증 값은 해당 Host에만 연결된다. WebView2의 HttpOnly 쿠키에는 원격 세션 값만 저장한다. 만료와 재접속 갱신은 원격 Host의 기존 인증 정책을 따른다. 앱에서 로컬로 돌아오거나 종료해도 원격 Host의 작업은 계속된다.
 
 ## 플러그인과 등록 수명
 
@@ -87,7 +87,9 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 [Workspace Host](../packages/host-plugins/src/workspace/host.ts)는 로그인한 사용자에게 Host 홈에서 시작하는 폴더 탐색과 절대 경로 입력을 제공한다. 별도 허용 목록은 두지 않는다. 목록은 하위 폴더만 반환하며 링크는 입력 경로로 검증할 수 있다. Host에서 확인 가능한 기존 디렉터리를 정규 경로로 등록한다. 동일 경로는 같은 ID를 반환하고 이름이 같아도 경로가 다르면 별개다. 카탈로그는 실제 폴더 경로를 필수로 저장한다. 새 대화에서 폴더를 고르기 전 상태는 웹 초안에만 존재한다. 연결된 폴더가 사라지거나 다른 경로로 바뀌면 새 세션 생성을 거절하고 이력은 보존한다.
 
-[하네스 Host](../packages/host-plugins/src/harness/host.ts)는 카탈로그로 세션을 확인하고, Flue SQLite에 대화와 제출 기록을 저장한다. 세션 제목은 첫 입력이 수락될 때까지 NULL이며 화면에서 기본 문구를 표시한다. 연결 Host는 플러그인을 시작하기 전에 프로세스 소유권을 획득한다. 이 경계는 Trajectory의 시작 복구와 Flue의 프로세스 전역 공급자 등록을 함께 보호한다. 종료 시 런타임과 공급자를 정리한 뒤 소유권을 반환한다. 워크스페이스 등록은 세션의 소속을 정한다. 샘플 모드 선택은 실행 설정과 별개이며 첨부를 포함한 전송은 거부한다.
+[하네스 Host](../packages/host-plugins/src/harness/host.ts)는 카탈로그로 세션을 확인하고, Flue SQLite에 대화와 제출 기록·첨부 바이트를 저장한다. 세션 제목은 첫 입력이 수락될 때까지 NULL이며 화면에서 기본 문구를 표시하고, 텍스트 없이 첨부만 보낸 첫 입력은 첫 첨부 파일명(또는 유형 기본 문구)을 제목으로 사용한다. 연결 Host는 플러그인을 시작하기 전에 프로세스 소유권을 획득한다. 이 경계는 Trajectory의 시작 복구와 Flue의 프로세스 전역 공급자 등록을 함께 보호한다. 종료 시 런타임과 공급자를 정리한 뒤 소유권을 반환한다. 워크스페이스 등록은 세션의 소속을 정한다.
+
+사용자 메시지는 텍스트와 함께 최대 5개(파일당 10 MiB, 요청 본문 최대 32 MiB)의 이미지(`image/png`, `image/jpeg`, `image/webp`, `image/gif`)와 PDF(`application/pdf`) 첨부를 지원한다. [첨부 검증 모듈](../packages/host-plugins/src/harness/attachments.ts)이 전송 시 MIME과 디코딩된 바이트의 매직 바이트 시그니처를 검증해 위조·스크립트 실행 가능 형식을 차단한다. Flue의 `AttachmentStore`가 첨부를 영속 저장하고 인증된 `GET /api/conversations/:id/attachments/:attachmentId` 라우트(`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`)로 서빙하며, 모델 입력 관찰(`turn_request`)에서는 원본 base64를 `IMAGE_DATA_OMITTED`로 치환해 Trajectory 저장소가 비대해지지 않게 유지한다. 클라이언트 초안 첨부는 [ConversationClient](../packages/client/src/features/conversation/contract.ts)의 `Session.draftAttachments`가 소유하므로 세션 전환·탭 전환·모바일 목록 왕복 동안 초안 텍스트와 함께 유지되고, 전송 완료·제거·클라이언트 종료 시 미리보기 Object URL을 해제한다. 샘플 모드 선택은 실행 설정과 별개다.
 
 ### 에이전트 프리셋과 실행
 
@@ -146,9 +148,9 @@ Full access에서만 Windows Host의 `pwsh` 또는 그 외 지원 Host의 `bash`
 
 [Pi 셸 어댑터](../packages/host-plugins/src/pi/shell.ts)의 일반 실행 함수는 출력 스트림과 종료 코드를 제공한다. 모델 호출은 같은 함수를 Pi 도구에 연결해 출력 제한을 적용하고, 프로세스 시작 직전에 전달받은 권한 검사 함수를 호출한다.
 
-[demo 어댑터](../packages/client/src/features/conversation/data/demo.ts)는 워크스페이스·세션·메시지·세션별 draft를 메모리에 둔다. 모델을 호출하지 않고 고정 응답을 추가한다. 권한·모드 선택은 화면에서 미리 볼 수 있다. 첨부는 이름만 보관하고 파일 내용 업로드는 없다.
+[demo 어댑터](../packages/client/src/features/conversation/data/demo.ts)는 워크스페이스·세션·메시지·세션별 draft와 초안 첨부를 메모리에 둔다. 모델을 호출하지 않고 고정 응답을 추가한다. 권한·모드 선택은 화면에서 미리 볼 수 있다.
 
-[Conversation](../packages/client/src/features/conversation/shell/conversation.tsx)의 샘플 mode는 뷰 컴포넌트 상태다. [Composer](../packages/client/src/features/conversation/composer/composer.tsx)의 샘플 권한·attachments는 `key=session.id`에 따른 세션 전환 때 초기화된다. 같은 세션의 첫 전송·탭 변경·모바일 목록 왕복에서는 Composer를 유지한다.
+[Conversation](../packages/client/src/features/conversation/shell/conversation.tsx)의 샘플 mode는 뷰 컴포넌트 상태다. [Composer](../packages/client/src/features/conversation/composer/composer.tsx)의 샘플 권한은 `key=session.id`에 따른 세션 전환 때 초기화되며, 초안 텍스트와 초안 첨부는 `ConversationClient`가 세션별로 유지한다. 같은 세션의 첫 전송·탭 변경·모바일 목록 왕복에서는 Composer를 유지한다.
 
 [ConversationSidebar](../packages/client/src/features/conversation/shell/sidebar.tsx)는 검색·정렬·폴더 접힘을 로컬 상태로 갖는다. [워크스페이스 등록 폼](../packages/client/src/features/conversation/shell/workspace-form.tsx)은 사이드바와 첫 대화 입력창에서 재사용한다. [Files 패널](../packages/client/src/features/files/panel.tsx)은 플러그인이 만든 closure store로 선택/접힘을 보관해 패널 재개방·레이아웃 전환에도 유지한다. 샘플 파일 텍스트는 이 모듈에 포함되며 실제 저장소 파일을 읽지 않는다.
 

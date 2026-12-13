@@ -725,8 +725,14 @@ function TrajectoryRows({
         const selected = selectedKey === key && !modelRequestSelected;
         const requestSelected = selectedKey === key && Boolean(modelRequestSelected);
         const requestNumber = span?.requestNumber;
+        const userAttachmentSummary =
+          record.kind === 'user' && record.attachments?.length
+            ? record.attachments.map((item) => item.filename ?? item.mimeType).join(', ')
+            : undefined;
         const description =
-          record.kind === 'tool' ? (output ?? payloadText(record.input)) : record.text;
+          record.kind === 'tool'
+            ? (output ?? payloadText(record.input))
+            : record.text || userAttachmentSummary;
         const labelTitle = tool ? `${role.label} ${tool.name}` : role.label;
         const labelDetail = description?.slice(0, 160) || recordTitle(record);
         const recordLabel = `${labelTitle}${failed ? ', failed' : ''}: ${labelDetail}`;
@@ -843,6 +849,7 @@ function TrajectoryRows({
                     <span className="min-w-0 truncate">
                       {record.kind !== 'tool' &&
                         (record.text ||
+                          userAttachmentSummary ||
                           (record.kind === 'assistant' && record.status !== 'completed'
                             ? statusLabels[record.status]
                             : 'Tool call only'))}

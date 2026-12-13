@@ -1,7 +1,13 @@
 import { v4 as uuid } from 'uuid';
 import type { WorkspaceClient } from '../../workspaces/contract.js';
-import type { ConversationClient, ConversationSnapshot, Session } from '../contract.js';
+import type {
+  ConversationClient,
+  ConversationSnapshot,
+  MessageAttachment,
+  Session,
+} from '../contract.js';
 import { createStore } from '../../../state/store.js';
+import { prepareDraftAttachments, revokeDraftAttachment } from './attachments.js';
 
 export function createDemoConversation(
   workspaces: WorkspaceClient,
@@ -78,21 +84,64 @@ export function createDemoConversation(
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
+    addDraftAttachments(id, files) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      if (!session) {
+        return undefined;
+      }
+      const existing = session.draftAttachments ?? [];
+      const { accepted, error } = prepareDraftAttachments(existing, files);
+      if (accepted.length > 0) {
+        update(id, (item) => ({
+          ...item,
+          draftAttachments: [...(item.draftAttachments ?? []), ...accepted],
+        }));
+      }
+      return error;
+    },
+    removeDraftAttachment(id, attachmentId) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      const removed = session?.draftAttachments?.find((item) => item.id === attachmentId);
+      if (removed) {
+        revokeDraftAttachment(removed);
+      }
+      update(id, (item) => ({
+        ...item,
+        draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
+      }));
+    },
     send(id) {
       update(id, (session) => {
-        if (!session.draft.trim()) {
+        const text = session.draft.trim();
+        const draftAttachments = session.draftAttachments ?? [];
+        if (!text && !draftAttachments.length) {
           return session;
         }
-        const text = session.draft.trim();
+        const attachments: MessageAttachment[] = draftAttachments.map((item) => ({
+          id: item.id,
+          mediaType: item.mimeType,
+          filename: item.name,
+          size: item.size,
+          url: item.previewUrl,
+        }));
+        const firstTitle =
+          text.slice(0, 60) || attachments[0]?.filename?.slice(0, 60) || 'Attached file';
         const sentAt = Date.now();
         return {
           ...session,
-          title: session.messages.length ? session.title : text.slice(0, 60),
+          title: session.messages.length ? session.title : firstTitle,
           isDraft: false,
           draft: '',
+          draftAttachments: [],
           messages: [
             ...session.messages,
-            { id: uuid(), role: 'user', text, sentAt },
+            {
+              id: uuid(),
+              role: 'user',
+              text,
+              ...(attachments.length ? { attachments } : {}),
+              sentAt,
+            },
             {
               id: uuid(),
               role: 'assistant',

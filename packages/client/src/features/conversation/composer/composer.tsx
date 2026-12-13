@@ -1,17 +1,28 @@
-import type {
-  AccessMode as AccessModeId,
-  ModelOption,
-  RunSettings,
+import {
+  ATTACHMENT_ACCEPT,
+  type AccessMode as AccessModeId,
+  type ModelOption,
+  type RunSettings,
 } from '@workspace/protocol/host';
 import {
   Attachment,
   AttachmentAction,
   AttachmentActions,
   AttachmentContent,
+  AttachmentDescription,
   AttachmentGroup,
+  AttachmentMedia,
   AttachmentTitle,
+  AttachmentTrigger,
 } from '@workspace/ui/components/attachment';
 import { Button } from '@workspace/ui/components/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@workspace/ui/components/dialog';
 import { Field, FieldError, FieldLabel } from '@workspace/ui/components/field';
 import {
   Select,
@@ -32,10 +43,18 @@ import {
 import { ShellButton } from '@workspace/ui/components/shell-button';
 import { Spinner } from '@workspace/ui/components/spinner';
 import { Textarea } from '@workspace/ui/components/textarea';
-import { ArrowUp, Plus, SlidersHorizontal, Square, X } from 'lucide-react';
-import { type ReactNode, useId, useRef, useState } from 'react';
-import type { ConversationClient, Session } from '../contract.js';
+import { ArrowUp, FileText, Plus, SlidersHorizontal, Square, X } from 'lucide-react';
+import {
+  type ClipboardEvent,
+  type DragEvent,
+  type ReactNode,
+  useId,
+  useRef,
+  useState,
+} from 'react';
+import type { ConversationClient, DraftAttachment, Session } from '../contract.js';
 import { useLayout } from '../../../workbench/contract.js';
+import { formatAttachmentSize } from '../data/attachments.js';
 import { AccessMode, previewAccessModes } from './access-mode.js';
 import { ModelMenu, effortLabels } from './model-menu.js';
 import { SkillSuggestions, useSkillSuggestions } from './skill-suggestions.js';
@@ -73,55 +92,22 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const showSkillSuggestions = skillsEnabled && !workspacePicker;
   const skills = useSkillSuggestions(client, session, showSkillSuggestions);
-  const [attachments, setAttachments] = useState<readonly string[]>([]);
+  const attachments = session.draftAttachments ?? [];
+  const [previewAttachment, setPreviewAttachment] = useState<DraftAttachment | null>(null);
 
-  const savedSettings = session.runSettings;
-  const preferredModel = models?.find(({ id }) => id === defaultModel);
-  const selectedModel = savedSettings
-    ? models?.find(
-        (item) =>
-          item.id === savedSettings.model &&
-          (savedSettings.effort === 'default' || item.efforts.includes(savedSettings.effort)),
-      )
-    : preferredModel;
-  const model = selectedModel ?? preferredModel ?? models?.[0];
-  const needsModel = client.mode === 'connected' && !selectedModel;
-  const effort = selectedModel ? (savedSettings?.effort ?? 'default') : 'default';
-  const [settingsSaving, setSettingsSaving] = useState(false);
-  const [settingsError, setSettingsError] = useState('');
-
-  const changeRunSettings = async (settings: RunSettings) => {
-    if (settingsSaving || (selectedModel?.id === settings.model && effort === settings.effort)) {
-      return;
-    }
-
-    setSettingsSaving(true);
-    setSettingsError('');
-    try {
-      await client.setRunSettings?.(session.id, settings);
-    } catch (reason) {
-      setSettingsError(
-        reason instanceof Error ? reason.message : 'Could not update model settings.',
-      );
-    } finally {
-      setSettingsSaving(false);
-    }
-  };
-
-  const [previewAccess, setPreviewAccess] = useState<AccessModeId>('workspace-write');
-  const [accessSaving, setAccessSaving] = useState(false);
-
-  const changeAccessMode = async (mode: AccessModeId) => {
-    setAccessSaving(true);
-    setSettingsError('');
-    try {
-      await client.setAccessMode?.(session.id, mode);
-    } catch (reason) {
-      setSettingsError(reason instanceof Error ? reason.message : 'Could not update access mode.');
-    } finally {
-      setAccessSaving(false);
-    }
-  };
+  const {
+    model,
+    selectedModel,
+    needsModel,
+    effort,
+    settingsSaving,
+    settingsError,
+    changeRunSettings,
+    previewAccess,
+    setPreviewAccess,
+    accessSaving,
+    changeAccessMode,
+  } = useComposerRunSettings({ client, session, models, defaultModel });
 
   const preview = client.mode === 'demo';
   const accessMode = preview ? (
@@ -172,12 +158,21 @@ export function Composer({
     }
   };
 
+  const { draggingFiles, addFiles, onPaste, dragHandlers } = useComposerFiles({
+    enabled: Boolean(client.addDraftAttachments),
+    onAdd: (files) => {
+      const validationError = client.addDraftAttachments?.(session.id, files);
+      setError(validationError ?? '');
+    },
+    onDropFocus: () => editorRef.current?.focus(),
+  });
+
   const send = async () => {
     if (submitting || showStopAction || sendingBlocked) {
       return;
     }
-    if (!session.draft.trim()) {
-      setError('Write a message before sending.');
+    if (!session.draft.trim() && attachments.length === 0) {
+      setError('Write a message or attach a file before sending.');
       editorRef.current?.focus();
       return;
     }
@@ -185,11 +180,10 @@ export function Composer({
     setSubmitting(true);
     setError('');
     try {
-      await client.send(session.id, { mode, attachments });
-      setAttachments([]);
+      await client.send(session.id, { mode, attachments: [] });
     } catch (error) {
       setError(
-        error instanceof Error && session.isDraft
+        error instanceof Error && error.message
           ? error.message
           : 'Unable to send this message. Try again.',
       );
@@ -210,15 +204,19 @@ export function Composer({
       <div
         role="group"
         aria-label="Message composer"
-        className="flex min-w-0 flex-col gap-2 rounded-3xl border border-border bg-card p-2 text-card-foreground transition-colors has-[>textarea:focus-visible]:border-ring has-[>textarea:focus-visible]:ring-3 has-[>textarea:focus-visible]:ring-ring/50 has-[>textarea[aria-invalid=true]]:border-destructive has-[>textarea[aria-invalid=true]]:ring-3 has-[>textarea[aria-invalid=true]]:ring-destructive/20 dark:has-[>textarea[aria-invalid=true]]:ring-destructive/40 forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-2 forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-[Highlight] forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-solid"
+        data-dragging={draggingFiles ? 'true' : undefined}
+        className={`flex min-w-0 flex-col gap-2 rounded-3xl border bg-card p-2 text-card-foreground transition-colors has-[>textarea:focus-visible]:border-ring has-[>textarea:focus-visible]:ring-3 has-[>textarea:focus-visible]:ring-ring/50 has-[>textarea[aria-invalid=true]]:border-destructive has-[>textarea[aria-invalid=true]]:ring-3 has-[>textarea[aria-invalid=true]]:ring-destructive/20 dark:has-[>textarea[aria-invalid=true]]:ring-destructive/40 forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-2 forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-[Highlight] forced-colors:has-[>textarea:focus-visible]:not-has-[[aria-invalid=true]]:outline-solid ${draggingFiles ? 'border-ring ring-3 ring-ring/50' : 'border-border'}`}
         data-testid="composer-card"
+        {...dragHandlers}
       >
         {attachments.length > 0 && (
           <ComposerAttachments
             attachments={attachments}
             mobile={mobile}
-            onRemove={(name) => {
-              setAttachments((current) => current.filter((value) => value !== name));
+            onPreview={setPreviewAttachment}
+            onRemove={(attachmentId) => {
+              client.removeDraftAttachment?.(session.id, attachmentId);
+              setError('');
               editorRef.current?.focus();
             }}
           />
@@ -262,6 +260,7 @@ export function Composer({
             }}
             onFocus={() => skills.setFocused(true)}
             onBlur={() => skills.setFocused(false)}
+            onPaste={onPaste}
             onKeyDown={(event) => {
               if (skills.keyDown(event)) {
                 return;
@@ -282,27 +281,25 @@ export function Composer({
           <div className="flex min-w-0 items-center gap-1">
             <ShellButton
               label="Attach files"
-              hint={preview ? undefined : 'File attachments are not available yet'}
-              hintSide={preview ? undefined : 'top'}
-              disabled={!preview}
-              focusableWhenDisabled={!preview}
+              hint="Attach images or PDFs"
+              hintSide="top"
+              disabled={!client.addDraftAttachments || submitting || Boolean(workspacePicker)}
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus />
             </ShellButton>
-            {preview && (
+            {client.addDraftAttachments && (
               <input
                 ref={fileInputRef}
                 type="file"
+                accept={ATTACHMENT_ACCEPT}
                 multiple
                 hidden
                 onChange={(event) => {
-                  setAttachments((current) => [
-                    ...new Set([
-                      ...current,
-                      ...Array.from(event.target.files ?? [], (file) => file.name),
-                    ]),
-                  ]);
+                  const files = Array.from(event.target.files ?? []);
+                  if (files.length) {
+                    addFiles(files);
+                  }
                   event.target.value = '';
                 }}
               />
@@ -351,7 +348,210 @@ export function Composer({
         needsProvider={needsModel && !model}
         settingsError={settingsError}
       />
+      <ComposerAttachmentPreviewDialog
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
     </form>
+  );
+}
+
+function useComposerRunSettings({
+  client,
+  session,
+  models,
+  defaultModel,
+}: {
+  client: ConversationClient;
+  session: Session;
+  models?: readonly ModelOption[];
+  defaultModel?: string | null;
+}) {
+  const savedSettings = session.runSettings;
+  const preferredModel = models?.find(({ id }) => id === defaultModel);
+  const selectedModel = savedSettings
+    ? models?.find(
+        (item) =>
+          item.id === savedSettings.model &&
+          (savedSettings.effort === 'default' || item.efforts.includes(savedSettings.effort)),
+      )
+    : preferredModel;
+  const model = selectedModel ?? preferredModel ?? models?.[0];
+  const needsModel = client.mode === 'connected' && !selectedModel;
+  const effort = selectedModel ? (savedSettings?.effort ?? 'default') : 'default';
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
+  const [previewAccess, setPreviewAccess] = useState<AccessModeId>('workspace-write');
+  const [accessSaving, setAccessSaving] = useState(false);
+
+  const changeRunSettings = async (settings: RunSettings) => {
+    if (settingsSaving || (selectedModel?.id === settings.model && effort === settings.effort)) {
+      return;
+    }
+
+    setSettingsSaving(true);
+    setSettingsError('');
+    try {
+      await client.setRunSettings?.(session.id, settings);
+    } catch (reason) {
+      setSettingsError(
+        reason instanceof Error ? reason.message : 'Could not update model settings.',
+      );
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
+  const changeAccessMode = async (nextMode: AccessModeId) => {
+    setAccessSaving(true);
+    setSettingsError('');
+    try {
+      await client.setAccessMode?.(session.id, nextMode);
+    } catch (reason) {
+      setSettingsError(reason instanceof Error ? reason.message : 'Could not update access mode.');
+    } finally {
+      setAccessSaving(false);
+    }
+  };
+
+  return {
+    model,
+    selectedModel,
+    needsModel,
+    effort,
+    settingsSaving,
+    settingsError,
+    changeRunSettings,
+    previewAccess,
+    setPreviewAccess,
+    accessSaving,
+    changeAccessMode,
+  };
+}
+
+function useComposerFiles({
+  enabled,
+  onAdd,
+  onDropFocus,
+}: {
+  enabled: boolean;
+  onAdd: (files: readonly File[]) => void;
+  onDropFocus: () => void;
+}) {
+  const dragDepthRef = useRef(0);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+
+  const addFiles = (files: readonly File[]) => {
+    if (enabled && files.length) {
+      onAdd(files);
+    }
+  };
+
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!enabled) {
+      return;
+    }
+    const fromItems = Array.from(event.clipboardData.items)
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    const files = fromItems.length ? fromItems : Array.from(event.clipboardData.files);
+    if (!files.length) {
+      return;
+    }
+    if (!event.clipboardData.getData('text/plain')) {
+      event.preventDefault();
+    }
+    addFiles(files);
+  };
+
+  const hasFiles = (event: DragEvent<HTMLDivElement>) =>
+    Array.from(event.dataTransfer.types).includes('Files');
+
+  const dragHandlers = {
+    onDragEnter(event: DragEvent<HTMLDivElement>) {
+      if (!enabled || !hasFiles(event)) {
+        return;
+      }
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setDraggingFiles(true);
+    },
+    onDragOver(event: DragEvent<HTMLDivElement>) {
+      if (!enabled || !hasFiles(event)) {
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    },
+    onDragLeave(event: DragEvent<HTMLDivElement>) {
+      if (!enabled || dragDepthRef.current === 0) {
+        return;
+      }
+      event.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setDraggingFiles(false);
+      }
+    },
+    onDrop(event: DragEvent<HTMLDivElement>) {
+      if (!enabled || !hasFiles(event)) {
+        return;
+      }
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setDraggingFiles(false);
+      const files = Array.from(event.dataTransfer.files);
+      if (files.length) {
+        addFiles(files);
+        onDropFocus();
+      }
+    },
+  };
+
+  return { draggingFiles, addFiles, onPaste, dragHandlers };
+}
+
+function ComposerAttachmentPreviewDialog({
+  attachment,
+  onClose,
+}: {
+  attachment: DraftAttachment | null;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog
+      open={attachment !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose();
+        }
+      }}
+    >
+      <DialogContent className="sm:max-w-3xl">
+        {attachment && (
+          <>
+            <DialogHeader className="pr-8">
+              <DialogTitle className="truncate">{attachment.name}</DialogTitle>
+              <DialogDescription>
+                {[attachment.mimeType, formatAttachmentSize(attachment.size)]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </DialogDescription>
+            </DialogHeader>
+            {attachment.previewUrl && (
+              <div className="flex items-center justify-center overflow-hidden rounded-lg bg-muted/40">
+                <img
+                  src={attachment.previewUrl}
+                  alt={attachment.name}
+                  className="max-h-[75dvh] w-auto max-w-full object-contain"
+                />
+              </div>
+            )}
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -433,28 +633,50 @@ function ComposerFeedback({
 function ComposerAttachments({
   attachments,
   mobile,
+  onPreview,
   onRemove,
 }: {
-  attachments: readonly string[];
+  attachments: readonly DraftAttachment[];
   mobile: boolean;
-  onRemove: (name: string) => void;
+  onPreview: (attachment: DraftAttachment) => void;
+  onRemove: (id: string) => void;
 }) {
-  const attachmentItems = attachments.map((name) => (
-    <Attachment key={name} size="xs" aria-label={`Attached file name: ${name}`}>
-      <AttachmentContent>
-        <AttachmentTitle>{name}</AttachmentTitle>
-      </AttachmentContent>
-      <AttachmentActions>
-        <AttachmentAction
-          className="touch-target"
-          aria-label={`Remove ${name}`}
-          onClick={() => onRemove(name)}
-        >
-          <X />
-        </AttachmentAction>
-      </AttachmentActions>
-    </Attachment>
-  ));
+  const attachmentItems = attachments.map((item) => {
+    const sizeText = formatAttachmentSize(item.size);
+    const hasImagePreview = item.kind === 'image' && Boolean(item.previewUrl);
+    return (
+      <Attachment
+        key={item.id}
+        size="xs"
+        className="max-w-56"
+        aria-label={`Attached file: ${item.name}`}
+      >
+        <AttachmentMedia variant={hasImagePreview ? 'image' : 'icon'}>
+          {hasImagePreview ? (
+            <img src={item.previewUrl} alt={item.name} />
+          ) : (
+            <FileText aria-hidden="true" />
+          )}
+        </AttachmentMedia>
+        <AttachmentContent>
+          <AttachmentTitle>{item.name}</AttachmentTitle>
+          {sizeText && <AttachmentDescription>{sizeText}</AttachmentDescription>}
+        </AttachmentContent>
+        {hasImagePreview && (
+          <AttachmentTrigger aria-label={`Preview ${item.name}`} onClick={() => onPreview(item)} />
+        )}
+        <AttachmentActions>
+          <AttachmentAction
+            className="touch-target"
+            aria-label={`Remove ${item.name}`}
+            onClick={() => onRemove(item.id)}
+          >
+            <X />
+          </AttachmentAction>
+        </AttachmentActions>
+      </Attachment>
+    );
+  });
   return (
     <div className="flex w-full flex-wrap gap-2 px-1.5">
       {mobile ? (

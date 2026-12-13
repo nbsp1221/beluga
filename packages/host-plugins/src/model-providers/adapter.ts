@@ -168,7 +168,7 @@ function customProvider(
       provider: id,
       api: 'openai-completions' as const,
       baseUrl: connection.baseUrl,
-      input: ['text'],
+      input: ['text', 'image'],
       reasoning: false,
       contextWindow: 0,
       maxTokens: 0,
