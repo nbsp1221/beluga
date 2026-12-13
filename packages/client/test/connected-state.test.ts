@@ -5,7 +5,6 @@ import {
 } from '@workspace/protocol/host';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
-import type { HostRequest } from '../src/transport/host-http.js';
 import { createConnectedAgentPresets } from '../src/features/agent-presets/data/connected.js';
 import { createConnectedConversation } from '../src/features/conversation/data/connected.js';
 import { createConversationViews } from '../src/features/conversation/view-registry.js';
@@ -13,6 +12,7 @@ import { createConnectedModelProviders } from '../src/features/model-providers/d
 import { createConnectedTrajectory } from '../src/features/trajectory/data/connected.js';
 import { createTrajectoryPlugin } from '../src/features/trajectory/plugin.js';
 import { createConnectedWorkspaces } from '../src/features/workspaces/data/connected.js';
+import { type HostRequest, HostRequestError } from '../src/transport/host-http.js';
 import { createHostTransport } from '../src/transport/plugin.js';
 
 function deferred<T>() {
@@ -1017,4 +1017,230 @@ test('retires superseded uncertain keys after an accepted turn, clears 4xx rejec
 
   controller.abort();
   await Promise.allSettled([intervening, freshRepeat, olderSend]);
+});
+
+test('orders recovery keys across delayed receipts/late failures, retires removed in-flight attachments, and unlocks on 409 before preset refresh', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const keysByBody: { body: string; key: unknown }[] = [];
+  const delayedFirstReceipt = deferred<Response>();
+  let rejectLateFirst!: (reason: Error) => void;
+  const lateFirstFailure = new Promise<Response>((_r, reject) => {
+    rejectLateFirst = reject;
+  });
+  let rejectRemovedAttachmentSend!: (reason: Error) => void;
+  const removedAttachmentSend = new Promise<Response>((_r, reject) => {
+    rejectRemovedAttachmentSend = reject;
+  });
+  const pendingPresetRefresh = deferred<unknown>();
+  let postCount = 0;
+
+  const request: HostRequest = (path) => {
+    if (path === '/api/agent-presets') {
+      return pendingPresetRefresh.promise;
+    }
+    return Promise.reject(new HostRequestError(409, 'Workspace disappeared'));
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCount += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      if (postCount === 1) {
+        return delayedFirstReceipt.promise;
+      }
+      if (postCount === 2) {
+        return Promise.reject(new TypeError('Newer response dropped'));
+      }
+      if (postCount === 4) {
+        return lateFirstFailure;
+      }
+      if (postCount === 7) {
+        return removedAttachmentSend;
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postCount}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-order',
+        title: 'Order',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+      {
+        id: 'conv-late',
+        title: 'Late',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'A', path: '/a' },
+      { id: 'ws-b', name: 'B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Older receipt arriving AFTER a newer submission lost its response preserves the newer key.
+  client.setDraft('conv-order', 'first');
+  const firstSend = client.send('conv-order', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(1));
+
+  client.setDraft('conv-order', 'second');
+  await expect(
+    client.send('conv-order', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Newer response dropped/i);
+  expect(keysByBody).toHaveLength(2);
+
+  delayedFirstReceipt.resolve(
+    Response.json(
+      {
+        submissionId: 'sub-1',
+        streamUrl: 'http://localhost/api/conversations/conv-order',
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+  await vi.waitFor(() => expect(client.getSnapshot().sessions.length).toBeGreaterThan(0));
+  const retrySecond = client.send('conv-order', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(3));
+  expect(keysByBody[2]?.key).toBe(keysByBody[1]?.key);
+
+  // 2. Late transport failure arriving AFTER a newer turn is accepted does not poison a fresh repeat.
+  client.setDraft('conv-late', 'continue');
+  const lateInitial = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(4));
+
+  client.setDraft('conv-late', 'Change direction');
+  const newerAccepted = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
+
+  rejectLateFirst(new TypeError('Late drop'));
+  await expect(lateInitial).rejects.toThrow(/Late drop/i);
+
+  client.setDraft('conv-late', 'continue');
+  const freshRepeat = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(6));
+  expect(keysByBody[5]?.key).not.toBe(keysByBody[3]?.key);
+
+  // 3. Removing an attachment while in-flight retires its entry even if the response later drops.
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  expect(
+    client.addDraftAttachments?.('conv-late', [
+      new File([pngBytes], 'discard.png', { type: 'image/png' }),
+    ]),
+  ).toBeUndefined();
+  const attId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'conv-late')
+    ?.draftAttachments?.at(0)?.id;
+  client.setDraft('conv-late', 'discardable');
+  const discardSend = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(7));
+  if (attId) {
+    client.removeDraftAttachment?.('conv-late', attId);
+  }
+  rejectRemovedAttachmentSend(new TypeError('Lost after remove'));
+  await expect(discardSend).rejects.toThrow(/Lost after remove/i);
+
+  // 4. HTTP 409 unlocks the draft immediately BEFORE awaiting agentPresets.refresh().
+  const conflictDraft = await client.createSession('ws-a');
+  client.setDraft(conflictDraft, 'Create session');
+  const conflictSend = client.send(conflictDraft, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() =>
+    expect(client.getSnapshot().sessions.find(({ id }) => id === conflictDraft)?.savingDraft).toBe(
+      false,
+    ),
+  );
+  client.setDraftConfiguration?.(conflictDraft, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === conflictDraft)?.workspaceId).toBe(
+    'ws-b',
+  );
+
+  pendingPresetRefresh.resolve({
+    presets: [
+      {
+        id: 'preset',
+        name: 'Standard',
+        description: '',
+        instructions: 'Help.',
+        capabilities: [],
+        version: 1,
+      },
+    ],
+    capabilities: [],
+    defaultPresetId: 'preset',
+  });
+  await expect(conflictSend).rejects.toThrow(/Workspace disappeared/i);
+
+  controller.abort();
+  await Promise.allSettled([firstSend, retrySecond, newerAccepted, freshRepeat]);
 });

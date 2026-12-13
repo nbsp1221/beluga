@@ -455,29 +455,49 @@ type DraftBindings = Map<
 
 interface PendingDelivery {
   key: string;
+  seq: number;
   attachmentIds: readonly string[];
   inFlight: number;
   uncertain: boolean;
+  retired: boolean;
+}
+
+interface SessionDeliveries {
+  nextSeq: number;
+  acceptedSeq: number;
+  entries: Map<string, PendingDelivery>;
 }
 
 function createDeliveryRegistry() {
-  const sessions = new Map<string, Map<string, PendingDelivery>>();
+  const sessions = new Map<string, SessionDeliveries>();
+
+  function cleanupSession(sessionId: string, state: SessionDeliveries) {
+    if (state.entries.size === 0) {
+      sessions.delete(sessionId);
+    }
+  }
 
   return {
     reserve(sessionId: string, fingerprint: string, attachmentIds: readonly string[]) {
-      let map = sessions.get(sessionId);
-      if (!map) {
-        map = new Map();
-        sessions.set(sessionId, map);
+      let state = sessions.get(sessionId);
+      if (!state) {
+        state = { nextSeq: 0, acceptedSeq: 0, entries: new Map() };
+        sessions.set(sessionId, state);
       }
-      const entry = map.get(fingerprint) ?? {
-        key: uuid(),
-        attachmentIds,
-        inFlight: 0,
-        uncertain: false,
-      };
+      const existing = state.entries.get(fingerprint);
+      const entry =
+        existing && !existing.retired && existing.seq > state.acceptedSeq
+          ? existing
+          : {
+              key: uuid(),
+              seq: (state.nextSeq += 1),
+              attachmentIds,
+              inFlight: 0,
+              uncertain: false,
+              retired: false,
+            };
       entry.inFlight += 1;
-      map.set(fingerprint, entry);
+      state.entries.set(fingerprint, entry);
       return entry;
     },
     releaseFailure(
@@ -487,52 +507,53 @@ function createDeliveryRegistry() {
       uncertain: boolean,
     ) {
       entry.inFlight = Math.max(0, entry.inFlight - 1);
-      if (uncertain) {
-        entry.uncertain = true;
-      }
-      const map = sessions.get(sessionId);
-      if (!map) {
+      const state = sessions.get(sessionId);
+      if (!state) {
         return;
       }
-      if (!entry.uncertain && entry.inFlight === 0 && map.get(fingerprint) === entry) {
-        map.delete(fingerprint);
-        if (map.size === 0) {
-          sessions.delete(sessionId);
-        }
+      const superseded = entry.retired || entry.seq <= state.acceptedSeq;
+      if (uncertain && !superseded) {
+        entry.uncertain = true;
+      }
+      if (
+        (superseded || (!entry.uncertain && entry.inFlight === 0)) &&
+        state.entries.get(fingerprint) === entry
+      ) {
+        state.entries.delete(fingerprint);
+        cleanupSession(sessionId, state);
       }
     },
     complete(sessionId: string, fingerprint: string, entry: PendingDelivery) {
       entry.inFlight = Math.max(0, entry.inFlight - 1);
-      const map = sessions.get(sessionId);
-      if (!map) {
+      const state = sessions.get(sessionId);
+      if (!state) {
         return;
       }
-      if (map.get(fingerprint) === entry) {
-        map.delete(fingerprint);
+      state.acceptedSeq = Math.max(state.acceptedSeq, entry.seq);
+      if (state.entries.get(fingerprint) === entry) {
+        state.entries.delete(fingerprint);
       }
-      // Retire earlier idle uncertain recovery keys once another turn is accepted.
-      for (const [key, other] of map) {
-        if (other.inFlight === 0) {
-          map.delete(key);
+      // Retire only deliveries superseded by this accepted turn; preserve newer reservations.
+      for (const [key, other] of state.entries) {
+        if (other.seq <= state.acceptedSeq) {
+          other.retired = true;
+          state.entries.delete(key);
         }
       }
-      if (map.size === 0) {
-        sessions.delete(sessionId);
-      }
+      cleanupSession(sessionId, state);
     },
     retireAttachment(sessionId: string, attachmentId: string) {
-      const map = sessions.get(sessionId);
-      if (!map) {
+      const state = sessions.get(sessionId);
+      if (!state) {
         return;
       }
-      for (const [key, entry] of map) {
-        if (entry.inFlight === 0 && entry.attachmentIds.includes(attachmentId)) {
-          map.delete(key);
+      for (const [key, entry] of state.entries) {
+        if (entry.attachmentIds.includes(attachmentId)) {
+          entry.retired = true;
+          state.entries.delete(key);
         }
       }
-      if (map.size === 0) {
-        sessions.delete(sessionId);
-      }
+      cleanupSession(sessionId, state);
     },
   };
 }
@@ -560,8 +581,10 @@ function createFirstSendLocks(draftBindings: DraftBindings, update: UpdateSessio
         return;
       }
       const tokens = active.get(sessionId);
-      tokens?.delete(token);
-      if (!tokens || tokens.size === 0) {
+      if (!tokens?.delete(token)) {
+        return;
+      }
+      if (tokens.size === 0) {
         active.delete(sessionId);
         if (!draftBindings.has(sessionId)) {
           update(sessionId, (draft) =>
@@ -614,7 +637,7 @@ function createSubmissionClient({
   const deliveries = createDeliveryRegistry();
   const firstSendLocks = createFirstSendLocks(draftBindings, update);
 
-  async function saveDraftSession(id: string, session: Session) {
+  async function saveDraftSession(id: string, session: Session, onRejected?: () => void) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -657,6 +680,7 @@ function createSubmissionClient({
       // An uncertain transport outcome keeps the original binding available for retry.
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
+        onRejected?.();
         if (error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
@@ -695,7 +719,7 @@ function createSubmissionClient({
           ? await encodeDeliveredAttachments(draftAttachments)
           : [];
         if (getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
-          await saveDraftSession(id, session);
+          await saveDraftSession(id, session, () => firstSendLocks.release(id, lockToken));
         }
       } catch (error) {
         deliveries.releaseFailure(id, fingerprint, delivery, false);
