@@ -166,6 +166,7 @@ fn product_window(app: &AppHandle, label: &str, url: &Url) -> tauri::Result<taur
         .min_inner_size(520.0, 600.0)
         .data_directory(app.path().app_local_data_dir()?.join(label))
         .visible(false)
+        .disable_drag_drop_handler()
         .on_navigation(move |url| url == &blank || url.origin() == origin)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()

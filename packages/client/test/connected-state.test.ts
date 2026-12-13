@@ -388,3 +388,231 @@ test('clears savingDraft when an accepted retry finishes before the initial firs
   controller.abort();
   await retry.catch(() => undefined);
 });
+
+test('attachment send reserves idempotency key and locks draft config before async file reads', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+  const idempotencyKeys: unknown[] = [];
+  const createdWorkspaces: string[] = [];
+  const secondRead = deferred<ArrayBuffer>();
+  const firstRead = deferred<ArrayBuffer>();
+  let readCount = 0;
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    createdWorkspaces.push(input.workspaceId);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (typeof parsed === 'object' && parsed !== null && 'idempotencyKey' in parsed) {
+        idempotencyKeys.push(parsed.idempotencyKey);
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: 'sub-att-1',
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'Workspace A', path: '/a' },
+      { id: 'ws-b', name: 'Workspace B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('ws-a');
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const slowFile = new File([pngBytes], 'shot.png', { type: 'image/png' });
+  vi.spyOn(slowFile, 'arrayBuffer').mockImplementation(() => {
+    readCount += 1;
+    return readCount === 1 ? firstRead.promise : secondRead.promise;
+  });
+
+  expect(client.addDraftAttachments?.(draftId, [slowFile])).toBeUndefined();
+
+  const first = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+
+  // Draft configuration must be locked synchronously before file reading completes.
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+  client.setDraftConfiguration?.(draftId, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.workspaceId).toBe('ws-a');
+
+  // Overlapping retry starts before first acceptance while its own file read is delayed.
+  const retry = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+
+  firstRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(1));
+  expect(createdWorkspaces).toEqual(['ws-a']);
+
+  // After the first send is accepted and clears the map, the delayed retry must reuse the same key.
+  secondRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
+  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
+  expect(createdWorkspaces).toEqual(['ws-a']);
+
+  controller.abort();
+  await Promise.allSettled([first, retry]);
+});
+
+test('surfaces Host attachment validation errors from FlueApiError and rejects oversized payloads before saving', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+  const createSessionCalls: unknown[] = [];
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    createSessionCalls.push(input);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((_input, init) => {
+    if (init?.method === 'POST') {
+      return Promise.resolve(
+        Response.json(
+          { error: 'Attachment contents do not match the declared "image/png" file format.' },
+          { status: 400 },
+        ),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('ws');
+  const spoofedPng = new File([new TextEncoder().encode('<svg/>')], 'scan.png', {
+    type: 'image/png',
+  });
+  expect(client.addDraftAttachments?.(draftId, [spoofedPng])).toBeUndefined();
+
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Attachment contents do not match the declared "image/png" file format.',
+  );
+  expect(createSessionCalls).toHaveLength(1);
+
+  // Oversized text + attachments is rejected before creating a new saved session.
+  const hugeDraftId = await client.createSession('ws');
+  const tenMiB = new Uint8Array(10 * 1024 * 1024);
+  expect(
+    client.addDraftAttachments?.(hugeDraftId, [
+      new File([tenMiB], 'a.png', { type: 'image/png' }),
+      new File([tenMiB], 'b.png', { type: 'image/png' }),
+    ]),
+  ).toBeUndefined();
+  client.setDraft(hugeDraftId, 'x'.repeat(6 * 1024 * 1024));
+  await expect(
+    client.send(hugeDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/32 MiB/i);
+  expect(createSessionCalls).toHaveLength(1);
+
+  // Local file-read failure releases the first-send configuration lock cleanly.
+  const unreadableDraftId = await client.createSession('ws');
+  const unreadableFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'broken.png', {
+    type: 'image/png',
+  });
+  vi.spyOn(unreadableFile, 'arrayBuffer').mockRejectedValue(new Error('Disk read error'));
+  expect(client.addDraftAttachments?.(unreadableDraftId, [unreadableFile])).toBeUndefined();
+  await expect(
+    client.send(unreadableDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Disk read error');
+  expect(
+    client.getSnapshot().sessions.find(({ id }) => id === unreadableDraftId)?.savingDraft,
+  ).toBe(false);
+});

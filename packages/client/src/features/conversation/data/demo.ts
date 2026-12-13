@@ -90,7 +90,7 @@ export function createDemoConversation(
         return undefined;
       }
       const existing = session.draftAttachments ?? [];
-      const { accepted, error } = prepareDraftAttachments(existing, files);
+      const { accepted, error } = prepareDraftAttachments(existing, files, session.draft);
       if (accepted.length > 0) {
         update(id, (item) => ({
           ...item,

@@ -50,9 +50,13 @@ test('attaches images via file picker, keeps them across tab switches, sends wit
     expect(screen.getByRole('button', { name: 'View image: screenshot.png' })).toBeInTheDocument();
   });
 
-  // Clicking the image thumbnail opens the full-size preview dialog and Escape closes it.
+  // Clicking the image thumbnail opens the full-size preview dialog with a desktop-safe download link, and Escape closes it.
   await user.click(screen.getByRole('button', { name: 'View image: screenshot.png' }));
-  expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toBeInTheDocument();
+  const downloadLink = screen.getByRole('link', { name: /Download/i });
+  expect(downloadLink).toHaveAttribute('download', 'screenshot.png');
+  expect(downloadLink).not.toHaveAttribute('target', '_blank');
   await user.keyboard('{Escape}');
   await waitFor(() => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();

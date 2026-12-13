@@ -7,6 +7,7 @@ import {
   type AttachmentDocumentMimeType,
   type AttachmentImageMimeType,
   type AttachmentMimeType,
+  MESSAGE_REQUEST_MAX_BYTES,
 } from '@workspace/protocol/host';
 import { v4 as uuid } from 'uuid';
 import { type DraftAttachment, formatAttachmentSize } from '../contract.js';
@@ -71,9 +72,51 @@ export function normalizeAttachmentName(
   return `${stem}-${suffix}${ext}`;
 }
 
+const REQUEST_OVERHEAD_MARGIN_BYTES = 512;
+const textEncoder = new TextEncoder();
+
+export function estimateSubmissionRequestBytes(
+  text: string,
+  attachments: readonly Pick<DraftAttachment, 'kind' | 'name' | 'mimeType' | 'size'>[],
+): number {
+  const envelope = JSON.stringify({
+    kind: 'user',
+    body: text,
+    idempotencyKey: '0'.repeat(64),
+    data: { sessionId: '0'.repeat(64) },
+    attachments: attachments.map((item) => ({
+      type: item.kind,
+      mimeType: item.mimeType,
+      filename: item.name,
+      data: '',
+    })),
+  });
+  let base64Bytes = 0;
+  for (const item of attachments) {
+    base64Bytes += Math.ceil(item.size / 3) * 4;
+  }
+  return textEncoder.encode(envelope).byteLength + base64Bytes + REQUEST_OVERHEAD_MARGIN_BYTES;
+}
+
+export function maxSubmissionSizeMessage(): string {
+  const maxMiB = Math.floor(MESSAGE_REQUEST_MAX_BYTES / (1024 * 1024));
+  return `Total message size exceeds the ${maxMiB} MiB request limit. Remove a file or send files in separate messages.`;
+}
+
+export function validateSubmissionPayloadSize(
+  text: string,
+  attachments: readonly Pick<DraftAttachment, 'kind' | 'name' | 'mimeType' | 'size'>[],
+): string | undefined {
+  if (estimateSubmissionRequestBytes(text, attachments) <= MESSAGE_REQUEST_MAX_BYTES) {
+    return undefined;
+  }
+  return maxSubmissionSizeMessage();
+}
+
 export function prepareDraftAttachments(
   existing: readonly DraftAttachment[],
   files: readonly File[],
+  draftText = '',
 ): { accepted: DraftAttachment[]; error?: string } {
   const accepted: DraftAttachment[] = [];
   const names = new Set(existing.map((item) => item.name));
@@ -102,8 +145,18 @@ export function prepareDraftAttachments(
     }
 
     const name = normalizeAttachmentName(file, mimeType, names);
-    names.add(name);
     const kind = isImageMime(mimeType) ? 'image' : 'document';
+    const combinedError = validateSubmissionPayloadSize(draftText, [
+      ...existing,
+      ...accepted,
+      { kind, name, mimeType, size: file.size },
+    ]);
+    if (combinedError) {
+      errors.push(combinedError);
+      continue;
+    }
+
+    names.add(name);
     const previewUrl =
       kind === 'image' && typeof URL.createObjectURL === 'function'
         ? URL.createObjectURL(file)
@@ -129,18 +182,56 @@ export function revokeDraftAttachment(attachment: DraftAttachment) {
   }
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+interface Base64Uint8Array extends Uint8Array {
+  toBase64(): string;
+}
+
+function hasNativeToBase64(bytes: Uint8Array): bytes is Base64Uint8Array {
+  return 'toBase64' in bytes && typeof bytes.toBase64 === 'function';
+}
+
+function readBlobAsBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener('load', () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Could not read attachment data.'));
+        return;
+      }
+      const comma = reader.result.indexOf(',');
+      resolve(comma >= 0 ? reader.result.slice(comma + 1) : reader.result);
+    });
+    reader.addEventListener('error', () => {
+      reject(reader.error ?? new Error('Could not read attachment data.'));
+    });
+    reader.readAsDataURL(blob);
+  });
+}
+
+function bytesToBase64Fallback(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
-  let binary = '';
+  const parts: string[] = [];
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
     const slice = bytes.subarray(offset, offset + chunkSize);
-    let chunk = '';
-    for (const byte of slice) {
-      chunk += String.fromCharCode(byte);
-    }
-    binary += chunk;
+    parts.push(String.fromCharCode(...slice));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
+}
+
+async function encodeFileToBase64(file: Blob): Promise<string> {
+  if ('toBase64' in Uint8Array.prototype) {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (hasNativeToBase64(bytes)) {
+      return bytes.toBase64();
+    }
+    return bytesToBase64Fallback(bytes);
+  }
+  if (typeof FileReader !== 'undefined') {
+    return await readBlobAsBase64(file);
+  }
+  const buffer = await file.arrayBuffer();
+  return bytesToBase64Fallback(new Uint8Array(buffer));
 }
 
 export async function encodeDeliveredAttachments(
@@ -151,8 +242,7 @@ export async function encodeDeliveredAttachments(
     if (!item.file) {
       throw new Error(`Attachment "${item.name}" is no longer available. Attach it again.`);
     }
-    const buffer = await item.file.arrayBuffer();
-    const data = bytesToBase64(new Uint8Array(buffer));
+    const data = await encodeFileToBase64(item.file);
     if (item.kind === 'image') {
       encoded.push({
         type: 'image',

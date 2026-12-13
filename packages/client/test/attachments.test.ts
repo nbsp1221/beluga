@@ -58,7 +58,20 @@ test('validates, deduplicates, and encodes draft image and PDF attachments', asy
   expect(oversized.accepted).toHaveLength(0);
   expect(oversized.error).toMatch(/10 MiB/i);
 
-  for (const item of [...first.accepted, ...tooMany.accepted]) {
+  // Enforces combined 32 MiB request payload budget (three 8 MiB files exceed 32 MiB after base64).
+  const eightMiB = new Uint8Array(8 * 1024 * 1024);
+  const combined = prepareDraftAttachments(
+    [],
+    [
+      new File([eightMiB], 'part-1.png', { type: 'image/png' }),
+      new File([eightMiB], 'part-2.png', { type: 'image/png' }),
+      new File([eightMiB], 'part-3.png', { type: 'image/png' }),
+    ],
+  );
+  expect(combined.accepted).toHaveLength(2);
+  expect(combined.error).toMatch(/32 MiB/i);
+
+  for (const item of [...first.accepted, ...tooMany.accepted, ...combined.accepted]) {
     revokeDraftAttachment(item);
   }
   expect(formatAttachmentSize(512)).toBe('512 B');

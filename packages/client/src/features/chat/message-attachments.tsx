@@ -13,7 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@workspace/ui/components/dialog';
-import { ExternalLink, FileText } from 'lucide-react';
+import { Download, FileText } from 'lucide-react';
 import { useState } from 'react';
 import { type MessageAttachment, formatAttachmentSize } from '../conversation/contract.js';
 
@@ -79,14 +79,7 @@ export function MessageAttachments({ attachments }: { attachments: readonly Mess
                 </AttachmentContent>
                 {item.url && (
                   <AttachmentTrigger
-                    render={
-                      <a
-                        href={item.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={`Open ${label}`}
-                      />
-                    }
+                    render={<a href={item.url} download={label} aria-label={`Download ${label}`} />}
                   />
                 )}
               </Attachment>
@@ -116,12 +109,11 @@ export function MessageAttachments({ attachments }: { attachments: readonly Mess
                   {preview.url && (
                     <a
                       href={preview.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      download={attachmentLabel(preview)}
                       className="inline-flex items-center gap-1 underline underline-offset-3 hover:text-foreground"
                     >
-                      Open original
-                      <ExternalLink className="size-3" aria-hidden="true" />
+                      Download
+                      <Download className="size-3" aria-hidden="true" />
                     </a>
                   )}
                 </DialogDescription>
