@@ -35,6 +35,15 @@ export async function loadConversationCatalog(request: HostRequest) {
   return conversationCatalogSchema.parse(await request(CONVERSATION_PATH));
 }
 
+function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
+  return {
+    ...session,
+    messages: [],
+    draft: '',
+    draftAttachments: [],
+  };
+}
+
 export function createConnectedConversation({
   signal,
   request,
@@ -75,13 +84,6 @@ export function createConnectedConversation({
       null
     );
   };
-
-  const emptySavedSession = (session: Omit<Session, 'messages' | 'draft'>): Session => ({
-    ...session,
-    messages: [],
-    draft: '',
-    draftAttachments: [],
-  });
 
   function draftSession(workspaceId: string | null): Session {
     return {
@@ -155,8 +157,6 @@ export function createConnectedConversation({
     });
   };
 
-  const draftAttachmentActions = createDraftAttachmentActions(signal, getSnapshot, update);
-
   const draftBindings: DraftBindings = new Map();
 
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
@@ -165,6 +165,29 @@ export function createConnectedConversation({
   const usageEpochs = new Map<string, number>();
 
   const usageEpoch = (id: string) => usageEpochs.get(id) ?? 0;
+
+  const submission = createSubmissionClient({
+    signal,
+    request,
+    connect,
+    draftBindings,
+    getSnapshot,
+    update,
+    agentPresets,
+    modelProviders,
+    refreshActive: (id) => {
+      if (activeObservation?.id === id) {
+        activeObservation.refresh();
+      }
+    },
+  });
+
+  const draftAttachmentActions = createDraftAttachmentActions(
+    signal,
+    getSnapshot,
+    update,
+    (sessionId, attachmentId) => submission.retireAttachment(sessionId, attachmentId),
+  );
 
   return {
     mode: 'connected',
@@ -340,21 +363,8 @@ export function createConnectedConversation({
         clearTimeout(timer);
       };
     },
-    ...createSubmissionClient({
-      signal,
-      request,
-      connect,
-      draftBindings,
-      getSnapshot,
-      update,
-      agentPresets,
-      modelProviders,
-      refreshActive: (id) => {
-        if (activeObservation?.id === id) {
-          activeObservation.refresh();
-        }
-      },
-    }),
+    send: submission.send,
+    stop: submission.stop,
   };
 }
 
@@ -383,6 +393,7 @@ function createDraftAttachmentActions(
   signal: AbortSignal,
   getSnapshot: () => ConversationSnapshot,
   update: UpdateSession,
+  onRemoveAttachment: (sessionId: string, attachmentId: string) => void,
 ): Pick<ConversationClient, 'addDraftAttachments' | 'removeDraftAttachment'> {
   signal.addEventListener(
     'abort',
@@ -421,6 +432,7 @@ function createDraftAttachmentActions(
       if (removed) {
         revokeDraftAttachment(removed);
       }
+      onRemoveAttachment(id, attachmentId);
       update(id, (item) => ({
         ...item,
         draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
@@ -440,6 +452,141 @@ type DraftBindings = Map<
     accessMode?: Session['accessMode'];
   }
 >;
+
+interface PendingDelivery {
+  key: string;
+  attachmentIds: readonly string[];
+  inFlight: number;
+  uncertain: boolean;
+}
+
+function createDeliveryRegistry() {
+  const sessions = new Map<string, Map<string, PendingDelivery>>();
+
+  return {
+    reserve(sessionId: string, fingerprint: string, attachmentIds: readonly string[]) {
+      let map = sessions.get(sessionId);
+      if (!map) {
+        map = new Map();
+        sessions.set(sessionId, map);
+      }
+      const entry = map.get(fingerprint) ?? {
+        key: uuid(),
+        attachmentIds,
+        inFlight: 0,
+        uncertain: false,
+      };
+      entry.inFlight += 1;
+      map.set(fingerprint, entry);
+      return entry;
+    },
+    releaseFailure(
+      sessionId: string,
+      fingerprint: string,
+      entry: PendingDelivery,
+      uncertain: boolean,
+    ) {
+      entry.inFlight = Math.max(0, entry.inFlight - 1);
+      if (uncertain) {
+        entry.uncertain = true;
+      }
+      const map = sessions.get(sessionId);
+      if (!map) {
+        return;
+      }
+      if (!entry.uncertain && entry.inFlight === 0 && map.get(fingerprint) === entry) {
+        map.delete(fingerprint);
+        if (map.size === 0) {
+          sessions.delete(sessionId);
+        }
+      }
+    },
+    complete(sessionId: string, fingerprint: string, entry: PendingDelivery) {
+      entry.inFlight = Math.max(0, entry.inFlight - 1);
+      const map = sessions.get(sessionId);
+      if (!map) {
+        return;
+      }
+      if (map.get(fingerprint) === entry) {
+        map.delete(fingerprint);
+      }
+      // Retire earlier idle uncertain recovery keys once another turn is accepted.
+      for (const [key, other] of map) {
+        if (other.inFlight === 0) {
+          map.delete(key);
+        }
+      }
+      if (map.size === 0) {
+        sessions.delete(sessionId);
+      }
+    },
+    retireAttachment(sessionId: string, attachmentId: string) {
+      const map = sessions.get(sessionId);
+      if (!map) {
+        return;
+      }
+      for (const [key, entry] of map) {
+        if (entry.inFlight === 0 && entry.attachmentIds.includes(attachmentId)) {
+          map.delete(key);
+        }
+      }
+      if (map.size === 0) {
+        sessions.delete(sessionId);
+      }
+    },
+  };
+}
+
+function createFirstSendLocks(draftBindings: DraftBindings, update: UpdateSession) {
+  const active = new Map<string, Set<symbol>>();
+
+  return {
+    acquire(sessionId: string, wasDraft: boolean): symbol | undefined {
+      if (!wasDraft && !active.has(sessionId)) {
+        return undefined;
+      }
+      let tokens = active.get(sessionId);
+      if (!tokens) {
+        tokens = new Set();
+        active.set(sessionId, tokens);
+      }
+      const token = Symbol('first-send');
+      tokens.add(token);
+      update(sessionId, (draft) => (draft.savingDraft ? draft : { ...draft, savingDraft: true }));
+      return token;
+    },
+    release(sessionId: string, token: symbol | undefined) {
+      if (!token) {
+        return;
+      }
+      const tokens = active.get(sessionId);
+      tokens?.delete(token);
+      if (!tokens || tokens.size === 0) {
+        active.delete(sessionId);
+        if (!draftBindings.has(sessionId)) {
+          update(sessionId, (draft) =>
+            draft.savingDraft ? { ...draft, savingDraft: false } : draft,
+          );
+        }
+      }
+    },
+    complete(sessionId: string, token: symbol | undefined) {
+      if (!token) {
+        return;
+      }
+      active.delete(sessionId);
+    },
+  };
+}
+
+function isDefinitiveSubmissionRejection(error: unknown): boolean {
+  return (
+    error instanceof FlueApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
+}
 
 function createSubmissionClient({
   signal,
@@ -461,12 +608,11 @@ function createSubmissionClient({
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   refreshActive: (id: string) => void;
-}): Pick<ConversationClient, 'send' | 'stop'> {
-  const pendingDeliveries = new Map<
-    string,
-    { key: string; preflightCount: number; sent: boolean }
-  >();
-  const draftLocks = new Map<string, symbol>();
+}): Pick<ConversationClient, 'send' | 'stop'> & {
+  retireAttachment(sessionId: string, attachmentId: string): void;
+} {
+  const deliveries = createDeliveryRegistry();
+  const firstSendLocks = createFirstSendLocks(draftBindings, update);
 
   async function saveDraftSession(id: string, session: Session) {
     if (!session.workspaceId) {
@@ -511,7 +657,6 @@ function createSubmissionClient({
       // An uncertain transport outcome keeps the original binding available for retry.
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
-        update(id, (draft) => ({ ...draft, savingDraft: false }));
         if (error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
@@ -521,6 +666,8 @@ function createSubmissionClient({
   }
 
   return {
+    retireAttachment: (sessionId, attachmentId) =>
+      deliveries.retireAttachment(sessionId, attachmentId),
     async send(id, options) {
       const snapshot = getSnapshot();
       if (options.attachments.length) {
@@ -537,27 +684,10 @@ function createSubmissionClient({
         throw new Error(payloadError);
       }
 
-      // Reserve the delivery key per (session, fingerprint) synchronously before async
-      // encoding so overlapping retries share the key without clobbering earlier uncertain sends.
-      const fingerprint = `${text}\0${draftAttachments.map((item) => item.id).join(',')}`;
-      const deliveryKey = `${id}\0${fingerprint}`;
-      const delivery = pendingDeliveries.get(deliveryKey) ?? {
-        key: uuid(),
-        preflightCount: 0,
-        sent: false,
-      };
-      delivery.preflightCount += 1;
-      pendingDeliveries.set(deliveryKey, delivery);
-
-      // Acquire an owned first-send configuration lock synchronously before reading attachment bytes.
-      const wasDraft = Boolean(session.isDraft);
-      const lockToken = wasDraft ? Symbol('draft-lock') : undefined;
-      if (lockToken) {
-        draftLocks.set(id, lockToken);
-        if (!session.savingDraft) {
-          update(id, (draft) => ({ ...draft, savingDraft: true }));
-        }
-      }
+      const attachmentIds = draftAttachments.map((item) => item.id);
+      const fingerprint = `${text}\0${attachmentIds.join(',')}`;
+      const delivery = deliveries.reserve(id, fingerprint, attachmentIds);
+      const lockToken = firstSendLocks.acquire(id, Boolean(session.isDraft));
 
       let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
       try {
@@ -568,27 +698,10 @@ function createSubmissionClient({
           await saveDraftSession(id, session);
         }
       } catch (error) {
-        delivery.preflightCount = Math.max(0, delivery.preflightCount - 1);
-        if (
-          !delivery.sent &&
-          delivery.preflightCount === 0 &&
-          pendingDeliveries.get(deliveryKey) === delivery
-        ) {
-          pendingDeliveries.delete(deliveryKey);
-        }
-        if (lockToken && draftLocks.get(id) === lockToken) {
-          draftLocks.delete(id);
-          if (!draftBindings.has(id)) {
-            update(id, (draft) =>
-              draft.isDraft && draft.savingDraft ? { ...draft, savingDraft: false } : draft,
-            );
-          }
-        }
+        deliveries.releaseFailure(id, fingerprint, delivery, false);
+        firstSendLocks.release(id, lockToken);
         throw error;
       }
-
-      delivery.preflightCount = Math.max(0, delivery.preflightCount - 1);
-      delivery.sent = true;
 
       const client = connect(id);
       let receipt: Awaited<ReturnType<typeof client.send>>;
@@ -603,25 +716,18 @@ function createSubmissionClient({
           signal,
         });
       } catch (error) {
-        if (lockToken && draftLocks.get(id) === lockToken) {
-          draftLocks.delete(id);
-          update(id, (current) =>
-            current.savingDraft ? { ...current, savingDraft: false } : current,
-          );
-        } else if (wasDraft && !draftLocks.has(id)) {
-          update(id, (current) =>
-            current.savingDraft ? { ...current, savingDraft: false } : current,
-          );
-        }
+        deliveries.releaseFailure(
+          id,
+          fingerprint,
+          delivery,
+          !isDefinitiveSubmissionRejection(error),
+        );
+        firstSendLocks.release(id, lockToken);
         throw formatSubmissionError(error);
       }
 
-      if (lockToken && draftLocks.get(id) === lockToken) {
-        draftLocks.delete(id);
-      }
-      if (pendingDeliveries.get(deliveryKey) === delivery) {
-        pendingDeliveries.delete(deliveryKey);
-      }
+      firstSendLocks.complete(id, lockToken);
+      deliveries.complete(id, fingerprint, delivery);
       const sentIds = new Set(draftAttachments.map((item) => item.id));
       for (const item of draftAttachments) {
         revokeDraftAttachment(item);

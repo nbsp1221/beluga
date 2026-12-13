@@ -798,3 +798,223 @@ test('preserves uncertain delivery key when a different draft fails locally and 
   secondSubmission.resolve(new Response(null, { status: 404 }));
   await Promise.allSettled([recovered, newerAttempt]);
 });
+
+test('retires superseded uncertain keys after an accepted turn, clears 4xx rejected entries, and ref-counts overlapping draft locks', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const keysByBody: { body: string; key: unknown }[] = [];
+  const createdWorkspaces: string[] = [];
+  let postIndex = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    createdWorkspaces.push(input.workspaceId);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postIndex += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      if (postIndex === 1) {
+        return Promise.reject(new TypeError('Response dropped'));
+      }
+      if (postIndex === 4 || postIndex === 5 || postIndex === 7) {
+        return Promise.resolve(
+          Response.json({ error: 'Rejected by validation.' }, { status: 400 }),
+        );
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postIndex}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-1',
+        title: 'Conv',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'A', path: '/a' },
+      { id: 'ws-b', name: 'B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Fresh repeat after an intervening accepted turn must get a new idempotency key.
+  client.setDraft('conv-1', 'continue');
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    /Response dropped/i,
+  );
+  client.setDraft('conv-1', 'Change direction');
+  const intervening = client.send('conv-1', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(2));
+
+  client.setDraft('conv-1', 'continue');
+  const freshRepeat = client.send('conv-1', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(3));
+  expect(new Set(keysByBody.map((item) => item.key)).size).toBe(3);
+
+  // 2. Definitive 4xx rejection releases the delivery entry instead of retaining it.
+  client.setDraft('conv-1', 'bad payload');
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Rejected by validation.',
+  );
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Rejected by validation.',
+  );
+  expect(keysByBody[4]?.key).not.toBe(keysByBody[3]?.key);
+
+  // 3. Newer read failure while older read is pending must NOT unlock draft configuration.
+  const draftA = await client.createSession('ws-a');
+  const olderRead = deferred<ArrayBuffer>();
+  let rejectNewerRead!: (reason: Error) => void;
+  const newerRead = new Promise<ArrayBuffer>((_r, reject) => {
+    rejectNewerRead = reject;
+  });
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fileOlder = new File([pngBytes], 'old.png', { type: 'image/png' });
+  const fileNewer = new File([pngBytes], 'new.png', { type: 'image/png' });
+  vi.spyOn(fileOlder, 'arrayBuffer').mockImplementation(() => olderRead.promise);
+  vi.spyOn(fileNewer, 'arrayBuffer').mockImplementation(() => newerRead);
+
+  expect(client.addDraftAttachments?.(draftA, [fileOlder])).toBeUndefined();
+  const olderSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
+
+  const oldAttId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftA)
+    ?.draftAttachments?.at(0)?.id;
+  if (oldAttId) {
+    client.removeDraftAttachment?.(draftA, oldAttId);
+  }
+  expect(client.addDraftAttachments?.(draftA, [fileNewer])).toBeUndefined();
+  const newerSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
+
+  rejectNewerRead(new Error('Newer read failed'));
+  await expect(newerSend).rejects.toThrow('Newer read failed');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.savingDraft).toBe(true);
+  client.setDraftConfiguration?.(draftA, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.workspaceId).toBe('ws-a');
+
+  olderRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(createdWorkspaces).toEqual(['ws-a']));
+
+  // 4. When older POST rejects (400) AND newer read fails, savingDraft unlocks cleanly.
+  const draftB = await client.createSession('ws-a');
+  let rejectSecondRead!: (reason: Error) => void;
+  const secondRead = new Promise<ArrayBuffer>((_r, reject) => {
+    rejectSecondRead = reject;
+  });
+  const fileB1 = new File([pngBytes], 'b1.png', { type: 'image/png' });
+  const fileB2 = new File([pngBytes], 'b2.png', { type: 'image/png' });
+  vi.spyOn(fileB2, 'arrayBuffer').mockImplementation(() => secondRead);
+
+  expect(client.addDraftAttachments?.(draftB, [fileB1])).toBeUndefined();
+  const bFirst = client.send(draftB, { mode: 'Standard mode', attachments: [] });
+  const b1Id = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftB)
+    ?.draftAttachments?.at(0)?.id;
+  if (b1Id) {
+    client.removeDraftAttachment?.(draftB, b1Id);
+  }
+  expect(client.addDraftAttachments?.(draftB, [fileB2])).toBeUndefined();
+  const bSecond = client.send(draftB, { mode: 'Standard mode', attachments: [] });
+
+  await expect(bFirst).rejects.toThrow('Rejected by validation.');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(true);
+
+  rejectSecondRead(new Error('Second read failed'));
+  await expect(bSecond).rejects.toThrow('Second read failed');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(false);
+  await client.setRunSettings?.(draftB, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.runSettings?.effort).toBe(
+    'high',
+  );
+
+  controller.abort();
+  await Promise.allSettled([intervening, freshRepeat, olderSend]);
+});
