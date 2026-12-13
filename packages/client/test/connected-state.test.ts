@@ -616,3 +616,185 @@ test('surfaces Host attachment validation errors from FlueApiError and rejects o
     client.getSnapshot().sessions.find(({ id }) => id === unreadableDraftId)?.savingDraft,
   ).toBe(false);
 });
+
+test('preserves uncertain delivery key when a different draft fails locally and keeps newer first-send lock on stale read failure', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const idempotencyKeys: unknown[] = [];
+  const secondSubmission = deferred<Response>();
+  let postCount = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCount += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (typeof parsed === 'object' && parsed !== null && 'idempotencyKey' in parsed) {
+        idempotencyKeys.push(parsed.idempotencyKey);
+      }
+      if (postCount === 1) {
+        return Promise.reject(new TypeError('Network dropped after admission'));
+      }
+      if (postCount === 2) {
+        return Promise.resolve(
+          Response.json(
+            {
+              submissionId: 'sub-recovered',
+              streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+              offset: '-1',
+            },
+            { status: 202 },
+          ),
+        );
+      }
+      return secondSubmission.promise;
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'existing-session',
+        title: 'Existing',
+        workspaceId: 'ws',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Uncertain transport failure leaves recovery key intact even after a different draft fails locally.
+  client.setDraft('existing-session', 'Run check');
+  await expect(
+    client.send('existing-session', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Network dropped/i);
+  expect(idempotencyKeys).toHaveLength(1);
+
+  const badPdf = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'broken.pdf', {
+    type: 'application/pdf',
+  });
+  vi.spyOn(badPdf, 'arrayBuffer').mockRejectedValue(new Error('Unreadable PDF'));
+  expect(client.addDraftAttachments?.('existing-session', [badPdf])).toBeUndefined();
+  await expect(
+    client.send('existing-session', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Unreadable PDF');
+
+  const attachedId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'existing-session')
+    ?.draftAttachments?.at(0)?.id;
+  if (attachedId) {
+    client.removeDraftAttachment?.('existing-session', attachedId);
+  }
+  const recovered = client.send('existing-session', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
+  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
+
+  // 2. Stale file-read rejection must not unlock a newer first send on the same draft.
+  const draftId = await client.createSession('ws');
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'low' });
+  let rejectStaleRead!: (reason: Error) => void;
+  const staleRead = new Promise<ArrayBuffer>((_resolve, reject) => {
+    rejectStaleRead = reject;
+  });
+  const slowFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'slow.png', {
+    type: 'image/png',
+  });
+  vi.spyOn(slowFile, 'arrayBuffer').mockImplementation(() => staleRead);
+  expect(client.addDraftAttachments?.(draftId, [slowFile])).toBeUndefined();
+  client.setDraft(draftId, 'First try');
+
+  const staleAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  const slowAttId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftId)
+    ?.draftAttachments?.at(0)?.id;
+  if (slowAttId) {
+    client.removeDraftAttachment?.(draftId, slowAttId);
+  }
+
+  const newerAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(postCount).toBe(3));
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.isDraft).toBe(false);
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+
+  rejectStaleRead(new Error('Stale read failed'));
+  await expect(staleAttempt).rejects.toThrow('Stale read failed');
+
+  // Newer send still holds the lock, so run settings cannot be altered before admission.
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.runSettings?.effort).toBe(
+    'low',
+  );
+
+  controller.abort();
+  secondSubmission.resolve(new Response(null, { status: 404 }));
+  await Promise.allSettled([recovered, newerAttempt]);
+});

@@ -72,7 +72,7 @@ export function normalizeAttachmentName(
   return `${stem}-${suffix}${ext}`;
 }
 
-const REQUEST_OVERHEAD_MARGIN_BYTES = 512;
+const UUID_PLACEHOLDER = '00000000-0000-4000-8000-000000000000';
 const textEncoder = new TextEncoder();
 
 export function estimateSubmissionRequestBytes(
@@ -80,22 +80,25 @@ export function estimateSubmissionRequestBytes(
   attachments: readonly Pick<DraftAttachment, 'kind' | 'name' | 'mimeType' | 'size'>[],
 ): number {
   const envelope = JSON.stringify({
+    idempotencyKey: UUID_PLACEHOLDER,
     kind: 'user',
-    body: text,
-    idempotencyKey: '0'.repeat(64),
-    data: { sessionId: '0'.repeat(64) },
-    attachments: attachments.map((item) => ({
-      type: item.kind,
-      mimeType: item.mimeType,
-      filename: item.name,
-      data: '',
-    })),
+    body: text.trim(),
+    ...(attachments.length
+      ? {
+          attachments: attachments.map((item) => ({
+            type: item.kind,
+            data: '',
+            mimeType: item.mimeType,
+            ...(item.name ? { filename: item.name } : {}),
+          })),
+        }
+      : {}),
   });
   let base64Bytes = 0;
   for (const item of attachments) {
     base64Bytes += Math.ceil(item.size / 3) * 4;
   }
-  return textEncoder.encode(envelope).byteLength + base64Bytes + REQUEST_OVERHEAD_MARGIN_BYTES;
+  return textEncoder.encode(envelope).byteLength + base64Bytes;
 }
 
 export function maxSubmissionSizeMessage(): string {

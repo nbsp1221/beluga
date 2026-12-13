@@ -462,7 +462,11 @@ function createSubmissionClient({
   modelProviders: ModelProvidersClient;
   refreshActive: (id: string) => void;
 }): Pick<ConversationClient, 'send' | 'stop'> {
-  const pendingDeliveries = new Map<string, { fingerprint: string; key: string }>();
+  const pendingDeliveries = new Map<
+    string,
+    { key: string; preflightCount: number; sent: boolean }
+  >();
+  const draftLocks = new Map<string, symbol>();
 
   async function saveDraftSession(id: string, session: Session) {
     if (!session.workspaceId) {
@@ -533,19 +537,26 @@ function createSubmissionClient({
         throw new Error(payloadError);
       }
 
-      // Reserve the delivery key synchronously before async encoding so overlapping
-      // retries share the exact same idempotency key.
+      // Reserve the delivery key per (session, fingerprint) synchronously before async
+      // encoding so overlapping retries share the key without clobbering earlier uncertain sends.
       const fingerprint = `${text}\0${draftAttachments.map((item) => item.id).join(',')}`;
-      const existing = pendingDeliveries.get(id);
-      const delivery =
-        existing?.fingerprint === fingerprint ? existing : { fingerprint, key: uuid() };
-      pendingDeliveries.set(id, delivery);
+      const deliveryKey = `${id}\0${fingerprint}`;
+      const delivery = pendingDeliveries.get(deliveryKey) ?? {
+        key: uuid(),
+        preflightCount: 0,
+        sent: false,
+      };
+      delivery.preflightCount += 1;
+      pendingDeliveries.set(deliveryKey, delivery);
 
-      // Lock first-send configuration synchronously before reading attachment bytes.
+      // Acquire an owned first-send configuration lock synchronously before reading attachment bytes.
       const wasDraft = Boolean(session.isDraft);
-      const lockedHere = wasDraft && !session.savingDraft;
-      if (lockedHere) {
-        update(id, (draft) => ({ ...draft, savingDraft: true }));
+      const lockToken = wasDraft ? Symbol('draft-lock') : undefined;
+      if (lockToken) {
+        draftLocks.set(id, lockToken);
+        if (!session.savingDraft) {
+          update(id, (draft) => ({ ...draft, savingDraft: true }));
+        }
       }
 
       let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
@@ -557,11 +568,27 @@ function createSubmissionClient({
           await saveDraftSession(id, session);
         }
       } catch (error) {
-        if (lockedHere && !draftBindings.has(id)) {
-          update(id, (draft) => (draft.savingDraft ? { ...draft, savingDraft: false } : draft));
+        delivery.preflightCount = Math.max(0, delivery.preflightCount - 1);
+        if (
+          !delivery.sent &&
+          delivery.preflightCount === 0 &&
+          pendingDeliveries.get(deliveryKey) === delivery
+        ) {
+          pendingDeliveries.delete(deliveryKey);
+        }
+        if (lockToken && draftLocks.get(id) === lockToken) {
+          draftLocks.delete(id);
+          if (!draftBindings.has(id)) {
+            update(id, (draft) =>
+              draft.isDraft && draft.savingDraft ? { ...draft, savingDraft: false } : draft,
+            );
+          }
         }
         throw error;
       }
+
+      delivery.preflightCount = Math.max(0, delivery.preflightCount - 1);
+      delivery.sent = true;
 
       const client = connect(id);
       let receipt: Awaited<ReturnType<typeof client.send>>;
@@ -576,7 +603,12 @@ function createSubmissionClient({
           signal,
         });
       } catch (error) {
-        if (wasDraft) {
+        if (lockToken && draftLocks.get(id) === lockToken) {
+          draftLocks.delete(id);
+          update(id, (current) =>
+            current.savingDraft ? { ...current, savingDraft: false } : current,
+          );
+        } else if (wasDraft && !draftLocks.has(id)) {
           update(id, (current) =>
             current.savingDraft ? { ...current, savingDraft: false } : current,
           );
@@ -584,8 +616,11 @@ function createSubmissionClient({
         throw formatSubmissionError(error);
       }
 
-      if (pendingDeliveries.get(id) === delivery) {
-        pendingDeliveries.delete(id);
+      if (lockToken && draftLocks.get(id) === lockToken) {
+        draftLocks.delete(id);
+      }
+      if (pendingDeliveries.get(deliveryKey) === delivery) {
+        pendingDeliveries.delete(deliveryKey);
       }
       const sentIds = new Set(draftAttachments.map((item) => item.id));
       for (const item of draftAttachments) {

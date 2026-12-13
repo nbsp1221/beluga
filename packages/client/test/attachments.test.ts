@@ -1,11 +1,17 @@
 import type { FlueConversationMessage } from '@flue/sdk';
-import { ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT } from '@workspace/protocol/host';
+import {
+  ATTACHMENT_MAX_BYTES,
+  ATTACHMENT_MAX_COUNT,
+  MESSAGE_REQUEST_MAX_BYTES,
+} from '@workspace/protocol/host';
 import { expect, test } from 'vitest';
 import {
   encodeDeliveredAttachments,
+  estimateSubmissionRequestBytes,
   formatAttachmentSize,
   prepareDraftAttachments,
   revokeDraftAttachment,
+  validateSubmissionPayloadSize,
 } from '../src/features/conversation/data/attachments.js';
 import { createDemoConversation } from '../src/features/conversation/data/demo.js';
 import { conversationMessages } from '../src/features/conversation/data/flue-client.js';
@@ -71,7 +77,30 @@ test('validates, deduplicates, and encodes draft image and PDF attachments', asy
   expect(combined.accepted).toHaveLength(2);
   expect(combined.error).toMatch(/32 MiB/i);
 
-  for (const item of [...first.accepted, ...tooMany.accepted, ...combined.accepted]) {
+  // Accepts requests that fit right below the exact 32 MiB serialized limit and rejects 1 byte over.
+  const almostEightMiB = new Uint8Array(8 * 1024 * 1024 - 512);
+  const fits = prepareDraftAttachments(
+    [],
+    [
+      new File([eightMiB], 'doc-1.pdf', { type: 'application/pdf' }),
+      new File([eightMiB], 'doc-2.pdf', { type: 'application/pdf' }),
+      new File([almostEightMiB], 'doc-3.pdf', { type: 'application/pdf' }),
+    ],
+  );
+  expect(fits.accepted).toHaveLength(3);
+  expect(fits.error).toBeUndefined();
+  const baseBytes = estimateSubmissionRequestBytes('', fits.accepted);
+  expect(baseBytes).toBeLessThanOrEqual(MESSAGE_REQUEST_MAX_BYTES);
+  const headroom = MESSAGE_REQUEST_MAX_BYTES - baseBytes;
+  expect(validateSubmissionPayloadSize('a'.repeat(headroom), fits.accepted)).toBeUndefined();
+  expect(validateSubmissionPayloadSize('a'.repeat(headroom + 1), fits.accepted)).toMatch(/32 MiB/i);
+
+  for (const item of [
+    ...first.accepted,
+    ...tooMany.accepted,
+    ...combined.accepted,
+    ...fits.accepted,
+  ]) {
     revokeDraftAttachment(item);
   }
   expect(formatAttachmentSize(512)).toBe('512 B');
