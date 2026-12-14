@@ -1244,3 +1244,213 @@ test('orders recovery keys across delayed receipts/late failures, retires remove
   controller.abort();
   await Promise.allSettled([firstSend, retrySecond, newerAccepted, freshRepeat]);
 });
+
+test('keeps session unlocked after late 201 creation and preserves newer retry key across delayed removed-attachment receipt', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const delayedCreate = deferred<SessionSummary>();
+  const delayedPdfReceipt = deferred<Response>();
+  const keysByBody: { body: string; key: unknown }[] = [];
+  let createCalls = 0;
+  let postCalls = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    createCalls += 1;
+    const summary: SessionSummary = {
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    };
+    if (createCalls === 1) {
+      return delayedCreate.promise;
+    }
+    return Promise.resolve(summary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCalls += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      // Draft 1: newer text accepted (202), then late PDF rejected (400).
+      if (postCalls === 2) {
+        return Promise.resolve(Response.json({ error: 'Invalid PDF' }, { status: 400 }));
+      }
+      // Conv 2: PDF receipt delayed, newer message dropped, then retry accepted.
+      if (postCalls === 3) {
+        return delayedPdfReceipt.promise;
+      }
+      if (postCalls === 4) {
+        return Promise.reject(new TypeError('Newer dropped'));
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postCalls}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-removed',
+        title: 'Removed',
+        workspaceId: 'ws',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Late 201 creation response followed by 400 must not re-lock an already-accepted session.
+  const draftId = await client.createSession('ws');
+  const pdf = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'late.pdf', {
+    type: 'application/pdf',
+  });
+  expect(client.addDraftAttachments?.(draftId, [pdf])).toBeUndefined();
+  const olderCreateSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(createCalls).toBe(1));
+
+  const pdfId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftId)
+    ?.draftAttachments?.at(0)?.id;
+  if (pdfId) {
+    client.removeDraftAttachment?.(draftId, pdfId);
+  }
+  client.setDraft(draftId, 'Newer text');
+  const newerTextSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() =>
+    expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false),
+  );
+
+  delayedCreate.resolve({
+    id: draftId,
+    title: null,
+    workspaceId: 'ws',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/model', effort: 'low' },
+    accessMode: 'read-only',
+  });
+  await expect(olderCreateSend).rejects.toThrow('Invalid PDF');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.runSettings?.effort).toBe(
+    'high',
+  );
+
+  // 2. Delayed receipt after attachment removal must not clear a newer submission's retry key.
+  const pdf2 = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'rm.pdf', {
+    type: 'application/pdf',
+  });
+  expect(client.addDraftAttachments?.('conv-removed', [pdf2])).toBeUndefined();
+  const oldPdfSend = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(postCalls).toBe(3));
+
+  const pdf2Id = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'conv-removed')
+    ?.draftAttachments?.at(0)?.id;
+  if (pdf2Id) {
+    client.removeDraftAttachment?.('conv-removed', pdf2Id);
+  }
+  client.setDraft('conv-removed', 'Second message');
+  await expect(
+    client.send('conv-removed', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Newer dropped/i);
+
+  delayedPdfReceipt.resolve(
+    Response.json(
+      {
+        submissionId: 'sub-3',
+        streamUrl: 'http://localhost/api/conversations/conv-removed',
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+  await vi.waitFor(() => expect(postCalls).toBe(4));
+
+  const retrySecond = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
+  expect(keysByBody[4]?.key).toBe(keysByBody[3]?.key);
+
+  controller.abort();
+  await Promise.allSettled([newerTextSend, oldPdfSend, retrySecond]);
+});

@@ -453,155 +453,6 @@ type DraftBindings = Map<
   }
 >;
 
-interface PendingDelivery {
-  key: string;
-  seq: number;
-  attachmentIds: readonly string[];
-  inFlight: number;
-  uncertain: boolean;
-  retired: boolean;
-}
-
-interface SessionDeliveries {
-  nextSeq: number;
-  acceptedSeq: number;
-  entries: Map<string, PendingDelivery>;
-}
-
-function createDeliveryRegistry() {
-  const sessions = new Map<string, SessionDeliveries>();
-
-  function cleanupSession(sessionId: string, state: SessionDeliveries) {
-    if (state.entries.size === 0) {
-      sessions.delete(sessionId);
-    }
-  }
-
-  return {
-    reserve(sessionId: string, fingerprint: string, attachmentIds: readonly string[]) {
-      let state = sessions.get(sessionId);
-      if (!state) {
-        state = { nextSeq: 0, acceptedSeq: 0, entries: new Map() };
-        sessions.set(sessionId, state);
-      }
-      const existing = state.entries.get(fingerprint);
-      const entry =
-        existing && !existing.retired && existing.seq > state.acceptedSeq
-          ? existing
-          : {
-              key: uuid(),
-              seq: (state.nextSeq += 1),
-              attachmentIds,
-              inFlight: 0,
-              uncertain: false,
-              retired: false,
-            };
-      entry.inFlight += 1;
-      state.entries.set(fingerprint, entry);
-      return entry;
-    },
-    releaseFailure(
-      sessionId: string,
-      fingerprint: string,
-      entry: PendingDelivery,
-      uncertain: boolean,
-    ) {
-      entry.inFlight = Math.max(0, entry.inFlight - 1);
-      const state = sessions.get(sessionId);
-      if (!state) {
-        return;
-      }
-      const superseded = entry.retired || entry.seq <= state.acceptedSeq;
-      if (uncertain && !superseded) {
-        entry.uncertain = true;
-      }
-      if (
-        (superseded || (!entry.uncertain && entry.inFlight === 0)) &&
-        state.entries.get(fingerprint) === entry
-      ) {
-        state.entries.delete(fingerprint);
-        cleanupSession(sessionId, state);
-      }
-    },
-    complete(sessionId: string, fingerprint: string, entry: PendingDelivery) {
-      entry.inFlight = Math.max(0, entry.inFlight - 1);
-      const state = sessions.get(sessionId);
-      if (!state) {
-        return;
-      }
-      state.acceptedSeq = Math.max(state.acceptedSeq, entry.seq);
-      if (state.entries.get(fingerprint) === entry) {
-        state.entries.delete(fingerprint);
-      }
-      // Retire only deliveries superseded by this accepted turn; preserve newer reservations.
-      for (const [key, other] of state.entries) {
-        if (other.seq <= state.acceptedSeq) {
-          other.retired = true;
-          state.entries.delete(key);
-        }
-      }
-      cleanupSession(sessionId, state);
-    },
-    retireAttachment(sessionId: string, attachmentId: string) {
-      const state = sessions.get(sessionId);
-      if (!state) {
-        return;
-      }
-      for (const [key, entry] of state.entries) {
-        if (entry.attachmentIds.includes(attachmentId)) {
-          entry.retired = true;
-          state.entries.delete(key);
-        }
-      }
-      cleanupSession(sessionId, state);
-    },
-  };
-}
-
-function createFirstSendLocks(draftBindings: DraftBindings, update: UpdateSession) {
-  const active = new Map<string, Set<symbol>>();
-
-  return {
-    acquire(sessionId: string, wasDraft: boolean): symbol | undefined {
-      if (!wasDraft && !active.has(sessionId)) {
-        return undefined;
-      }
-      let tokens = active.get(sessionId);
-      if (!tokens) {
-        tokens = new Set();
-        active.set(sessionId, tokens);
-      }
-      const token = Symbol('first-send');
-      tokens.add(token);
-      update(sessionId, (draft) => (draft.savingDraft ? draft : { ...draft, savingDraft: true }));
-      return token;
-    },
-    release(sessionId: string, token: symbol | undefined) {
-      if (!token) {
-        return;
-      }
-      const tokens = active.get(sessionId);
-      if (!tokens?.delete(token)) {
-        return;
-      }
-      if (tokens.size === 0) {
-        active.delete(sessionId);
-        if (!draftBindings.has(sessionId)) {
-          update(sessionId, (draft) =>
-            draft.savingDraft ? { ...draft, savingDraft: false } : draft,
-          );
-        }
-      }
-    },
-    complete(sessionId: string, token: symbol | undefined) {
-      if (!token) {
-        return;
-      }
-      active.delete(sessionId);
-    },
-  };
-}
-
 function isDefinitiveSubmissionRejection(error: unknown): boolean {
   return (
     error instanceof FlueApiError &&
@@ -634,10 +485,52 @@ function createSubmissionClient({
 }): Pick<ConversationClient, 'send' | 'stop'> & {
   retireAttachment(sessionId: string, attachmentId: string): void;
 } {
-  const deliveries = createDeliveryRegistry();
-  const firstSendLocks = createFirstSendLocks(draftBindings, update);
+  const pendingDeliveries = new Map<
+    string,
+    { fingerprint: string; key: string; attachmentIds: readonly string[] }
+  >();
+  const activeFirstSends = new Map<string, Set<symbol>>();
 
-  async function saveDraftSession(id: string, session: Session, onRejected?: () => void) {
+  const isLocked = (id: string) =>
+    draftBindings.has(id) || (activeFirstSends.get(id)?.size ?? 0) > 0;
+
+  const syncLock = (id: string) => {
+    const locked = isLocked(id);
+    update(id, (draft) =>
+      Boolean(draft.savingDraft) === locked ? draft : { ...draft, savingDraft: locked },
+    );
+  };
+
+  const acquireFirstSend = (id: string, wasDraft: boolean): symbol | undefined => {
+    if (!wasDraft && !activeFirstSends.has(id)) {
+      return undefined;
+    }
+    let tokens = activeFirstSends.get(id);
+    if (!tokens) {
+      tokens = new Set();
+      activeFirstSends.set(id, tokens);
+    }
+    const token = Symbol('first-send');
+    tokens.add(token);
+    syncLock(id);
+    return token;
+  };
+
+  const releaseFirstSend = (id: string, token: symbol | undefined) => {
+    if (!token) {
+      return;
+    }
+    const tokens = activeFirstSends.get(id);
+    if (!tokens?.delete(token)) {
+      return;
+    }
+    if (tokens.size === 0) {
+      activeFirstSends.delete(id);
+    }
+    syncLock(id);
+  };
+
+  async function saveDraftSession(id: string, session: Session, lockToken?: symbol) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -665,7 +558,7 @@ function createSubmissionClient({
     };
 
     draftBindings.set(id, binding);
-    update(id, (draft) => ({ ...draft, savingDraft: true }));
+    syncLock(id);
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
@@ -673,14 +566,13 @@ function createSubmissionClient({
         ...draft,
         ...created,
         isDraft: false,
-        // Keep savingDraft active until the first Flue submission is accepted.
-        savingDraft: true,
+        savingDraft: isLocked(id),
       }));
     } catch (error) {
       // An uncertain transport outcome keeps the original binding available for retry.
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
-        onRejected?.();
+        releaseFirstSend(id, lockToken);
         if (error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
@@ -690,8 +582,11 @@ function createSubmissionClient({
   }
 
   return {
-    retireAttachment: (sessionId, attachmentId) =>
-      deliveries.retireAttachment(sessionId, attachmentId),
+    retireAttachment(sessionId, attachmentId) {
+      if (pendingDeliveries.get(sessionId)?.attachmentIds.includes(attachmentId)) {
+        pendingDeliveries.delete(sessionId);
+      }
+    },
     async send(id, options) {
       const snapshot = getSnapshot();
       if (options.attachments.length) {
@@ -708,10 +603,15 @@ function createSubmissionClient({
         throw new Error(payloadError);
       }
 
+      // Single-slot per-session delivery key: reuse for matching retry, restore on pre-send error.
       const attachmentIds = draftAttachments.map((item) => item.id);
       const fingerprint = `${text}\0${attachmentIds.join(',')}`;
-      const delivery = deliveries.reserve(id, fingerprint, attachmentIds);
-      const lockToken = firstSendLocks.acquire(id, Boolean(session.isDraft));
+      const existing = pendingDeliveries.get(id);
+      const reused = existing?.fingerprint === fingerprint;
+      const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
+      const replaced = reused ? undefined : existing;
+      pendingDeliveries.set(id, delivery);
+      const lockToken = acquireFirstSend(id, Boolean(session.isDraft));
 
       let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
       try {
@@ -719,11 +619,17 @@ function createSubmissionClient({
           ? await encodeDeliveredAttachments(draftAttachments)
           : [];
         if (getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
-          await saveDraftSession(id, session, () => firstSendLocks.release(id, lockToken));
+          await saveDraftSession(id, session, lockToken);
         }
       } catch (error) {
-        deliveries.releaseFailure(id, fingerprint, delivery, false);
-        firstSendLocks.release(id, lockToken);
+        if (pendingDeliveries.get(id) === delivery) {
+          if (replaced) {
+            pendingDeliveries.set(id, replaced);
+          } else {
+            pendingDeliveries.delete(id);
+          }
+        }
+        releaseFirstSend(id, lockToken);
         throw error;
       }
 
@@ -740,25 +646,30 @@ function createSubmissionClient({
           signal,
         });
       } catch (error) {
-        deliveries.releaseFailure(
-          id,
-          fingerprint,
-          delivery,
-          !isDefinitiveSubmissionRejection(error),
-        );
-        firstSendLocks.release(id, lockToken);
+        if (isDefinitiveSubmissionRejection(error) && pendingDeliveries.get(id) === delivery) {
+          pendingDeliveries.delete(id);
+        }
+        releaseFirstSend(id, lockToken);
         throw formatSubmissionError(error);
       }
 
-      firstSendLocks.complete(id, lockToken);
-      deliveries.complete(id, fingerprint, delivery);
+      if (lockToken) {
+        activeFirstSends.delete(id);
+      }
       const sentIds = new Set(draftAttachments.map((item) => item.id));
+      const currentDelivery = pendingDeliveries.get(id);
+      if (
+        currentDelivery === delivery ||
+        currentDelivery?.attachmentIds.some((attId) => sentIds.has(attId))
+      ) {
+        pendingDeliveries.delete(id);
+      }
       for (const item of draftAttachments) {
         revokeDraftAttachment(item);
       }
       update(id, (session) => ({
         ...session,
-        ...(session.savingDraft ? { savingDraft: false } : {}),
+        savingDraft: isLocked(id),
         draft: session.draft.trim() === text ? '' : session.draft,
         draftAttachments: (session.draftAttachments ?? []).filter((item) => !sentIds.has(item.id)),
       }));
