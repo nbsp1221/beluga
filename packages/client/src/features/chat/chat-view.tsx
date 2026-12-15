@@ -15,6 +15,7 @@ import { getEmptySnapshot, subscribeToEmptyStore } from '../../state/store.js';
 import { AssistantResponse } from './assistant-response.js';
 import { ContextLine } from './context-line.js';
 import { MessageActions } from './message-actions.js';
+import { MessageAttachments } from './message-attachments.js';
 
 export function ChatView({
   session,
@@ -120,14 +121,19 @@ export function ChatView({
                           </Trace>
                         ) : message.role === 'user' ? (
                           <>
-                            <Bubble variant="muted" align="end">
-                              <BubbleContent>
-                                <span className="sr-only">You: </span>
-                                <p className="text-sm leading-6 break-words whitespace-pre-wrap">
-                                  {message.text}
-                                </p>
-                              </BubbleContent>
-                            </Bubble>
+                            <span className="sr-only">You: </span>
+                            {message.attachments?.length ? (
+                              <MessageAttachments attachments={message.attachments} />
+                            ) : null}
+                            {message.text && (
+                              <Bubble variant="muted" align="end">
+                                <BubbleContent>
+                                  <p className="text-sm leading-6 break-words whitespace-pre-wrap">
+                                    {message.text}
+                                  </p>
+                                </BubbleContent>
+                              </Bubble>
+                            )}
                             <MessageActions
                               role="user"
                               text={message.text}

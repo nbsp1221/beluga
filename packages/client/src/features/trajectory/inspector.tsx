@@ -499,15 +499,38 @@ export function TrajectoryInspector({
     </div>
   );
 
+  const userAttachments = record?.kind === 'user' ? record.attachments : undefined;
   const preview = (
-    <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
-      {message?.text ||
-        (status === 'in-progress'
-          ? 'Waiting for output…'
-          : status === 'completed'
-            ? 'Tool call only'
-            : statusLabels[status])}
-    </p>
+    <div className="space-y-2">
+      {(message?.text || !userAttachments?.length) && (
+        <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+          {message?.text ||
+            (status === 'in-progress'
+              ? 'Waiting for output…'
+              : status === 'completed'
+                ? 'Tool call only'
+                : statusLabels[status])}
+        </p>
+      )}
+      {userAttachments?.length ? (
+        <ul className="space-y-1 text-xs text-muted-foreground">
+          {(() => {
+            const seen = new Map<string, number>();
+            return userAttachments.map((item) => {
+              const baseKey = `${item.filename ?? item.mimeType}:${item.mimeType}:${item.size ?? ''}`;
+              const occurrence = (seen.get(baseKey) ?? 0) + 1;
+              seen.set(baseKey, occurrence);
+              return (
+                <li key={`${baseKey}#${occurrence}`} className="font-mono">
+                  {item.filename ?? item.mimeType} ({item.mimeType}
+                  {item.size !== undefined ? `, ${item.size.toLocaleString()} B` : ''})
+                </li>
+              );
+            });
+          })()}
+        </ul>
+      ) : null}
+    </div>
   );
 
   const usage = model?.usage && (

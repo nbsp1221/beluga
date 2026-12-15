@@ -109,7 +109,9 @@ Settings의 Select는 단일 옵션 그룹도 `SelectContent → SelectGroup →
 
 General은 Appearance, Conversations, Agent defaults, Keyboard로 나눈다. 동작이 준비 중인 설정은 실제 값과 분리해 비활성 조작과 Not available yet으로 표시한다. Workspaces의 Git worktree 설정도 같은 표현을 쓴다. Built-in tools는 현재 Host가 등록한 기능을 읽기 전용으로 표시하고, 실제 프리셋에 적용하는 기능 선택은 Agent presets 편집기가 소유한다. [DSH General과 설정 패널](https://github.com/deepseek-ai/deepseek-harness/blob/e8f7b93a344964de3dca1ace9e72b6e4d6de87cb/packages/client/ui-settings-general/src/client/GeneralSection.tsx)
 
-Agent presets에서 새 대화의 기본 프리셋을 선택한다. Providers에서 공급자가 제공하는 기본 모델을 지정하거나 해제한다. 연결 모드의 Files와 첨부가 지원되기 전까지는 기존 위치의 비활성 버튼과 Tooltip을 사용한다. 데모의 샘플 파일과 첨부는 데모에서만 제공한다.
+Agent presets에서 새 대화의 기본 프리셋을 선택한다. Providers에서 공급자가 제공하는 기본 모델을 지정하거나 해제한다. 연결 모드의 Files 패널이 지원되기 전까지는 기존 위치의 비활성 버튼과 Tooltip을 사용한다. 데모의 샘플 파일 패널은 데모에서만 제공한다.
+
+연결 모드와 데모 모두 Composer의 `+` 버튼, 클립보드 붙여넣기(`Ctrl+V`), Composer 카드 드래그앤드롭으로 이미지(PNG/JPEG/WebP/GIF)와 PDF 첨부를 추가할 수 있다. Composer 첨부 행은 공식 `Attachment[size="xs"]`·`AttachmentMedia`(이미지 썸네일 또는 파일 아이콘)·`AttachmentTitle`·`AttachmentDescription`(크기)·`AttachmentAction`(`X`, `touch-target`)을 조합하며, 드래그 오버 시 별도 토큰 없이 기존 포커스 링(`border-ring ring-3 ring-ring/50`)으로 피드백한다. Chat 사용자 메시지의 첨부는 말풍선 위 오른쪽 정렬로 배치하고, 이미지 썸네일을 클릭하면 공식 `Dialog`로 원본을 확대 표시하며 Escape/닫기 시 트리거로 포커스를 복귀한다. 텍스트 없이 첨부만 보낸 메시지는 빈 말풍선과 빈 복사 버튼을 생략한다. [DSH ComposerAttachments](https://github.com/deepseek-ai/deepseek-harness/blob/66491b05e3f05ad35bcdd4f6cd7ed26041d9e3db/packages/client/ui-attachment/src/client/ComposerAttachments.tsx) · [shadcn Attachment](https://ui.shadcn.com/docs/ai-elements/base/attachment) · [shadcn Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input)
 
 ## 모바일 배치
 

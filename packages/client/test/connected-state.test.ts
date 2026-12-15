@@ -5,7 +5,6 @@ import {
 } from '@workspace/protocol/host';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
-import type { HostRequest } from '../src/transport/host-http.js';
 import { createConnectedAgentPresets } from '../src/features/agent-presets/data/connected.js';
 import { createConnectedConversation } from '../src/features/conversation/data/connected.js';
 import { createConversationViews } from '../src/features/conversation/view-registry.js';
@@ -13,6 +12,7 @@ import { createConnectedModelProviders } from '../src/features/model-providers/d
 import { createConnectedTrajectory } from '../src/features/trajectory/data/connected.js';
 import { createTrajectoryPlugin } from '../src/features/trajectory/plugin.js';
 import { createConnectedWorkspaces } from '../src/features/workspaces/data/connected.js';
+import { type HostRequest, HostRequestError } from '../src/transport/host-http.js';
 import { createHostTransport } from '../src/transport/plugin.js';
 
 function deferred<T>() {
@@ -387,4 +387,1075 @@ test('clears savingDraft when an accepted retry finishes before the initial firs
 
   controller.abort();
   await retry.catch(() => undefined);
+});
+
+test('attachment send reserves idempotency key and locks draft config before async file reads', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+  const idempotencyKeys: unknown[] = [];
+  const createdWorkspaces: string[] = [];
+  const secondRead = deferred<ArrayBuffer>();
+  const firstRead = deferred<ArrayBuffer>();
+  let readCount = 0;
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    createdWorkspaces.push(input.workspaceId);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (typeof parsed === 'object' && parsed !== null && 'idempotencyKey' in parsed) {
+        idempotencyKeys.push(parsed.idempotencyKey);
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: 'sub-att-1',
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'Workspace A', path: '/a' },
+      { id: 'ws-b', name: 'Workspace B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('ws-a');
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const slowFile = new File([pngBytes], 'shot.png', { type: 'image/png' });
+  vi.spyOn(slowFile, 'arrayBuffer').mockImplementation(() => {
+    readCount += 1;
+    return readCount === 1 ? firstRead.promise : secondRead.promise;
+  });
+
+  expect(client.addDraftAttachments?.(draftId, [slowFile])).toBeUndefined();
+
+  const first = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+
+  // Draft configuration must be locked synchronously before file reading completes.
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+  client.setDraftConfiguration?.(draftId, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.workspaceId).toBe('ws-a');
+
+  // Overlapping retry starts before first acceptance while its own file read is delayed.
+  const retry = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+
+  firstRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(1));
+  expect(createdWorkspaces).toEqual(['ws-a']);
+
+  // After the first send is accepted and clears the map, the delayed retry must reuse the same key.
+  secondRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
+  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
+  expect(createdWorkspaces).toEqual(['ws-a']);
+
+  controller.abort();
+  await Promise.allSettled([first, retry]);
+});
+
+test('surfaces Host attachment validation errors from FlueApiError and rejects oversized payloads before saving', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+  const createSessionCalls: unknown[] = [];
+
+  const request: HostRequest = (_path, body) => {
+    const input = createSessionSchema.parse(body);
+    createSessionCalls.push(input);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: { model: 'provider/model', effort: 'default' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((_input, init) => {
+    if (init?.method === 'POST') {
+      return Promise.resolve(
+        Response.json(
+          { error: 'Attachment contents do not match the declared "image/png" file format.' },
+          { status: 400 },
+        ),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const draftId = await client.createSession('ws');
+  const spoofedPng = new File([new TextEncoder().encode('<svg/>')], 'scan.png', {
+    type: 'image/png',
+  });
+  expect(client.addDraftAttachments?.(draftId, [spoofedPng])).toBeUndefined();
+
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Attachment contents do not match the declared "image/png" file format.',
+  );
+  expect(createSessionCalls).toHaveLength(1);
+
+  // Oversized text + attachments is rejected before creating a new saved session.
+  const hugeDraftId = await client.createSession('ws');
+  const tenMiB = new Uint8Array(10 * 1024 * 1024);
+  expect(
+    client.addDraftAttachments?.(hugeDraftId, [
+      new File([tenMiB], 'a.png', { type: 'image/png' }),
+      new File([tenMiB], 'b.png', { type: 'image/png' }),
+    ]),
+  ).toBeUndefined();
+  client.setDraft(hugeDraftId, 'x'.repeat(6 * 1024 * 1024));
+  await expect(
+    client.send(hugeDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/32 MiB/i);
+  expect(createSessionCalls).toHaveLength(1);
+
+  // Local file-read failure releases the first-send configuration lock cleanly.
+  const unreadableDraftId = await client.createSession('ws');
+  const unreadableFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'broken.png', {
+    type: 'image/png',
+  });
+  vi.spyOn(unreadableFile, 'arrayBuffer').mockRejectedValue(new Error('Disk read error'));
+  expect(client.addDraftAttachments?.(unreadableDraftId, [unreadableFile])).toBeUndefined();
+  await expect(
+    client.send(unreadableDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Disk read error');
+  expect(
+    client.getSnapshot().sessions.find(({ id }) => id === unreadableDraftId)?.savingDraft,
+  ).toBe(false);
+});
+
+test('preserves uncertain delivery key when a different draft fails locally and keeps newer first-send lock on stale read failure', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const idempotencyKeys: unknown[] = [];
+  const secondSubmission = deferred<Response>();
+  let postCount = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCount += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (typeof parsed === 'object' && parsed !== null && 'idempotencyKey' in parsed) {
+        idempotencyKeys.push(parsed.idempotencyKey);
+      }
+      if (postCount === 1) {
+        return Promise.reject(new TypeError('Network dropped after admission'));
+      }
+      if (postCount === 2) {
+        return Promise.resolve(
+          Response.json(
+            {
+              submissionId: 'sub-recovered',
+              streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+              offset: '-1',
+            },
+            { status: 202 },
+          ),
+        );
+      }
+      return secondSubmission.promise;
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'existing-session',
+        title: 'Existing',
+        workspaceId: 'ws',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Uncertain transport failure leaves recovery key intact even after a different draft fails locally.
+  client.setDraft('existing-session', 'Run check');
+  await expect(
+    client.send('existing-session', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Network dropped/i);
+  expect(idempotencyKeys).toHaveLength(1);
+
+  const badPdf = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'broken.pdf', {
+    type: 'application/pdf',
+  });
+  vi.spyOn(badPdf, 'arrayBuffer').mockRejectedValue(new Error('Unreadable PDF'));
+  expect(client.addDraftAttachments?.('existing-session', [badPdf])).toBeUndefined();
+  await expect(
+    client.send('existing-session', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Unreadable PDF');
+
+  const attachedId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'existing-session')
+    ?.draftAttachments?.at(0)?.id;
+  if (attachedId) {
+    client.removeDraftAttachment?.('existing-session', attachedId);
+  }
+  const recovered = client.send('existing-session', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
+  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
+
+  // 2. Stale file-read rejection must not unlock a newer first send on the same draft.
+  const draftId = await client.createSession('ws');
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'low' });
+  let rejectStaleRead!: (reason: Error) => void;
+  const staleRead = new Promise<ArrayBuffer>((_resolve, reject) => {
+    rejectStaleRead = reject;
+  });
+  const slowFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'slow.png', {
+    type: 'image/png',
+  });
+  vi.spyOn(slowFile, 'arrayBuffer').mockImplementation(() => staleRead);
+  expect(client.addDraftAttachments?.(draftId, [slowFile])).toBeUndefined();
+  client.setDraft(draftId, 'First try');
+
+  const staleAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  const slowAttId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftId)
+    ?.draftAttachments?.at(0)?.id;
+  if (slowAttId) {
+    client.removeDraftAttachment?.(draftId, slowAttId);
+  }
+
+  const newerAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(postCount).toBe(3));
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.isDraft).toBe(false);
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+
+  rejectStaleRead(new Error('Stale read failed'));
+  await expect(staleAttempt).rejects.toThrow('Stale read failed');
+
+  // Newer send still holds the lock, so run settings cannot be altered before admission.
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.runSettings?.effort).toBe(
+    'low',
+  );
+
+  controller.abort();
+  secondSubmission.resolve(new Response(null, { status: 404 }));
+  await Promise.allSettled([recovered, newerAttempt]);
+});
+
+test('retires superseded uncertain keys after an accepted turn, clears 4xx rejected entries, and ref-counts overlapping draft locks', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const keysByBody: { body: string; key: unknown }[] = [];
+  const createdWorkspaces: string[] = [];
+  let postIndex = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    createdWorkspaces.push(input.workspaceId);
+    return Promise.resolve({
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    } satisfies SessionSummary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postIndex += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      if (postIndex === 1) {
+        return Promise.reject(new TypeError('Response dropped'));
+      }
+      if (postIndex === 4 || postIndex === 5 || postIndex === 7) {
+        return Promise.resolve(
+          Response.json({ error: 'Rejected by validation.' }, { status: 400 }),
+        );
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postIndex}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-1',
+        title: 'Conv',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'A', path: '/a' },
+      { id: 'ws-b', name: 'B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Fresh repeat after an intervening accepted turn must get a new idempotency key.
+  client.setDraft('conv-1', 'continue');
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    /Response dropped/i,
+  );
+  client.setDraft('conv-1', 'Change direction');
+  const intervening = client.send('conv-1', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(2));
+
+  client.setDraft('conv-1', 'continue');
+  const freshRepeat = client.send('conv-1', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(3));
+  expect(new Set(keysByBody.map((item) => item.key)).size).toBe(3);
+
+  // 2. Definitive 4xx rejection releases the delivery entry instead of retaining it.
+  client.setDraft('conv-1', 'bad payload');
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Rejected by validation.',
+  );
+  await expect(client.send('conv-1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Rejected by validation.',
+  );
+  expect(keysByBody[4]?.key).not.toBe(keysByBody[3]?.key);
+
+  // 3. Newer read failure while older read is pending must NOT unlock draft configuration.
+  const draftA = await client.createSession('ws-a');
+  const olderRead = deferred<ArrayBuffer>();
+  let rejectNewerRead!: (reason: Error) => void;
+  const newerRead = new Promise<ArrayBuffer>((_r, reject) => {
+    rejectNewerRead = reject;
+  });
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fileOlder = new File([pngBytes], 'old.png', { type: 'image/png' });
+  const fileNewer = new File([pngBytes], 'new.png', { type: 'image/png' });
+  vi.spyOn(fileOlder, 'arrayBuffer').mockImplementation(() => olderRead.promise);
+  vi.spyOn(fileNewer, 'arrayBuffer').mockImplementation(() => newerRead);
+
+  expect(client.addDraftAttachments?.(draftA, [fileOlder])).toBeUndefined();
+  const olderSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
+
+  const oldAttId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftA)
+    ?.draftAttachments?.at(0)?.id;
+  if (oldAttId) {
+    client.removeDraftAttachment?.(draftA, oldAttId);
+  }
+  expect(client.addDraftAttachments?.(draftA, [fileNewer])).toBeUndefined();
+  const newerSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
+
+  rejectNewerRead(new Error('Newer read failed'));
+  await expect(newerSend).rejects.toThrow('Newer read failed');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.savingDraft).toBe(true);
+  client.setDraftConfiguration?.(draftA, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.workspaceId).toBe('ws-a');
+
+  olderRead.resolve(pngBytes.buffer);
+  await vi.waitFor(() => expect(createdWorkspaces).toEqual(['ws-a']));
+
+  // 4. When older POST rejects (400) AND newer read fails, savingDraft unlocks cleanly.
+  const draftB = await client.createSession('ws-a');
+  let rejectSecondRead!: (reason: Error) => void;
+  const secondRead = new Promise<ArrayBuffer>((_r, reject) => {
+    rejectSecondRead = reject;
+  });
+  const fileB1 = new File([pngBytes], 'b1.png', { type: 'image/png' });
+  const fileB2 = new File([pngBytes], 'b2.png', { type: 'image/png' });
+  vi.spyOn(fileB2, 'arrayBuffer').mockImplementation(() => secondRead);
+
+  expect(client.addDraftAttachments?.(draftB, [fileB1])).toBeUndefined();
+  const bFirst = client.send(draftB, { mode: 'Standard mode', attachments: [] });
+  const b1Id = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftB)
+    ?.draftAttachments?.at(0)?.id;
+  if (b1Id) {
+    client.removeDraftAttachment?.(draftB, b1Id);
+  }
+  expect(client.addDraftAttachments?.(draftB, [fileB2])).toBeUndefined();
+  const bSecond = client.send(draftB, { mode: 'Standard mode', attachments: [] });
+
+  await expect(bFirst).rejects.toThrow('Rejected by validation.');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(true);
+
+  rejectSecondRead(new Error('Second read failed'));
+  await expect(bSecond).rejects.toThrow('Second read failed');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(false);
+  await client.setRunSettings?.(draftB, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.runSettings?.effort).toBe(
+    'high',
+  );
+
+  controller.abort();
+  await Promise.allSettled([intervening, freshRepeat, olderSend]);
+});
+
+test('orders recovery keys across delayed receipts/late failures, retires removed in-flight attachments, and unlocks on 409 before preset refresh', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const keysByBody: { body: string; key: unknown }[] = [];
+  const delayedFirstReceipt = deferred<Response>();
+  let rejectLateFirst!: (reason: Error) => void;
+  const lateFirstFailure = new Promise<Response>((_r, reject) => {
+    rejectLateFirst = reject;
+  });
+  let rejectRemovedAttachmentSend!: (reason: Error) => void;
+  const removedAttachmentSend = new Promise<Response>((_r, reject) => {
+    rejectRemovedAttachmentSend = reject;
+  });
+  const pendingPresetRefresh = deferred<unknown>();
+  let postCount = 0;
+
+  const request: HostRequest = (path) => {
+    if (path === '/api/agent-presets') {
+      return pendingPresetRefresh.promise;
+    }
+    return Promise.reject(new HostRequestError(409, 'Workspace disappeared'));
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCount += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      if (postCount === 1) {
+        return delayedFirstReceipt.promise;
+      }
+      if (postCount === 2) {
+        return Promise.reject(new TypeError('Newer response dropped'));
+      }
+      if (postCount === 4) {
+        return lateFirstFailure;
+      }
+      if (postCount === 7) {
+        return removedAttachmentSend;
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postCount}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-order',
+        title: 'Order',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+      {
+        id: 'conv-late',
+        title: 'Late',
+        workspaceId: 'ws-a',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'ws-a', name: 'A', path: '/a' },
+      { id: 'ws-b', name: 'B', path: '/b' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Older receipt arriving AFTER a newer submission lost its response preserves the newer key.
+  client.setDraft('conv-order', 'first');
+  const firstSend = client.send('conv-order', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(1));
+
+  client.setDraft('conv-order', 'second');
+  await expect(
+    client.send('conv-order', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Newer response dropped/i);
+  expect(keysByBody).toHaveLength(2);
+
+  delayedFirstReceipt.resolve(
+    Response.json(
+      {
+        submissionId: 'sub-1',
+        streamUrl: 'http://localhost/api/conversations/conv-order',
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+  await vi.waitFor(() => expect(client.getSnapshot().sessions.length).toBeGreaterThan(0));
+  const retrySecond = client.send('conv-order', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(3));
+  expect(keysByBody[2]?.key).toBe(keysByBody[1]?.key);
+
+  // 2. Late transport failure arriving AFTER a newer turn is accepted does not poison a fresh repeat.
+  client.setDraft('conv-late', 'continue');
+  const lateInitial = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(4));
+
+  client.setDraft('conv-late', 'Change direction');
+  const newerAccepted = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
+
+  rejectLateFirst(new TypeError('Late drop'));
+  await expect(lateInitial).rejects.toThrow(/Late drop/i);
+
+  client.setDraft('conv-late', 'continue');
+  const freshRepeat = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(6));
+  expect(keysByBody[5]?.key).not.toBe(keysByBody[3]?.key);
+
+  // 3. Removing an attachment while in-flight retires its entry even if the response later drops.
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  expect(
+    client.addDraftAttachments?.('conv-late', [
+      new File([pngBytes], 'discard.png', { type: 'image/png' }),
+    ]),
+  ).toBeUndefined();
+  const attId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'conv-late')
+    ?.draftAttachments?.at(0)?.id;
+  client.setDraft('conv-late', 'discardable');
+  const discardSend = client.send('conv-late', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(7));
+  if (attId) {
+    client.removeDraftAttachment?.('conv-late', attId);
+  }
+  rejectRemovedAttachmentSend(new TypeError('Lost after remove'));
+  await expect(discardSend).rejects.toThrow(/Lost after remove/i);
+
+  // 4. HTTP 409 unlocks the draft immediately BEFORE awaiting agentPresets.refresh().
+  const conflictDraft = await client.createSession('ws-a');
+  client.setDraft(conflictDraft, 'Create session');
+  const conflictSend = client.send(conflictDraft, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() =>
+    expect(client.getSnapshot().sessions.find(({ id }) => id === conflictDraft)?.savingDraft).toBe(
+      false,
+    ),
+  );
+  client.setDraftConfiguration?.(conflictDraft, 'ws-b', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === conflictDraft)?.workspaceId).toBe(
+    'ws-b',
+  );
+
+  pendingPresetRefresh.resolve({
+    presets: [
+      {
+        id: 'preset',
+        name: 'Standard',
+        description: '',
+        instructions: 'Help.',
+        capabilities: [],
+        version: 1,
+      },
+    ],
+    capabilities: [],
+    defaultPresetId: 'preset',
+  });
+  await expect(conflictSend).rejects.toThrow(/Workspace disappeared/i);
+
+  controller.abort();
+  await Promise.allSettled([firstSend, retrySecond, newerAccepted, freshRepeat]);
+});
+
+test('keeps session unlocked after late 201 creation and preserves newer retry key across delayed removed-attachment receipt', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const delayedCreate = deferred<SessionSummary>();
+  const delayedPdfReceipt = deferred<Response>();
+  const keysByBody: { body: string; key: unknown }[] = [];
+  let createCalls = 0;
+  let postCalls = 0;
+
+  const request: HostRequest = (path, body) => {
+    if (path.endsWith('/run-settings')) {
+      return Promise.resolve(body);
+    }
+    const input = createSessionSchema.parse(body);
+    createCalls += 1;
+    const summary: SessionSummary = {
+      id: input.id ?? 'missing-id',
+      title: null,
+      workspaceId: input.workspaceId,
+      agentPresetId: input.agentPresetId ?? 'preset',
+      agentPresetName: 'Standard',
+      agentPresetVersion: input.agentPresetVersion ?? 1,
+      agentPresetCapabilities: [],
+      runSettings: input.runSettings ?? { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+    };
+    if (createCalls === 1) {
+      return delayedCreate.promise;
+    }
+    return Promise.resolve(summary);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (init?.method === 'POST') {
+      postCalls += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'body' in parsed &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.body === 'string'
+      ) {
+        keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
+      }
+      // Draft 1: newer text accepted (202), then late PDF rejected (400).
+      if (postCalls === 2) {
+        return Promise.resolve(Response.json({ error: 'Invalid PDF' }, { status: 400 }));
+      }
+      // Conv 2: PDF receipt delayed, newer message dropped, then retry accepted.
+      if (postCalls === 3) {
+        return delayedPdfReceipt.promise;
+      }
+      if (postCalls === 4) {
+        return Promise.reject(new TypeError('Newer dropped'));
+      }
+      return Promise.resolve(
+        Response.json(
+          {
+            submissionId: `sub-${postCalls}`,
+            streamUrl: `http://localhost/api/conversations/${url.pathname.split('/').at(-1)}`,
+            offset: '-1',
+          },
+          { status: 202 },
+        ),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-removed',
+        title: 'Removed',
+        workspaceId: 'ws',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'low' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [
+        {
+          id: 'provider/model',
+          name: 'Model',
+          providerName: 'Provider',
+          efforts: ['low', 'high'],
+        },
+      ],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  // 1. Late 201 creation response followed by 400 must not re-lock an already-accepted session.
+  const draftId = await client.createSession('ws');
+  const pdf = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'late.pdf', {
+    type: 'application/pdf',
+  });
+  expect(client.addDraftAttachments?.(draftId, [pdf])).toBeUndefined();
+  const olderCreateSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(createCalls).toBe(1));
+
+  const pdfId = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === draftId)
+    ?.draftAttachments?.at(0)?.id;
+  if (pdfId) {
+    client.removeDraftAttachment?.(draftId, pdfId);
+  }
+  client.setDraft(draftId, 'Newer text');
+  const newerTextSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() =>
+    expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false),
+  );
+
+  delayedCreate.resolve({
+    id: draftId,
+    title: null,
+    workspaceId: 'ws',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/model', effort: 'low' },
+    accessMode: 'read-only',
+  });
+  await expect(olderCreateSend).rejects.toThrow('Invalid PDF');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
+  await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'high' });
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.runSettings?.effort).toBe(
+    'high',
+  );
+
+  // 2. Delayed receipt after attachment removal must not clear a newer submission's retry key.
+  const pdf2 = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'rm.pdf', {
+    type: 'application/pdf',
+  });
+  expect(client.addDraftAttachments?.('conv-removed', [pdf2])).toBeUndefined();
+  const oldPdfSend = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(postCalls).toBe(3));
+
+  const pdf2Id = client
+    .getSnapshot()
+    .sessions.find(({ id }) => id === 'conv-removed')
+    ?.draftAttachments?.at(0)?.id;
+  if (pdf2Id) {
+    client.removeDraftAttachment?.('conv-removed', pdf2Id);
+  }
+  client.setDraft('conv-removed', 'Second message');
+  await expect(
+    client.send('conv-removed', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow(/Newer dropped/i);
+
+  let receiptUpdates = 0;
+  const unsubReceipt = client.subscribe(() => {
+    receiptUpdates += 1;
+  });
+  delayedPdfReceipt.resolve(
+    Response.json(
+      {
+        submissionId: 'sub-3',
+        streamUrl: 'http://localhost/api/conversations/conv-removed',
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+  await vi.waitFor(() => expect(receiptUpdates).toBeGreaterThan(0));
+  unsubReceipt();
+
+  const retrySecond = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
+  expect(keysByBody[4]?.key).toBe(keysByBody[3]?.key);
+
+  controller.abort();
+  await Promise.allSettled([newerTextSend, oldPdfSend, retrySecond]);
 });

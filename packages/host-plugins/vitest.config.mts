@@ -9,6 +9,7 @@ const unitTests = [
   'src/agent-capabilities/web/fetch/host.test.ts',
   'src/agent-capabilities/web/search/host.test.ts',
   'src/filesystem/read.test.ts',
+  'src/harness/attachments.test.ts',
   'src/web/host.test.ts',
   'src/web/providers/exa/client.test.ts',
   'src/web/providers/http/client.test.ts',

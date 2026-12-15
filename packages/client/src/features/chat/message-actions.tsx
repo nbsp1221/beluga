@@ -109,9 +109,11 @@ export function MessageActions({
     >
       {role === 'user' && time}
       <div className="flex shrink-0 items-center gap-1">
-        <MessageActionButton label={label} hint={status || label} onClick={() => void copy()}>
-          <Icon aria-hidden="true" />
-        </MessageActionButton>
+        {text && (
+          <MessageActionButton label={label} hint={status || label} onClick={() => void copy()}>
+            <Icon aria-hidden="true" />
+          </MessageActionButton>
+        )}
         {role === 'user' ? (
           <MessageActionButton label="Edit message" onClick={showUnavailable}>
             <Pencil aria-hidden="true" />

@@ -1,4 +1,4 @@
-import { FlueExecutionError } from '@flue/sdk';
+import { FlueApiError, FlueExecutionError } from '@flue/sdk';
 import {
   AGENT_SKILLS_PATH,
   CONVERSATION_PATH,
@@ -22,10 +22,26 @@ import type { ConversationClient, ConversationSnapshot, Session } from '../contr
 import { createStore } from '../../../state/store.js';
 import { type HostRequest, HostRequestError } from '../../../transport/host-http.js';
 import { createConversationActivity } from './activity.js';
+import {
+  encodeDeliveredAttachments,
+  maxSubmissionSizeMessage,
+  prepareDraftAttachments,
+  revokeDraftAttachment,
+  validateSubmissionPayloadSize,
+} from './attachments.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
 export async function loadConversationCatalog(request: HostRequest) {
   return conversationCatalogSchema.parse(await request(CONVERSATION_PATH));
+}
+
+function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
+  return {
+    ...session,
+    messages: [],
+    draft: '',
+    draftAttachments: [],
+  };
 }
 
 export function createConnectedConversation({
@@ -69,12 +85,6 @@ export function createConnectedConversation({
     );
   };
 
-  const emptySavedSession = (session: Omit<Session, 'messages' | 'draft'>): Session => ({
-    ...session,
-    messages: [],
-    draft: '',
-  });
-
   function draftSession(workspaceId: string | null): Session {
     return {
       id: uuid(),
@@ -83,6 +93,7 @@ export function createConnectedConversation({
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
       isDraft: true,
       draft: '',
+      draftAttachments: [],
       messages: [],
     };
   }
@@ -155,6 +166,29 @@ export function createConnectedConversation({
 
   const usageEpoch = (id: string) => usageEpochs.get(id) ?? 0;
 
+  const submission = createSubmissionClient({
+    signal,
+    request,
+    connect,
+    draftBindings,
+    getSnapshot,
+    update,
+    agentPresets,
+    modelProviders,
+    refreshActive: (id) => {
+      if (activeObservation?.id === id) {
+        activeObservation.refresh();
+      }
+    },
+  });
+
+  const draftAttachmentActions = createDraftAttachmentActions(
+    signal,
+    getSnapshot,
+    update,
+    (sessionId, attachmentId) => submission.retireAttachment(sessionId, attachmentId),
+  );
+
   return {
     mode: 'connected',
     initialSessionId: initial.id,
@@ -191,7 +225,8 @@ export function createConnectedConversation({
       if (draftBindings.has(id)) {
         return;
       }
-      if (!getSnapshot().sessions.some((session) => session.id === id && session.isDraft)) {
+      const current = getSnapshot().sessions.find((session) => session.id === id);
+      if (!current?.isDraft || current.savingDraft) {
         return;
       }
       rememberWorkspace(workspaceId);
@@ -233,7 +268,7 @@ export function createConnectedConversation({
     },
     async setAccessMode(id, mode) {
       const session = getSnapshot().sessions.find((item) => item.id === id);
-      if (!session || draftBindings.has(id)) {
+      if (!session || session.savingDraft || draftBindings.has(id)) {
         return;
       }
       const accessMode = session.isDraft
@@ -250,6 +285,7 @@ export function createConnectedConversation({
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
+    ...draftAttachmentActions,
     observeSession(id) {
       rememberWorkspace(
         getSnapshot().sessions.find((session) => session.id === id)?.workspaceId ?? null,
@@ -271,10 +307,10 @@ export function createConnectedConversation({
           ({ outcome }) => outcome === 'completed',
         )?.submissionId;
         const messages = conversationMessages(history, submissionId);
-        const first = messages.find((message) => message.role === 'user')?.text;
+        const firstTitle = firstMessageTitle(messages);
         update(id, (session) => ({
           ...session,
-          title: session.title ?? first?.trim().slice(0, 60) ?? null,
+          title: session.title ?? firstTitle ?? null,
           messages,
           activeSubmissionId: submissionId,
           completedSubmissionId,
@@ -327,25 +363,83 @@ export function createConnectedConversation({
         clearTimeout(timer);
       };
     },
-    ...createSubmissionClient({
-      signal,
-      request,
-      connect,
-      draftBindings,
-      getSnapshot,
-      update,
-      agentPresets,
-      modelProviders,
-      refreshActive: (id) => {
-        if (activeObservation?.id === id) {
-          activeObservation.refresh();
-        }
-      },
-    }),
+    send: submission.send,
+    stop: submission.stop,
   };
 }
 
 type UpdateSession = (id: string, change: (session: Session) => Session) => void;
+
+function firstMessageTitle(messages: readonly Session['messages'][number][]): string | undefined {
+  const firstUser = messages.find((message) => message.role === 'user');
+  if (!firstUser) {
+    return undefined;
+  }
+  const text = firstUser.text.trim();
+  if (text) {
+    return text.slice(0, 60);
+  }
+  const firstAttachment = firstUser.attachments?.at(0);
+  if (firstAttachment?.filename) {
+    return firstAttachment.filename.slice(0, 60);
+  }
+  if (firstAttachment) {
+    return firstAttachment.mediaType === 'application/pdf' ? 'Attached PDF' : 'Attached image';
+  }
+  return undefined;
+}
+
+function createDraftAttachmentActions(
+  signal: AbortSignal,
+  getSnapshot: () => ConversationSnapshot,
+  update: UpdateSession,
+  onRemoveAttachment: (sessionId: string, attachmentId: string) => void,
+): Pick<ConversationClient, 'addDraftAttachments' | 'removeDraftAttachment'> {
+  signal.addEventListener(
+    'abort',
+    () => {
+      for (const session of getSnapshot().sessions) {
+        for (const attachment of session.draftAttachments ?? []) {
+          revokeDraftAttachment(attachment);
+        }
+      }
+    },
+    { once: true },
+  );
+
+  return {
+    addDraftAttachments(id, files) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      if (!session) {
+        return undefined;
+      }
+      const { accepted, error } = prepareDraftAttachments(
+        session.draftAttachments ?? [],
+        files,
+        session.draft,
+      );
+      if (accepted.length > 0) {
+        update(id, (item) => ({
+          ...item,
+          draftAttachments: [...(item.draftAttachments ?? []), ...accepted],
+        }));
+      }
+      return error;
+    },
+    removeDraftAttachment(id, attachmentId) {
+      const session = getSnapshot().sessions.find((item) => item.id === id);
+      const removed = session?.draftAttachments?.find((item) => item.id === attachmentId);
+      if (removed) {
+        revokeDraftAttachment(removed);
+      }
+      onRemoveAttachment(id, attachmentId);
+      update(id, (item) => ({
+        ...item,
+        draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
+      }));
+    },
+  };
+}
 
 type DraftBindings = Map<
   string,
@@ -358,6 +452,15 @@ type DraftBindings = Map<
     accessMode?: Session['accessMode'];
   }
 >;
+
+function isDefinitiveSubmissionRejection(error: unknown): boolean {
+  return (
+    error instanceof FlueApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
+}
 
 function createSubmissionClient({
   signal,
@@ -379,10 +482,55 @@ function createSubmissionClient({
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   refreshActive: (id: string) => void;
-}): Pick<ConversationClient, 'send' | 'stop'> {
-  const pendingDeliveries = new Map<string, { text: string; key: string }>();
+}): Pick<ConversationClient, 'send' | 'stop'> & {
+  retireAttachment(sessionId: string, attachmentId: string): void;
+} {
+  const pendingDeliveries = new Map<
+    string,
+    { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
+  >();
+  const activeFirstSends = new Map<string, Set<symbol>>();
 
-  async function saveDraftSession(id: string, session: Session) {
+  const isLocked = (id: string) =>
+    draftBindings.has(id) || (activeFirstSends.get(id)?.size ?? 0) > 0;
+
+  const syncLock = (id: string) => {
+    const locked = isLocked(id);
+    update(id, (draft) =>
+      Boolean(draft.savingDraft) === locked ? draft : { ...draft, savingDraft: locked },
+    );
+  };
+
+  const acquireFirstSend = (id: string, wasDraft: boolean): symbol | undefined => {
+    if (!wasDraft && !activeFirstSends.has(id)) {
+      return undefined;
+    }
+    let tokens = activeFirstSends.get(id);
+    if (!tokens) {
+      tokens = new Set();
+      activeFirstSends.set(id, tokens);
+    }
+    const token = Symbol('first-send');
+    tokens.add(token);
+    syncLock(id);
+    return token;
+  };
+
+  const releaseFirstSend = (id: string, token: symbol | undefined) => {
+    if (!token) {
+      return;
+    }
+    const tokens = activeFirstSends.get(id);
+    if (!tokens?.delete(token)) {
+      return;
+    }
+    if (tokens.size === 0) {
+      activeFirstSends.delete(id);
+    }
+    syncLock(id);
+  };
+
+  async function saveDraftSession(id: string, session: Session, lockToken?: symbol) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -410,7 +558,7 @@ function createSubmissionClient({
     };
 
     draftBindings.set(id, binding);
-    update(id, (draft) => ({ ...draft, savingDraft: true }));
+    syncLock(id);
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
@@ -418,14 +566,13 @@ function createSubmissionClient({
         ...draft,
         ...created,
         isDraft: false,
-        // Keep savingDraft active until the first Flue submission is accepted.
-        savingDraft: true,
+        savingDraft: isLocked(id),
       }));
     } catch (error) {
       // An uncertain transport outcome keeps the original binding available for retry.
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
-        update(id, (draft) => ({ ...draft, savingDraft: false }));
+        releaseFirstSend(id, lockToken);
         if (error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
@@ -435,47 +582,101 @@ function createSubmissionClient({
   }
 
   return {
+    retireAttachment(sessionId, attachmentId) {
+      if (pendingDeliveries.get(sessionId)?.attachmentIds.includes(attachmentId)) {
+        pendingDeliveries.delete(sessionId);
+      }
+    },
     async send(id, options) {
       const snapshot = getSnapshot();
       if (options.attachments.length) {
-        throw new Error('Attachments are not connected.');
+        throw new Error('Attachments must be added through the session draft.');
       }
       const session = snapshot.sessions.find((session) => session.id === id);
-      const text = session?.draft.trim();
-      if (!session || !text) {
+      const text = session?.draft.trim() ?? '';
+      const draftAttachments = session?.draftAttachments ?? [];
+      if (!session || (!text && !draftAttachments.length)) {
         return;
       }
-      const wasDraft = Boolean(session.isDraft);
-      if (wasDraft) {
-        await saveDraftSession(id, session);
+      const payloadError = validateSubmissionPayloadSize(text, draftAttachments);
+      if (payloadError) {
+        throw new Error(payloadError);
       }
 
-      // Reuse the delivery key when retrying the same text.
+      // Single-slot per-session delivery key: reuse for matching retry, restore on pre-send error.
+      const attachmentIds = draftAttachments.map((item) => item.id);
+      const fingerprint = `${text}\0${attachmentIds.join(',')}`;
       const existing = pendingDeliveries.get(id);
-      const delivery = existing?.text === text ? existing : { text, key: uuid() };
+      const reused = existing?.fingerprint === fingerprint;
+      const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
+      const replaced = reused ? undefined : existing;
       pendingDeliveries.set(id, delivery);
+      const lockToken = acquireFirstSend(id, Boolean(session.isDraft));
+
+      let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
+      try {
+        deliveredAttachments = draftAttachments.length
+          ? await encodeDeliveredAttachments(draftAttachments)
+          : [];
+        if (getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
+          await saveDraftSession(id, session, lockToken);
+        }
+      } catch (error) {
+        if (!reused && pendingDeliveries.get(id) === delivery) {
+          if (replaced && !replaced.accepted) {
+            pendingDeliveries.set(id, replaced);
+          } else {
+            pendingDeliveries.delete(id);
+          }
+        }
+        releaseFirstSend(id, lockToken);
+        throw error;
+      }
+
       const client = connect(id);
       let receipt: Awaited<ReturnType<typeof client.send>>;
       try {
         receipt = await client.send({
-          message: { kind: 'user', body: text },
+          message: {
+            kind: 'user',
+            body: text,
+            ...(deliveredAttachments.length ? { attachments: deliveredAttachments } : {}),
+          },
           idempotencyKey: delivery.key,
           signal,
         });
       } catch (error) {
-        if (wasDraft) {
-          update(id, (current) =>
-            current.savingDraft ? { ...current, savingDraft: false } : current,
-          );
+        if (
+          !reused &&
+          isDefinitiveSubmissionRejection(error) &&
+          pendingDeliveries.get(id) === delivery
+        ) {
+          pendingDeliveries.delete(id);
         }
-        throw error;
+        releaseFirstSend(id, lockToken);
+        throw formatSubmissionError(error);
       }
 
-      pendingDeliveries.delete(id);
+      delivery.accepted = true;
+      if (lockToken) {
+        activeFirstSends.delete(id);
+      }
+      const sentIds = new Set(draftAttachments.map((item) => item.id));
+      const currentDelivery = pendingDeliveries.get(id);
+      if (
+        currentDelivery === delivery ||
+        currentDelivery?.attachmentIds.some((attId) => sentIds.has(attId))
+      ) {
+        pendingDeliveries.delete(id);
+      }
+      for (const item of draftAttachments) {
+        revokeDraftAttachment(item);
+      }
       update(id, (session) => ({
         ...session,
-        ...(session.savingDraft ? { savingDraft: false } : {}),
+        savingDraft: isLocked(id),
         draft: session.draft.trim() === text ? '' : session.draft,
+        draftAttachments: (session.draftAttachments ?? []).filter((item) => !sentIds.has(item.id)),
       }));
       refreshActive(id);
 
@@ -510,4 +711,24 @@ function createSubmissionClient({
       refreshActive(id);
     },
   };
+}
+
+function formatSubmissionError(error: unknown): unknown {
+  if (!(error instanceof FlueApiError)) {
+    return error;
+  }
+  const { body } = error;
+  if (
+    typeof body === 'object' &&
+    body !== null &&
+    'error' in body &&
+    typeof body.error === 'string' &&
+    body.error.trim()
+  ) {
+    return new Error(body.error.trim(), { cause: error });
+  }
+  if (error.status === 413) {
+    return new Error(maxSubmissionSizeMessage(), { cause: error });
+  }
+  return error;
 }

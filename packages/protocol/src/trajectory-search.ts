@@ -50,6 +50,13 @@ export function matchesRecord(record: TrajectoryRecord, query: string) {
           resultText(record.output),
           payloadText(record.schema),
         ]
-      : [recordTitle(record), record.text, record.kind === 'context' ? record.body : undefined]
+      : [
+          recordTitle(record),
+          record.text,
+          record.kind === 'context' ? record.body : undefined,
+          ...(record.kind === 'user' && record.attachments
+            ? record.attachments.flatMap((item) => [item.filename, item.mimeType])
+            : []),
+        ]
   ).some((value) => value?.toLowerCase().includes(query));
 }

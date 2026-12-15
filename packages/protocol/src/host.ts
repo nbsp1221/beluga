@@ -27,6 +27,34 @@ export function conversationFailureMessage(error: unknown) {
 
 export const CONVERSATION_PATH = '/api/conversations';
 export const CONVERSATION_ACTIVITY_PATH = `${CONVERSATION_PATH}/activity`;
+export const ATTACHMENT_IMAGE_MIME_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const;
+export const ATTACHMENT_DOCUMENT_MIME_TYPES = ['application/pdf'] as const;
+export const ATTACHMENT_MIME_TYPES = [
+  ...ATTACHMENT_IMAGE_MIME_TYPES,
+  ...ATTACHMENT_DOCUMENT_MIME_TYPES,
+] as const;
+export const ATTACHMENT_ACCEPT = ATTACHMENT_MIME_TYPES.join(',');
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const ATTACHMENT_MAX_COUNT = 5;
+export const MESSAGE_REQUEST_MAX_BYTES = 32 * 1024 * 1024;
+
+export type AttachmentImageMimeType = (typeof ATTACHMENT_IMAGE_MIME_TYPES)[number];
+export type AttachmentDocumentMimeType = (typeof ATTACHMENT_DOCUMENT_MIME_TYPES)[number];
+export type AttachmentMimeType = (typeof ATTACHMENT_MIME_TYPES)[number];
+
+export const attachmentSummarySchema = z.object({
+  filename: z.string().max(255).optional(),
+  mimeType: z.string().min(1).max(128),
+  size: z.number().int().nonnegative().optional(),
+});
+
+export type AttachmentSummary = z.infer<typeof attachmentSummarySchema>;
+
 export const AGENT_PRESETS_PATH = '/api/agent-presets';
 export const PROVIDERS_PATH = '/api/providers';
 export const AUTH_PATH = '/api/auth';
@@ -85,6 +113,10 @@ export const productRoutes = {
   acknowledgeConversation: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/read` },
   createConversation: { method: 'POST', path: CONVERSATION_PATH },
   readConversation: { method: 'GET', path: `${CONVERSATION_PATH}/:id` },
+  readAttachment: {
+    method: 'GET',
+    path: `${CONVERSATION_PATH}/:id/attachments/:attachmentId`,
+  },
   sendMessage: { method: 'POST', path: `${CONVERSATION_PATH}/:id` },
   abortConversation: { method: 'POST', path: `${CONVERSATION_PATH}/:id/abort` },
   setRunSettings: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/run-settings` },
@@ -171,6 +203,7 @@ export const trajectoryRecordSchema = z.discriminatedUnion('kind', [
     id: z.string(),
     kind: z.literal('user'),
     text: z.string(),
+    attachments: z.array(attachmentSummarySchema).optional(),
     timestamp: z.string().optional(),
   }),
   z.object({

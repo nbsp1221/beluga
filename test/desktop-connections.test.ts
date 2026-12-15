@@ -43,6 +43,16 @@ function desktopFixture({ onTestFinished }: TestContext) {
         headers: { 'Content-Type': 'text/event-stream' },
       });
     }
+    if (url.pathname === `${conversation}/attachments/att-png`) {
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }
+    if (url.pathname === `${conversation}/attachments/att-svg`) {
+      return new Response('<svg/>', {
+        headers: { 'Content-Type': 'image/svg+xml' },
+      });
+    }
     if (init.method === 'POST') {
       return Response.json(
         { streamUrl: 'https://wrong.example/api/conversations/other', submissionId: 'submission' },
@@ -163,6 +173,32 @@ test('rejects unsupported Host responses and routes at the desktop boundary', as
   expect(unsupported.headers.get('clear-site-data')).toBeNull();
   expect(unsupported.headers.get('x-content-type-options')).toBe('nosniff');
   expect((await request('/' + first + '/api/auth/session')).status).toBe(404);
+});
+
+test('forwards allowed binary attachments and large message payloads while rejecting unsafe MIME types', async (context) => {
+  const request = desktopFixture(context);
+  const first = await readConnectionId(
+    await request('', 'POST', { address: http, code: 'fixture' }),
+  );
+
+  const image = await request('/' + first + conversation + '/attachments/att-png');
+  expect(image.status).toBe(200);
+  expect(image.headers.get('content-type')).toBe('image/png');
+  expect(image.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(image.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+  expect(new Uint8Array(await image.arrayBuffer())).toEqual(
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  );
+
+  const svg = await request('/' + first + conversation + '/attachments/att-svg');
+  expect(svg.status).toBe(502);
+
+  // Message payloads over 256 KiB are allowed on sendMessage (32 MiB limit).
+  const largeMessage = await request('/' + first + conversation, 'POST', {
+    kind: 'user',
+    body: 'a'.repeat(300 * 1024),
+  });
+  expect(largeMessage.status).toBe(202);
 });
 
 test('requires local desktop authentication and a same-origin mutation', async () => {
