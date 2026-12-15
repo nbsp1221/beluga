@@ -487,7 +487,7 @@ function createSubmissionClient({
 } {
   const pendingDeliveries = new Map<
     string,
-    { fingerprint: string; key: string; attachmentIds: readonly string[] }
+    { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
   const activeFirstSends = new Map<string, Set<symbol>>();
 
@@ -622,8 +622,8 @@ function createSubmissionClient({
           await saveDraftSession(id, session, lockToken);
         }
       } catch (error) {
-        if (pendingDeliveries.get(id) === delivery) {
-          if (replaced) {
+        if (!reused && pendingDeliveries.get(id) === delivery) {
+          if (replaced && !replaced.accepted) {
             pendingDeliveries.set(id, replaced);
           } else {
             pendingDeliveries.delete(id);
@@ -646,13 +646,18 @@ function createSubmissionClient({
           signal,
         });
       } catch (error) {
-        if (isDefinitiveSubmissionRejection(error) && pendingDeliveries.get(id) === delivery) {
+        if (
+          !reused &&
+          isDefinitiveSubmissionRejection(error) &&
+          pendingDeliveries.get(id) === delivery
+        ) {
           pendingDeliveries.delete(id);
         }
         releaseFirstSend(id, lockToken);
         throw formatSubmissionError(error);
       }
 
+      delivery.accepted = true;
       if (lockToken) {
         activeFirstSends.delete(id);
       }

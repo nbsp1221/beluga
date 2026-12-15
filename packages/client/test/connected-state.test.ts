@@ -1435,6 +1435,10 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
     client.send('conv-removed', { mode: 'Standard mode', attachments: [] }),
   ).rejects.toThrow(/Newer dropped/i);
 
+  let receiptUpdates = 0;
+  const unsubReceipt = client.subscribe(() => {
+    receiptUpdates += 1;
+  });
   delayedPdfReceipt.resolve(
     Response.json(
       {
@@ -1445,7 +1449,8 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
       { status: 202 },
     ),
   );
-  await vi.waitFor(() => expect(postCalls).toBe(4));
+  await vi.waitFor(() => expect(receiptUpdates).toBeGreaterThan(0));
+  unsubReceipt();
 
   const retrySecond = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
   await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
