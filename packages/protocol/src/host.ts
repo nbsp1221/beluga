@@ -59,6 +59,9 @@ export const AGENT_PRESETS_PATH = '/api/agent-presets';
 export const PROVIDERS_PATH = '/api/providers';
 export const AUTH_PATH = '/api/auth';
 export const DESKTOP_CONNECTIONS_PATH = '/api/desktop/connections';
+export const DESKTOP_SSH_HOSTS_PATH = `${DESKTOP_CONNECTIONS_PATH}/ssh-hosts`;
+export const DESKTOP_SSH_BOOTSTRAP_PATH = `${DESKTOP_CONNECTIONS_PATH}/ssh/bootstrap`;
+export const DEFAULT_REMOTE_PORT = 8917;
 export const WORKSPACES_PATH = '/api/workspaces';
 export const WORKSPACE_FOLDERS_PATH = `${WORKSPACES_PATH}/folders`;
 export const AGENT_SKILLS_PATH = '/api/agent-skills';
@@ -488,7 +491,85 @@ export const hostStatusSchema = z.object({
   status: z.literal('ready'),
 });
 
+export const sshHostEntrySchema = z.object({
+  alias: z.string().min(1),
+  hostname: z.string().optional(),
+  user: z.string().optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+});
+
+export const sshHostsResponseSchema = z.object({
+  hosts: z.array(sshHostEntrySchema),
+  sshAvailable: z.boolean(),
+  configPath: z.string().optional(),
+});
+
+export const desktopConnectionSummarySchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['url', 'ssh']),
+  label: z.string().min(1),
+  address: z.string().min(1),
+  identity: z.string().min(1),
+  remotePort: z.number().int().min(1).max(65535).optional(),
+  status: z.enum(['connected', 'disconnected']),
+  disconnectReason: z.string().optional(),
+  remoteVersion: z.string().optional(),
+  lingerEnabled: z.boolean().optional(),
+});
+
+export const desktopConnectionsListSchema = z.object({
+  address: z.string(),
+  connections: z.array(desktopConnectionSummarySchema),
+});
+
+export const sshBootstrapStageSchema = z.enum([
+  'connecting',
+  'probing',
+  'installing',
+  'starting',
+  'authenticating',
+  'tunneling',
+]);
+
+export const desktopConnectionStreamEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('stage'),
+    stage: sshBootstrapStageSchema,
+    message: z.string(),
+  }),
+  z.object({
+    type: z.literal('consent'),
+    host: z.string(),
+    nodeVersion: z.string(),
+    installDir: z.string(),
+    packageSpec: z.string(),
+    message: z.string(),
+  }),
+  z.object({
+    type: z.literal('ready'),
+    bootstrapId: z.string(),
+    remoteVersion: z.string().optional(),
+    lingerEnabled: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('connected'),
+    connection: desktopConnectionSummarySchema,
+  }),
+  z.object({
+    type: z.literal('error'),
+    status: z.number().int().min(400).max(599),
+    message: z.string(),
+    details: z.string().optional(),
+  }),
+]);
+
 export type HostStatus = z.infer<typeof hostStatusSchema>;
+export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
+export type SshHostsResponse = z.infer<typeof sshHostsResponseSchema>;
+export type DesktopConnectionSummary = z.infer<typeof desktopConnectionSummarySchema>;
+export type DesktopConnectionsList = z.infer<typeof desktopConnectionsListSchema>;
+export type SshBootstrapStage = z.infer<typeof sshBootstrapStageSchema>;
+export type DesktopConnectionStreamEvent = z.infer<typeof desktopConnectionStreamEventSchema>;
 export type WorkspaceFolders = z.infer<typeof workspaceFoldersSchema>;
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
 export type AgentPresetId = z.infer<typeof agentPresetIdSchema>;

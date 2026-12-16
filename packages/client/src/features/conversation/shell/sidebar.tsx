@@ -1,4 +1,5 @@
 import type { ConversationActivity } from '@workspace/protocol/host';
+import { Slot, type ViewRegistry } from '@workspace/runtime/react';
 import { BelugaMark } from '@workspace/ui/components/beluga-mark';
 import { Button } from '@workspace/ui/components/button';
 import {
@@ -43,9 +44,11 @@ const listRowSpacing = 'gap-2 px-2';
 export function ConversationSidebar({
   client,
   workspaceClient,
+  views,
 }: {
   client: ConversationClient;
   workspaceClient: WorkspaceClient;
+  views?: ViewRegistry;
 }) {
   const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
   const activity = useSyncExternalStore(
@@ -148,23 +151,8 @@ export function ConversationSidebar({
   return (
     <Dialog open={adding} onOpenChange={setAdding}>
       <div className="flex h-full min-h-0 flex-col gap-2 p-2">
-        <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 ps-2">
-          {mobile ? (
-            <h1 className="truncate text-base font-semibold">Chats</h1>
-          ) : (
-            <div className="flex min-w-0 items-center gap-2 text-base font-semibold">
-              <span className="grid size-5 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
-                <BelugaMark className="size-4 text-current" />
-              </span>
-              <span className="truncate">Beluga</span>
-            </div>
-          )}
-          {drawer && !mobile && (
-            <ShellButton data-sidebar-toggle label="Close sidebar" onClick={toggleSidebar}>
-              <PanelLeft />
-            </ShellButton>
-          )}
-        </div>
+        <SidebarHeader mobile={mobile} drawer={drawer} toggleSidebar={toggleSidebar} />
+        {views && <Slot views={views} name="conversation-sidebar-header" />}
         {workspaces.length ? (
           <>
             <Button
@@ -350,6 +338,36 @@ export function ConversationSidebar({
         />
       </div>
     </Dialog>
+  );
+}
+
+function SidebarHeader({
+  mobile,
+  drawer,
+  toggleSidebar,
+}: {
+  mobile: boolean;
+  drawer: boolean;
+  toggleSidebar: () => void;
+}) {
+  return (
+    <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 ps-2">
+      {mobile ? (
+        <h1 className="truncate text-base font-semibold">Chats</h1>
+      ) : (
+        <div className="flex min-w-0 items-center gap-2 text-base font-semibold">
+          <span className="grid size-5 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
+            <BelugaMark className="size-4 text-current" />
+          </span>
+          <span className="truncate">Beluga</span>
+        </div>
+      )}
+      {drawer && !mobile && (
+        <ShellButton data-sidebar-toggle label="Close sidebar" onClick={toggleSidebar}>
+          <PanelLeft />
+        </ShellButton>
+      )}
+    </div>
   );
 }
 

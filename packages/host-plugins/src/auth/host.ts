@@ -6,16 +6,64 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { parse } from 'hono/utils/cookie';
-import { type AccessCodeVerifier, verifyAccessCode } from './access-code.js';
+import {
+  type AccessCodeVerifier,
+  issueAccessCode,
+  readAccessCodeVerifier,
+  verifyAccessCode,
+} from './access-code.js';
 import { acceptsSiteRequest } from './services.js';
 
-export { issueAccessCode, readAccessCodeVerifier } from './access-code.js';
+export { issueAccessCode, readAccessCodeVerifier };
 export { createDesktopAuth, desktopSessionCookie } from './desktop.js';
 
 const COOKIE = 'beluga_session';
 const sessionLifetimeSeconds = 24 * 60 * 60;
 const loginWindowMs = 60_000;
 const maxLoginAttempts = 10;
+const authSessionsTableSql =
+  'CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, revision TEXT NOT NULL) STRICT';
+
+function parseAuthOrigin(value: string) {
+  const origin = new URL(value);
+  const secure = origin.protocol === 'https:';
+  if (value !== origin.origin || (!secure && origin.protocol !== 'http:')) {
+    throw new Error('Use an HTTP or HTTPS origin for Beluga, without a path.');
+  }
+  return { origin, secure };
+}
+
+function hashSessionToken(origin: string, id: string) {
+  return createHash('sha256').update(origin).update('\0').update(id).digest('hex');
+}
+
+export async function issueAccessCodeSession(options: {
+  origin: string;
+  databasePath: string;
+  verifierPath: string;
+}) {
+  const { origin } = parseAuthOrigin(options.origin);
+  const verifier = await readAccessCodeVerifier(options.verifierPath);
+  const db = new DatabaseSync(options.databasePath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.exec(authSessionsTableSql);
+    const issuedAt = Date.now();
+    db.prepare('DELETE FROM auth_sessions WHERE expires <= ? OR revision <> ?').run(
+      issuedAt,
+      verifier.digest,
+    );
+    const token = crypto.randomUUID();
+    db.prepare('INSERT INTO auth_sessions (token_hash, expires, revision) VALUES (?, ?, ?)').run(
+      hashSessionToken(origin.origin, token),
+      issuedAt + sessionLifetimeSeconds * 1000,
+      verifier.digest,
+    );
+    return { token, maxAge: sessionLifetimeSeconds };
+  } finally {
+    db.close();
+  }
+}
 
 export interface AccessCodeOptions {
   origin: string;
@@ -24,11 +72,7 @@ export interface AccessCodeOptions {
 }
 
 export function createAccessCodeAuth(options: AccessCodeOptions): Plugin {
-  const origin = new URL(options.origin);
-  const secure = origin.protocol === 'https:';
-  if (options.origin !== origin.origin || (!secure && origin.protocol !== 'http:')) {
-    throw new Error('Use an HTTP or HTTPS origin for Beluga, without a path.');
-  }
+  const { origin, secure } = parseAuthOrigin(options.origin);
 
   return {
     id: 'auth-access-code',
@@ -36,9 +80,8 @@ export function createAccessCodeAuth(options: AccessCodeOptions): Plugin {
     setup(context) {
       const db = new DatabaseSync(options.databasePath);
       context.onDispose(() => db.close());
-      db.exec(
-        'CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, revision TEXT NOT NULL) STRICT',
-      );
+      db.exec('PRAGMA busy_timeout = 5000');
+      db.exec(authSessionsTableSql);
       const activeSession = db.prepare(
         'SELECT 1 FROM auth_sessions WHERE token_hash = ? AND revision = ? AND expires > ?',
       );
@@ -53,8 +96,7 @@ export function createAccessCodeAuth(options: AccessCodeOptions): Plugin {
         'DELETE FROM auth_sessions WHERE expires <= ? OR revision <> ?',
       );
 
-      const tokenHash = (id: string) =>
-        createHash('sha256').update(origin.origin).update('\0').update(id).digest('hex');
+      const tokenHash = (id: string) => hashSessionToken(origin.origin, id);
 
       let loginAttempts = 0;
       let loginWindowEndsAt = 0;

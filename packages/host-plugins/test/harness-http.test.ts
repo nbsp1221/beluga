@@ -63,3 +63,14 @@ test('persists the selected model and effort for a conversation', async (context
   );
   expect(reopened.sessions.find(({ id }) => id === plain.id)?.runSettings).toEqual(nextRunSettings);
 });
+
+test('returns a JSON activity snapshot when Accept requests application/json', async (context) => {
+  const { fetch, login } = await setupHarness(context);
+  await login();
+  const response = await fetch(origin + '/api/conversations/activity', {
+    headers: { Accept: 'application/json' },
+  });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('content-type')).toContain('application/json');
+  expect(await response.json()).toEqual({});
+});

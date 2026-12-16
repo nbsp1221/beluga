@@ -69,6 +69,7 @@ export function Composer({
   blocked,
   workspacePicker,
   accessModes,
+  hostLabel,
   models,
   defaultModel,
   onModeChange,
@@ -83,6 +84,7 @@ export function Composer({
     onOpen(this: void): void;
   };
   accessModes: readonly AccessModeId[];
+  hostLabel?: string;
   models?: readonly ModelOption[];
   defaultModel?: string | null;
   onModeChange(this: void, mode: string): void;
@@ -127,6 +129,7 @@ export function Composer({
           : 'read-only'
       }
       options={accessModes}
+      hostLabel={hostLabel}
       disabled={accessSaving || Boolean(session.savingDraft)}
       onChange={changeAccessMode}
     />

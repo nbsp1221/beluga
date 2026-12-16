@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-08
+last_reviewed: 2026-12-15
 ---
 
 # 현재 아키텍처
@@ -59,11 +59,11 @@ sidebar는 component와 description을 함께 등록하며 제목은 목적지 l
 
 ## Windows 데스크톱 수명
 
-데스크톱은 Tauri 2와 WebView2로 창과 트레이를 관리한다. 설치본에는 공식 Node 24, Host의 운영 의존성, 웹 자산이 함께 들어간다. [Host 시작 경로](../apps/desktop/host/desktop.ts)는 임의의 루프백 포트를 받아 공통 Host를 초기화하고, 준비 신호와 로컬 세션을 전용 파이프로 돌려준다. [데스크톱 인증 플러그인](../packages/host-plugins/src/auth/desktop.ts)은 해당 Host 프로세스가 발급한 세션과 정확한 요청 Origin을 검사한다. 네이티브 셸이 WebView에 HttpOnly 세션 쿠키를 넣으며 제품 화면에는 Tauri 명령 권한을 주지 않는다.
+데스크톱은 Tauri 2와 WebView2로 창과 트레이를 관리한다. 설치본에는 공식 Node 24, Host의 운영 의존성([패키징 스크립트](../apps/desktop/scripts/prepare-windows.mjs)에서 Host 진입점 `main.js`와 `web_fetch`용 `extract-worker.js`·`extract-html.js`를 Vite/Rolldown `minify: false` 표준 코드 스플리팅으로 번들링해 지연 로드 공급자 SDK를 별도 청크로 분리하고, `@earendil-works/pi-coding-agent`도 별도 단일 지연 ESM 파일로 번들링해 첫 도구 실행 시 수백 개 낱개 파일 스캔을 없애며, 이미 번들된 `node_modules` 코드는 제거하되 외부 WASM 패키지와 모든 라이선스·고지 파일은 보존), 웹 자산이 함께 들어간다. 앱 시작 시 네이티브 셸은 [Host 시작 경로](../apps/desktop/host/desktop.ts) 스레드를 먼저 띄우고, 동시에 숨김 상태(`visible: false`)·OS 테마 배경색(`#ffffff`/`#0a0a0a`)의 `about:blank` 메인 창을 병렬 초기화해 창 크기·위치·최대화 상태(`tauri-plugin-window-state`, `VISIBLE` 플래그·오류 대화상자 제외)를 조용히 복원한다. Host가 임의의 루프백 포트에서 준비 신호와 로컬 세션을 전용 파이프로 돌려주면, 네이티브 셸이 탐색 허용 origin을 갱신하고 WebView2에 HttpOnly 세션 쿠키를 넣은 뒤 로컬 Host 주소로 바로 이동하며 창을 표시한다. 데스크톱 웹 응답([web.ts](../packages/host-server/src/web.ts))은 주요 JS 청크의 `<link rel="modulepreload">`를 주입하고, 클라이언트는 불필요한 인증 방문 왕복을 생략하며 입력·선택·커스텀 컨텍스트 메뉴 외의 기본 브라우저 우클릭 메뉴를 억제한다. 네이티브 셸은 `on_document_title_changed`로 OS 타이틀바 제목을 `document.title`과 동기화하고, 외부 `http`/`https` 링크는 웹 화면에 Tauri JS 권한(`capabilities: []`)을 열지 않은 채 Rust 측 `tauri-plugin-opener`로 기본 브라우저에서 연다. [데스크톱 인증 플러그인](../packages/host-plugins/src/auth/desktop.ts)은 해당 Host 프로세스가 발급한 세션과 정확한 요청 Origin을 검사한다.
 
-창을 닫으면 화면과 Host를 트레이에 유지한다. 트레이의 **Exit**는 새 요청을 막고 이미 들어온 변경 요청을 정리한 뒤 Flue의 실행 취소를 기록한다. Windows Job Object가 앱이 시작한 Node와 그 자식 프로세스의 수명을 제한한다. 강제 종료로 취소를 기록하지 못한 경우 Flue의 기존 복구 규칙이 적용된다. 독립 실행 Host는 이 수명에 포함되지 않는다.
+창을 닫으면 창 위치를 저장한 뒤 화면과 Host를 트레이에 유지한다. 트레이의 **Exit**는 창 상태를 저장하고 모든 창과 트레이 아이콘을 즉시 숨긴 뒤 백그라운드에서 새 요청 차단·진행 중 변경 정리·Flue 실행 취소 기록·SSH 터널 종료를 수행한다. Windows Job Object가 앱이 시작한 Node와 그 자식 프로세스의 수명을 제한한다. 강제 종료로 취소를 기록하지 못한 경우 Flue의 기존 복구 규칙이 적용된다. 독립 실행 Host는 이 수명에 포함되지 않는다.
 
-기존 React **Settings → Connections**에서 HTTP 또는 HTTPS Host를 선택한다. 화면과 설정은 하나의 로컬 WebView2에 남고, [데스크톱 Host의 연결 어댑터](../apps/desktop/host/desktop-connections.ts)가 선택된 Host의 제품 API와 Flue 스트림, 허용된 바이너리 첨부 다운로드(`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`)에 요청을 전달한다. 각 연결의 요청 경로와 인증 값은 해당 Host에만 연결된다. WebView2의 HttpOnly 쿠키에는 원격 세션 값만 저장한다. 만료와 재접속 갱신은 원격 Host의 기존 인증 정책을 따른다. 앱에서 로컬로 돌아오거나 종료해도 원격 Host의 작업은 계속된다.
+기존 React **Settings → Connections**에서 HTTP/HTTPS Host 또는 OpenSSH 원격 호스트를 연결한다. 화면과 설정은 하나의 로컬 WebView2에 남고, [데스크톱 Host의 연결 어댑터](../apps/desktop/host/desktop-connections.ts)가 여러 원격 Host를 ID별로 동시 유지하며 제품 API·Flue 스트림·허용된 바이너리 첨부 다운로드(`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`)를 전달한다. 각 연결의 요청 경로·`transportOrigin`/`remoteOrigin`·인증 값은 해당 Host에만 결합된다. SSH 연결은 `~/.ssh/config`의 구체 호스트 별칭(`Include` 포함, 와일드카드 제외)을 읽기 전용으로 탐색하고, 시스템 OpenSSH(`shell: false`, `--` 종결자, 호스트 키 검증 유지)로 원격 POSIX `sh -s` 부트스트랩(`PATH`·`mise`·`nvm`·`fnm`·`volta`의 Node 24+ 탐색, 미설치 시 사용자 동의 후 `~/.local/share/beluga/cli` 격리 설치, 실행 중 서버 재시작 금지, `beluga.service`의 `BELUGA_BIND`·`BELUGA_ORIGIN` 반영, `beluga auth ssh-session` 무복사 24시간 세션 발급)과 로컬 루프백 포트 포워딩(`-N -T -L`)을 수행한다. WebView2의 HttpOnly 쿠키에는 `Server URL` 원격 세션 값만 저장한다. [데스크톱 제품 조립](../apps/web/src/desktop-product.tsx)은 로컬과 여러 원격 런타임을 동시에 보관해 0ms 전환·백그라운드 활동 관찰·단절 시 제자리 재연결(`POST /:id/reconnect`)을 지원한다. 앱에서 로컬로 돌아오거나 연결을 해제·종료해도 원격 Host의 작업은 계속된다.
 
 ## 플러그인과 등록 수명
 
@@ -140,7 +140,7 @@ Trajectory는 모델 단계 시작과 입력 확정을 구분한다. Flue의 `tu
 
 [glob](../packages/host-plugins/src/filesystem/glob.ts), [grep](../packages/host-plugins/src/filesystem/grep.ts), [write](../packages/host-plugins/src/filesystem/write.ts), [edit](../packages/host-plugins/src/filesystem/edit.ts), [셸](../packages/host-plugins/src/process/shell.ts)의 일반 함수 계약은 Pi와 Flue를 참조하지 않는다. 일반 호출과 모델 등록은 각각 `pi/`의 같은 이름을 가진 구현을 사용한다. 검색과 파일 변경은 Pi의 공개 구현과 텍스트 결과·오류 동작을 따른다. 직접 호출에는 에이전트 세션 권한이 자동 적용되지 않는다. 경계 검사는 일반 계약이나 Host 권한에서 Pi·Flue로 역방향 의존성이 생기는 것을 막는다.
 
-[연결 모드 Host](../packages/host-server/src/app.ts)는 요청을 받기 전에 [Pi 연결부](../packages/host-plugins/src/pi/tool.ts)로 Pi의 공개 모듈을 불러온다. 도구를 구성할 때는 Node가 프로세스에 이미 로드한 모듈을 재사용한다. Flue는 모델 요청 전 도구 설명과 스키마를 동기로 등록하며, 중단된 작업을 복구할 때도 같은 경로를 사용한다. Pi를 갱신할 때는 새 프로세스에서 Host 시작과 첫 도구 호출을 확인한다.
+[Pi 연결부](../packages/host-plugins/src/pi/tool.ts)는 첫 도구 등록 시(데스크톱 Host는 준비 신호를 보낸 직후 `setImmediate` 백그라운드 예열로) Pi의 공개 모듈을 동기로 불러오고, 이후 도구를 구성할 때는 Node가 프로세스에 이미 로드한 모듈을 재사용한다. Flue는 모델 요청 전 도구 설명과 스키마를 동기로 등록하며, 중단된 작업을 복구할 때도 같은 경로를 사용한다. Pi를 갱신할 때는 새 프로세스에서 Host 시작과 첫 도구 호출을 확인한다.
 
 Workspace write와 Full access의 직접 파일 변경은 [Host 파일 접근 정책](../packages/host-plugins/src/workspace/file-mutations/operations.ts)을 거친다. Pi가 경로를 해석한 뒤 Host가 실제 파일·폴더 작업에서 워크스페이스 경계, 링크, 세션 권한을 검사한다. 그 범위 안에서 Pi `write`는 폴더를 만들고 파일을 덮어쓸 수 있으며, Pi `edit`는 정확한 치환을 적용한다. 파일 시스템을 동시에 변경하는 다른 프로세스까지 OS 수준으로 격리하는 정책은 아니다.
 

@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import {
   createAccessCodeAuth,
   issueAccessCode,
+  issueAccessCodeSession,
   readAccessCodeVerifier,
 } from '@workspace/host-plugins/auth/host';
 import { openModelProviders } from '@workspace/host-plugins/model-providers';
@@ -29,6 +30,19 @@ function defaultDataHome(env: NodeJS.ProcessEnv) {
 export async function initializeAccessCode(dataDir: string, rotate: boolean) {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   return issueAccessCode(join(dataDir, 'access-code.json'), rotate);
+}
+
+export async function mintSshSession(dataDir: string, origin: string) {
+  return issueAccessCodeSession({
+    origin,
+    databasePath: join(dataDir, 'auth.sqlite'),
+    verifierPath: join(dataDir, 'access-code.json'),
+  }).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      throw new Error('Initialize Beluga access with auth init in the same data directory.');
+    }
+    throw error;
+  });
 }
 
 export async function accessCodeHostOptions(dataDir: string, webDir: string, origin: string) {

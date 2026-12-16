@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-08
+last_reviewed: 2026-12-15
 ---
 
 # Host a Beluga server
@@ -50,7 +50,7 @@ The desktop app requires Microsoft Edge WebView2 Runtime. Use the optional insta
 
 The portable app stores local Host data at `%LOCALAPPDATA%\io.github.nbsp1221.beluga\host`. Replacing the extracted folder keeps that data. Exit the app before replacing its files.
 
-To use a server, open **Settings → Connections**, enter the server's HTTP or HTTPS address and sign in with its access code. Use plain HTTP on a trusted private network because it carries access codes and session data without application-layer encryption. Select **This computer → Open** to return to the local Host. Closing the app leaves work on a remote Host running.
+To use a remote server, open **Settings → Connections**. Under the **SSH** tab, select a host discovered from `~/.ssh/config` (or enter `alias` / `user@host` and remote Beluga port, default `8917`) and click **Connect**. Beluga delegates authentication, `ProxyJump`, and host-key verification to your system OpenSSH client, probes Node.js 24+ and `beluga` on the remote host without restarting an already running Host, asks for confirmation before installing `@retn0/beluga@preview` into `~/.local/share/beluga/cli` if missing, mints a 24-hour session over SSH via `beluga auth ssh-session`, and opens a loopback-only `-L` tunnel. Under the **Server URL** tab, you can still connect directly by HTTP or HTTPS address and access code (use plain HTTP only on a trusted private network). Multiple remote hosts can stay connected at the same time; switch between **This computer** and connected hosts from the sidebar Host switcher or **Settings → Connections**. Disconnecting or closing the app leaves work on remote Hosts running.
 
 ## Docker
 

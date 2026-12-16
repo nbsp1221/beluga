@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { initializeAccessCode, resolveDataDir, startServer } from '@workspace/host-server';
+import {
+  initializeAccessCode,
+  mintSshSession,
+  resolveDataDir,
+  startServer,
+} from '@workspace/host-server';
 import { Command, Option } from 'commander';
 import { installService, notifyServiceReady } from './service.js';
 
@@ -63,6 +68,28 @@ for (const command of ['init', 'rotate'] as const) {
       console.log(`Beluga access code: ${code}`);
     });
 }
+auth
+  .command('ssh-session')
+  .description('Mint a 24-hour Host session for an authenticated SSH client.')
+  .option('--origin <url>', 'browser address (default: local URL)')
+  .option('--port <number>', 'Host port when --origin is omitted (default: 8917)')
+  .option('--data-dir <directory>', 'Host data directory')
+  .action(
+    async ({ origin, port, dataDir }: { origin?: string; port?: string; dataDir?: string }) => {
+      const resolvedPort = Number(port ?? 8917);
+      if (
+        !origin &&
+        (!Number.isInteger(resolvedPort) || resolvedPort < 1 || resolvedPort > 65535)
+      ) {
+        throw new Error('Use a port between 1 and 65535.');
+      }
+      const session = await mintSshSession(
+        resolveDataDir(dataDir),
+        origin || `http://127.0.0.1:${resolvedPort}`,
+      );
+      console.log(JSON.stringify(session));
+    },
+  );
 
 program
   .command('service')

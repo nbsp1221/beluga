@@ -1,16 +1,23 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 
 const hashedAsset = /^\/assets\/[^/]+-[\w-]{8}\.[a-z\d]+$/i;
+const desktopPreloadAsset = /^(?:desktop-product|product|connected)-[\w-]{8}\.js$/i;
 
 export async function createWeb(directory: string, desktop = false) {
   const root = resolve(directory);
+  const preloadTags = desktop
+    ? (await readdir(resolve(root, 'assets')).catch(() => []))
+        .filter((name) => desktopPreloadAsset.test(name))
+        .map((name) => `<link rel="modulepreload" crossorigin href="/assets/${name}">`)
+        .join('')
+    : '';
   const index = (await readFile(resolve(root, 'index.html'), 'utf8')).replace(
     '</head>',
-    `<meta name="beluga-mode" content="connected">${desktop ? '<meta name="beluga-desktop">' : ''}</head>`,
+    `<meta name="beluga-mode" content="connected">${desktop ? `<meta name="beluga-desktop">${preloadTags}` : ''}</head>`,
   );
 
   const app = new Hono();

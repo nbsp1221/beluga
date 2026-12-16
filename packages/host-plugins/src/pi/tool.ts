@@ -4,11 +4,12 @@ import type * as Pi from '@earendil-works/pi-coding-agent';
 import type { Static, TSchema } from 'typebox';
 import { Check } from 'typebox/value';
 
-const piEntry = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'));
+let piEntry: string | undefined;
 const requirePi: (entry: string) => typeof Pi = createRequire(import.meta.url);
 
 export function loadPi() {
   // Flue renders tools synchronously, and Pi exposes its entry through the import condition.
+  piEntry ??= fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'));
   return requirePi(piEntry);
 }
 

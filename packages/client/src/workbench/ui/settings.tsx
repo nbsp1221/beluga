@@ -1,7 +1,6 @@
 import { Button } from '@workspace/ui/components/button';
 import {
   Dialog,
-  DialogClose,
   DialogContent,
   DialogDescription,
   DialogTitle,
@@ -26,9 +25,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@workspace/ui/components/select';
-import { ShellButton } from '@workspace/ui/components/shell-button';
 import { useTheme } from '@workspace/ui/components/theme-provider';
-import { Settings as SettingsIcon, X } from 'lucide-react';
+import { Settings as SettingsIcon } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import type { SettingsSection } from '../destinations.js';
 import { PlannedSetting } from '../../settings/planned-setting.js';
@@ -78,6 +76,7 @@ function GeneralSettings() {
           />
         </FieldGroup>
       </FieldSet>
+
       <FieldSet>
         <FieldLegend>Conversations</FieldLegend>
         <FieldGroup>
@@ -102,6 +101,7 @@ function GeneralSettings() {
           />
         </FieldGroup>
       </FieldSet>
+
       <FieldSet>
         <FieldLegend>Agent defaults</FieldLegend>
         <FieldGroup>
@@ -111,6 +111,7 @@ function GeneralSettings() {
           />
         </FieldGroup>
       </FieldSet>
+
       <FieldSet>
         <FieldLegend>Keyboard</FieldLegend>
         <FieldGroup>
@@ -118,7 +119,8 @@ function GeneralSettings() {
             <FieldContent>
               <FieldTitle>Keyboard shortcuts</FieldTitle>
               <FieldDescription>
-                View and customize shortcuts for common actions. Not available yet.
+                Open Settings anytime with Ctrl+, (Cmd+, on macOS). Custom shortcuts are not
+                available yet.
               </FieldDescription>
             </FieldContent>
             <Button variant="outline" disabled className="touch-target">
@@ -135,18 +137,32 @@ export function Settings({
   sections,
   mobile,
   triggerClassName,
+  open,
+  onOpenChange,
+  requestedSection,
 }: {
   sections: readonly SettingsSection[];
   mobile: boolean;
   triggerClassName?: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  requestedSection?: { id: number; section: string };
 }) {
   const [sectionHistory, setSectionHistory] = useState(['general']);
+  const [handledRequestId, setHandledRequestId] = useState<number | undefined>(undefined);
+  if (requestedSection && requestedSection.id !== handledRequestId) {
+    setHandledRequestId(requestedSection.id);
+    if (sectionHistory.at(-1) !== requestedSection.section) {
+      setSectionHistory([requestedSection.section]);
+    }
+  }
   const headingId = useId();
   const generalButtonRef = useRef<HTMLButtonElement>(null);
   const general: SettingsSection = {
     id: 'general',
     label: 'General',
     icon: SettingsIcon,
+    description: 'Appearance, conversation defaults, and keyboard shortcuts.',
     component: GeneralSettings,
   };
   const entries = [general, ...sections];
@@ -158,10 +174,12 @@ export function Settings({
 
   return (
     <Dialog
-      onOpenChange={(open) => {
-        if (open) {
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen && !open) {
           setSectionHistory(['general']);
         }
+        onOpenChange?.(nextOpen);
       }}
     >
       <DialogTrigger
@@ -179,65 +197,71 @@ export function Settings({
       </DialogTrigger>
       <DialogContent
         initialFocus={generalButtonRef}
-        showCloseButton={false}
-        className="flex flex-col gap-0 overflow-hidden p-0 max-md:inset-0 max-md:h-dvh max-md:max-w-none max-md:translate-none max-md:rounded-none md:h-[min(800px,calc(100dvh-2rem))] md:max-w-[min(800px,calc(100%-2rem))]"
+        className="flex flex-col gap-0 overflow-hidden p-0 max-md:inset-0 max-md:h-dvh max-md:max-w-none max-md:translate-none max-md:rounded-none md:h-[min(640px,calc(100dvh-3rem))] md:max-w-[min(820px,calc(100%-2rem))] md:flex-row"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-2">
-          <DialogTitle>Settings</DialogTitle>
-          <DialogDescription className="sr-only">
-            Manage Beluga preferences and features.
-          </DialogDescription>
-          <DialogClose render={<ShellButton size="icon" label="Close settings" />}>
-            <X />
-          </DialogClose>
-        </div>
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
+        <DialogDescription className="sr-only">
+          Manage Beluga preferences and features.
+        </DialogDescription>
+
+        <div className="flex shrink-0 flex-col border-b md:w-52 md:border-r md:border-b-0">
+          <div className="px-4 pt-4 pr-12 pb-2 md:px-4 md:pt-5 md:pr-4 md:pb-3">
+            <DialogTitle>Settings</DialogTitle>
+          </div>
           <nav
             aria-label="Settings sections"
-            className="flex shrink-0 gap-1 overflow-x-auto border-b px-3 py-2 md:w-48 md:flex-col md:overflow-y-auto md:border-b-0 md:py-6"
+            className="flex gap-1 overflow-x-auto px-3 pb-2.5 md:flex-1 md:flex-col md:overflow-y-auto md:px-3 md:pb-4"
           >
-            {entries.map(({ id, label, icon: Icon }) => (
-              <Button
-                key={id}
-                ref={id === 'general' ? generalButtonRef : undefined}
-                variant={id === active.id ? 'secondary' : 'ghost'}
-                size="lg"
-                aria-current={id === active.id ? true : undefined}
-                className="touch-target shrink-0 justify-start"
-                onFocus={(event) =>
-                  event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-                }
-                onClick={() => {
-                  if (id !== active.id) {
-                    setSectionHistory((current) => [...current.filter((item) => item !== id), id]);
+            {entries.map(({ id, label, icon: Icon }) => {
+              const selected = id === active.id;
+              return (
+                <Button
+                  key={id}
+                  ref={id === 'general' ? generalButtonRef : undefined}
+                  variant={selected ? 'secondary' : 'ghost'}
+                  size="default"
+                  aria-current={selected ? true : undefined}
+                  className="touch-target shrink-0 justify-start"
+                  onFocus={(event) =>
+                    event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
                   }
-                }}
-              >
-                <Icon data-icon="inline-start" aria-hidden />
-                {label}
-              </Button>
-            ))}
-          </nav>
-          <div className="min-h-0 min-w-0 flex-1 scrollbar-gutter-stable overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:p-6">
-            {mountedSections.map((entry) => (
-              <div key={entry.id} hidden={entry.id !== active.id}>
-                <section
-                  aria-labelledby={headingId + entry.id}
-                  className="flex min-w-0 flex-col gap-5"
+                  onClick={() => {
+                    if (id !== active.id) {
+                      setSectionHistory((current) => [
+                        ...current.filter((item) => item !== id),
+                        id,
+                      ]);
+                    }
+                  }}
                 >
-                  <div className="flex flex-col gap-1">
-                    <h2 id={headingId + entry.id} className="text-base font-semibold">
-                      {entry.label}
-                    </h2>
-                    {entry.description && (
-                      <p className="text-sm text-muted-foreground">{entry.description}</p>
-                    )}
-                  </div>
-                  <entry.component />
-                </section>
+                  <Icon data-icon="inline-start" aria-hidden="true" />
+                  <span className="truncate">{label}</span>
+                </Button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {mountedSections.map((entry) => (
+            <section
+              key={entry.id}
+              hidden={entry.id !== active.id}
+              aria-labelledby={headingId + entry.id}
+              className={entry.id === active.id ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}
+            >
+              <div className="flex shrink-0 flex-col gap-1 border-b px-4 pt-4 pb-3 md:px-6 md:pt-5 md:pr-12 md:pb-4">
+                <h2 id={headingId + entry.id} className="text-base font-semibold">
+                  {entry.label}
+                </h2>
+                {entry.description && (
+                  <p className="text-sm text-muted-foreground">{entry.description}</p>
+                )}
               </div>
-            ))}
-          </div>
+              <div className="min-h-0 min-w-0 flex-1 scrollbar-gutter-stable overflow-y-auto px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:px-6 md:pt-5 md:pb-6">
+                <entry.component />
+              </div>
+            </section>
+          ))}
         </div>
       </DialogContent>
     </Dialog>

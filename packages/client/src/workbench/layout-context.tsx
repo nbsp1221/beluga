@@ -11,6 +11,7 @@ interface Layout {
   panels: readonly ContextPanel[];
   activePanel: string | null;
   togglePanel(this: void, id: string): void;
+  openSettings(this: void, sectionId?: string): void;
 }
 
 export const LayoutContext = createContext<Layout>({
@@ -23,6 +24,7 @@ export const LayoutContext = createContext<Layout>({
   panels: [],
   activePanel: null,
   togglePanel: () => {},
+  openSettings: () => {},
 });
 
 export const useLayout = () => use(LayoutContext);

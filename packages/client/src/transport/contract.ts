@@ -6,6 +6,7 @@ export interface HostTransport {
   request: HostRequest;
   prefix?: string;
   workspaceStorageKey?: string;
+  hostLabel?: string;
 }
 
 declare module '@workspace/runtime' {

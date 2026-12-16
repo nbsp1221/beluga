@@ -4,8 +4,8 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { FlueError } from '@flue/runtime';
 import { skillLoadFailureType, skillNameSchema } from '@workspace/protocol/host';
 import * as v from 'valibot';
+import { parse as parseYaml } from 'yaml';
 import { FileReadError, read } from '../filesystem/read.js';
-import { loadPi } from '../pi/tool.js';
 import { resolveProjectRoot } from '../workspace/services.js';
 
 const maxCandidates = 2000;
@@ -91,11 +91,26 @@ async function readSkill(path: string, header: boolean, signal?: AbortSignal) {
   return text + decoder.decode();
 }
 
+function parseFrontmatter(content: string) {
+  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (!normalized.startsWith('---')) {
+    return { frontmatter: {}, body: normalized };
+  }
+  const endIndex = normalized.indexOf('\n---', 3);
+  if (endIndex === -1) {
+    return { frontmatter: {}, body: normalized };
+  }
+  const yamlString = normalized.slice(4, endIndex);
+  const body = normalized.slice(endIndex + 4).trim();
+  const frontmatter: unknown = parseYaml(yamlString) ?? {};
+  return { frontmatter, body };
+}
+
 function parseSkill(text: string | undefined) {
   if (!text || !frontmatterEnd.test(text)) {
     return;
   }
-  const { frontmatter, body } = loadPi().parseFrontmatter(text);
+  const { frontmatter, body } = parseFrontmatter(text);
   const parsed = v.safeParse(metadataSchema, frontmatter);
   if (!parsed.success || Array.from(parsed.output.description).length > 1024) {
     return;

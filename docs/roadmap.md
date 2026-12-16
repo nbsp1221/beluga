@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-03
+last_reviewed: 2026-12-15
 ---
 
 # 다음 단계와 미해결 항목
@@ -16,6 +16,8 @@ last_reviewed: 2026-12-03
 완료 조건은 위 선택과 실패 시 동작을 합의하고 필요한 DTO/명령 계약을 정의하는 것이다. 초안·선택은 UI, 실행의 권위 상태와 취소·승인은 Host에 두는 방향으로 검토한다.
 
 ## 다음 실제 기능 연결
+
+- **통합 멀티호스트 사이드바 (Remote SSH Phase 2B)**: 현재 데스크톱은 다중 동시 연결과 사이드바 Host Switcher 즉시 전환(Phase 2A)을 지원한다. 후속 단계에서 `packages/client`의 라우팅(`/chat/:hostId/:sessionId`), `Workspaces`/`Activity` 목록, 호스트 범위 `Providers`·`Agent presets` 설정을 확장해 로컬과 여러 원격 호스트를 하나의 통합 사이드바에 동시 전개한다.
 
 워크스페이스 범위 셸이 필요해지면 Windows·Linux에서 사용할 실행기를 고르고, 실제 제한 범위와 승인 흐름을 검증한다. 현재 셸 정책은 [아키텍처](architecture.md#에이전트-프리셋과-실행)에 둔다.
 

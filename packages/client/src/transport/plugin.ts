@@ -7,12 +7,14 @@ export interface HostTransportOptions {
   fetchHost?: typeof fetch;
   prefix?: string;
   workspaceStorageKey?: string;
+  hostLabel?: string;
 }
 
 export function createHostTransport({
   fetchHost = protectedFetch,
   prefix,
   workspaceStorageKey,
+  hostLabel,
 }: HostTransportOptions = {}): Plugin {
   return {
     id: 'host-transport',
@@ -26,6 +28,7 @@ export function createHostTransport({
         request: createHostRequest(lifetime.signal, fetchHost),
         prefix,
         workspaceStorageKey,
+        hostLabel,
       });
     },
   };

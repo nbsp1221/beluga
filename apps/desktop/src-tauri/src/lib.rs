@@ -5,31 +5,50 @@ use host::{LocalHost, Ready, StartupFailure};
 use std::{
     io,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
 };
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
     menu::{Menu, MenuItem},
     path::BaseDirectory,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::{Cookie, NewWindowResponse},
+    webview::{Color, Cookie, NewWindowResponse},
 };
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 const LOCAL: &str = "product-local";
 const SHELL: &str = "desktop-shell";
 
+const LIGHT_BACKGROUND: Color = Color(255, 255, 255, 255);
+const DARK_BACKGROUND: Color = Color(10, 10, 10, 255);
+
+fn window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
 #[derive(Default)]
 struct Desktop {
     host: Mutex<Option<LocalHost>>,
+    allowed_origin: Arc<Mutex<Option<Url>>>,
     exiting: AtomicBool,
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[SHELL])
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
         .manage(Desktop::default())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Beluga", true, None::<&str>)?;
@@ -63,12 +82,24 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let app = app.handle().clone();
+            // Start the local Node Host first at T+0ms while pre-warming a hidden WebView2
+            // window in parallel; synchronize navigation on create_main_window completion.
+            let (window_ready_tx, window_ready_rx) = mpsc::sync_channel::<()>(1);
+            let start_handle = app.handle().clone();
             thread::spawn(move || {
-                if let Err(error) = start(&app) {
-                    show_recovery(&app, error);
+                if let Err(error) = start(&start_handle, &window_ready_rx) {
+                    let _ = window_ready_rx.recv();
+                    if let Some(window) = start_handle.get_webview_window(LOCAL) {
+                        let _ = window.destroy();
+                    }
+                    show_recovery(&start_handle, error);
                 }
             });
+
+            let handle = app.handle().clone();
+            let allowed_origin = app.state::<Desktop>().allowed_origin.clone();
+            let _ = create_main_window(&handle, allowed_origin);
+            let _ = window_ready_tx.send(());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -76,6 +107,9 @@ pub fn run() {
                 && window.label() == LOCAL
                 && !window.state::<Desktop>().exiting.load(Ordering::Acquire)
             {
+                if !window.is_minimized().unwrap_or(false) {
+                    let _ = window.app_handle().save_window_state(window_state_flags());
+                }
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -92,7 +126,7 @@ pub fn run() {
         });
 }
 
-fn start(app: &AppHandle) -> Result<(), StartupFailure> {
+fn start(app: &AppHandle, window_ready: &mpsc::Receiver<()>) -> Result<(), StartupFailure> {
     let node = std::env::current_exe()
         .map_err(|_| StartupFailure::Resources)?
         .with_file_name("beluga-node.exe");
@@ -120,6 +154,7 @@ fn start(app: &AppHandle) -> Result<(), StartupFailure> {
         }
         *owner = Some(host);
     }
+    let _ = window_ready.recv();
     if open_local(app, &ready).is_err() {
         if let Some(host) = state.host.lock().unwrap().take() {
             let _ = host.stop();
@@ -143,7 +178,15 @@ fn start(app: &AppHandle) -> Result<(), StartupFailure> {
 }
 
 fn open_local(app: &AppHandle, ready: &Ready) -> tauri::Result<()> {
-    let window = product_window(app, LOCAL, &ready.origin)?;
+    let allowed_origin = app.state::<Desktop>().allowed_origin.clone();
+    {
+        let mut guard = allowed_origin.lock().unwrap();
+        *guard = Some(ready.origin.clone());
+    }
+    let window = match app.get_webview_window(LOCAL) {
+        Some(existing) => existing,
+        None => create_main_window(app, allowed_origin)?,
+    };
     window.set_cookie(
         Cookie::build((ready.cookie.clone(), ready.token.clone()))
             .domain("127.0.0.1")
@@ -153,33 +196,96 @@ fn open_local(app: &AppHandle, ready: &Ready) -> tauri::Result<()> {
             .build(),
     )?;
     window.navigate(ready.origin.clone())?;
+    let _ = window.unminimize();
     window.show()?;
     window.set_focus()
 }
 
-fn product_window(app: &AppHandle, label: &str, url: &Url) -> tauri::Result<tauri::WebviewWindow> {
+fn is_external_http_url(url: &Url, allowed_origin: &Mutex<Option<Url>>) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let guard = allowed_origin.lock().unwrap();
+    !guard
+        .as_ref()
+        .is_some_and(|allowed| url.origin() == allowed.origin())
+}
+
+fn open_external_url(app: &AppHandle, url: &Url) {
+    let _ = app.opener().open_url(url.as_str(), None::<&str>);
+}
+
+fn create_main_window(
+    app: &AppHandle,
+    allowed_origin: Arc<Mutex<Option<Url>>>,
+) -> tauri::Result<WebviewWindow> {
     let blank = Url::parse("about:blank").expect("valid blank URL");
-    let origin = url.origin();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank.clone()))
+    let nav_origin = allowed_origin.clone();
+    let nav_app = app.clone();
+    let new_win_origin = allowed_origin;
+    let new_win_app = app.clone();
+
+    let window = WebviewWindowBuilder::new(app, LOCAL, WebviewUrl::External(blank.clone()))
         .title("Beluga")
         .inner_size(1280.0, 820.0)
         .min_inner_size(520.0, 600.0)
-        .data_directory(app.path().app_local_data_dir()?.join(label))
+        .data_directory(app.path().app_local_data_dir()?.join(LOCAL))
         .visible(false)
         .disable_drag_drop_handler()
-        .on_navigation(move |url| url == &blank || url.origin() == origin)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()
+        .on_document_title_changed(|window, title| {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() && trimmed != "about:blank" {
+                let _ = window.set_title(trimmed);
+            }
+        })
+        .on_navigation(move |url| {
+            if url == &blank {
+                return true;
+            }
+            let allowed = {
+                let guard = nav_origin.lock().unwrap();
+                guard
+                    .as_ref()
+                    .is_some_and(|origin| url.origin() == origin.origin())
+            };
+            if allowed {
+                return true;
+            }
+            if is_external_http_url(url, &nav_origin) {
+                open_external_url(&nav_app, url);
+            }
+            false
+        })
+        .on_new_window(move |url, _| {
+            if is_external_http_url(&url, &new_win_origin) {
+                open_external_url(&new_win_app, &url);
+            }
+            NewWindowResponse::Deny
+        })
+        .build()?;
+
+    let background = match window.theme() {
+        Ok(Theme::Dark) => DARK_BACKGROUND,
+        _ => LIGHT_BACKGROUND,
+    };
+    let _ = window.set_background_color(Some(background));
+    Ok(window)
 }
 
 fn show(app: &AppHandle) {
-    if app.state::<Desktop>().exiting.load(Ordering::Acquire) {
+    let state = app.state::<Desktop>();
+    if state.exiting.load(Ordering::Acquire) {
         return;
     }
-    if let Some(window) = app
-        .get_webview_window(LOCAL)
-        .or_else(|| app.get_webview_window(SHELL))
-    {
+    if let Some(window) = app.get_webview_window(LOCAL) {
+        if state.allowed_origin.lock().unwrap().is_some() {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        return;
+    }
+    if let Some(window) = app.get_webview_window(SHELL) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -201,6 +307,20 @@ fn exit_desktop(app: &AppHandle) {
     let state = app.state::<Desktop>();
     if state.exiting.swap(true, Ordering::AcqRel) {
         return;
+    }
+    // Persist window geometry (unless minimized off-screen) and hide UI + tray immediately
+    // so Exit feels instantaneous while the local Host finishes graceful shutdown in background.
+    if app
+        .get_webview_window(LOCAL)
+        .is_some_and(|w| !w.is_minimized().unwrap_or(false))
+    {
+        let _ = app.save_window_state(window_state_flags());
+    }
+    for window in app.webview_windows().values() {
+        let _ = window.hide();
+    }
+    if let Some(tray) = app.tray_by_id("beluga") {
+        let _ = tray.set_visible(false);
     }
     let host = state.host.lock().unwrap().take();
     let app = app.clone();
