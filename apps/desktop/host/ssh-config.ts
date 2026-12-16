@@ -16,8 +16,13 @@ export function validateSshTarget(raw: string): string | undefined {
   return target;
 }
 
+type CompiledCondition =
+  | { kind: 'literals'; literals: ReadonlySet<string> }
+  | { kind: 'patterns'; positive: readonly RegExp[]; negative: readonly RegExp[] };
+
 interface ConfigBlock {
-  patterns: string[];
+  order: number;
+  conditions: readonly CompiledCondition[];
   hostname?: string;
   user?: string;
   port?: number;
@@ -29,7 +34,9 @@ interface ParseState {
   visited: Set<string>;
   filesRead: number;
   aliases: Set<string>;
-  blocks: ConfigBlock[];
+  nextOrder: number;
+  literalBlocks: Map<string, ConfigBlock[]>;
+  wildcardBlocks: ConfigBlock[];
 }
 
 export async function discoverSshHosts(options?: {
@@ -45,20 +52,37 @@ export async function discoverSshHosts(options?: {
     visited: new Set(),
     filesRead: 0,
     aliases: new Set(),
-    blocks: [],
+    nextOrder: 0,
+    literalBlocks: new Map(),
+    wildcardBlocks: [],
   };
 
-  await parseConfigFile(configPath, state, 0);
+  await parseConfigFile(configPath, state, 0, []);
 
   const hosts: SshHostEntry[] = [];
   for (const alias of state.aliases) {
+    const matched: ConfigBlock[] = [];
+    const literalCandidates = state.literalBlocks.get(alias);
+    if (literalCandidates) {
+      for (const block of literalCandidates) {
+        if (matchesAllConditions(alias, block.conditions)) {
+          matched.push(block);
+        }
+      }
+    }
+    for (const block of state.wildcardBlocks) {
+      if (matchesAllConditions(alias, block.conditions)) {
+        matched.push(block);
+      }
+    }
+    if (matched.length > 1) {
+      matched.sort((left, right) => left.order - right.order);
+    }
+
     let hostname: string | undefined;
     let user: string | undefined;
     let port: number | undefined;
-    for (const block of state.blocks) {
-      if (!matchesHostPatterns(alias, block.patterns)) {
-        continue;
-      }
+    for (const block of matched) {
       hostname ??= block.hostname;
       user ??= block.user;
       port ??= block.port;
@@ -73,7 +97,12 @@ export async function discoverSshHosts(options?: {
   return { hosts, configPath };
 }
 
-async function parseConfigFile(filePath: string, state: ParseState, depth: number) {
+async function parseConfigFile(
+  filePath: string,
+  state: ParseState,
+  depth: number,
+  enclosingConditions: readonly CompiledCondition[],
+) {
   if (depth > maxIncludeDepth || state.filesRead >= maxIncludeFiles) {
     return;
   }
@@ -108,8 +137,8 @@ async function parseConfigFile(filePath: string, state: ParseState, depth: numbe
     return;
   }
 
-  let currentBlock: ConfigBlock | undefined = { patterns: ['*'] };
-  state.blocks.push(currentBlock);
+  let activeConditions: readonly CompiledCondition[] | undefined = enclosingConditions;
+  let currentBlock: ConfigBlock | undefined;
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = stripComment(rawLine).trim();
@@ -124,69 +153,117 @@ async function parseConfigFile(filePath: string, state: ParseState, depth: numbe
     const value = match[2].trim();
 
     if (keyword === 'include') {
-      if (depth < maxIncludeDepth) {
+      if (depth < maxIncludeDepth && activeConditions !== undefined) {
         const included = await resolveIncludePatterns(value, state.homeDir, state.sshDir);
         for (const targetFile of included) {
           if (state.filesRead >= maxIncludeFiles) {
             break;
           }
-          await parseConfigFile(targetFile, state, depth + 1);
+          await parseConfigFile(targetFile, state, depth + 1, activeConditions);
         }
+        // Directives after Include take effect after the included blocks in declaration order.
+        currentBlock = undefined;
       }
       continue;
     }
 
     if (keyword === 'match') {
+      activeConditions = undefined;
       currentBlock = undefined;
       continue;
     }
 
     if (keyword === 'host') {
       const patterns = splitTokens(value);
-      currentBlock = { patterns };
-      state.blocks.push(currentBlock);
+      const condition = compileCondition(patterns);
+      activeConditions = [...enclosingConditions, condition];
+      currentBlock = undefined;
       for (const pattern of patterns) {
         if (/[*?!]/.test(pattern)) {
           continue;
         }
         const valid = validateSshTarget(pattern);
-        if (valid) {
+        if (valid && matchesAllConditions(valid, enclosingConditions)) {
           state.aliases.add(valid);
         }
       }
       continue;
     }
 
-    if (!currentBlock) {
+    if (activeConditions === undefined) {
       continue;
     }
 
     const unquoted = unquote(value);
     if (keyword === 'hostname') {
+      currentBlock ??= registerBlock(state, activeConditions);
       currentBlock.hostname ??= unquoted;
     } else if (keyword === 'user') {
+      currentBlock ??= registerBlock(state, activeConditions);
       currentBlock.user ??= unquoted;
     } else if (keyword === 'port') {
       const port = Number(unquoted);
       if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        currentBlock ??= registerBlock(state, activeConditions);
         currentBlock.port ??= port;
       }
     }
   }
 }
 
-function matchesHostPatterns(alias: string, patterns: string[]) {
-  let matched = false;
+function compileCondition(patterns: readonly string[]): CompiledCondition {
+  if (patterns.length > 0 && patterns.every((pattern) => !/[*?!]/.test(pattern))) {
+    return { kind: 'literals', literals: new Set(patterns) };
+  }
+  const positive: RegExp[] = [];
+  const negative: RegExp[] = [];
   for (const pattern of patterns) {
     if (pattern.startsWith('!')) {
-      if (globToRegex(pattern.slice(1)).test(alias)) {
-        return false;
-      }
-    } else if (globToRegex(pattern).test(alias)) {
-      matched = true;
+      negative.push(globToRegex(pattern.slice(1)));
+    } else {
+      positive.push(globToRegex(pattern));
     }
   }
-  return matched;
+  return { kind: 'patterns', positive, negative };
+}
+
+function registerBlock(state: ParseState, conditions: readonly CompiledCondition[]): ConfigBlock {
+  const block: ConfigBlock = { order: state.nextOrder++, conditions };
+  const literalCondition = conditions.find(
+    (condition): condition is Extract<CompiledCondition, { kind: 'literals' }> =>
+      condition.kind === 'literals',
+  );
+  if (literalCondition) {
+    for (const alias of literalCondition.literals) {
+      let list = state.literalBlocks.get(alias);
+      if (!list) {
+        list = [];
+        state.literalBlocks.set(alias, list);
+      }
+      list.push(block);
+    }
+  } else {
+    state.wildcardBlocks.push(block);
+  }
+  return block;
+}
+
+function matchesAllConditions(alias: string, conditions: readonly CompiledCondition[]) {
+  for (const condition of conditions) {
+    if (condition.kind === 'literals') {
+      if (!condition.literals.has(alias)) {
+        return false;
+      }
+    } else {
+      if (condition.negative.some((regex) => regex.test(alias))) {
+        return false;
+      }
+      if (!condition.positive.some((regex) => regex.test(alias))) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function stripComment(line: string) {

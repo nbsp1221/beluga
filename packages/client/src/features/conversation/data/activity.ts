@@ -36,7 +36,6 @@ export function createConversationActivity(
         return;
       }
       stopStream = undefined;
-      observers = 0;
       stream.close();
       signal.removeEventListener('abort', close);
       publish({});
@@ -49,7 +48,13 @@ export function createConversationActivity(
         close();
       }
     };
-    stream.onerror = () => publish({});
+    stream.onerror = () => {
+      if (stream.readyState === EventSource.CLOSED) {
+        close();
+        return;
+      }
+      publish({});
+    };
     signal.addEventListener('abort', close, { once: true });
     stopStream = close;
     if (signal.aborted) {

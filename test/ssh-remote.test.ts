@@ -107,6 +107,64 @@ Host app.prod bastion.prod
   }
 });
 
+test('discoverSshHosts scopes conditional Include files to the enclosing Host and scales on large configs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-conditional-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(
+      join(sshDir, 'admin.conf'),
+      `
+HostName 203.0.113.99
+User ops
+Port 2200
+`,
+      'utf8',
+    );
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Host admin
+  Include admin.conf
+
+Host dev
+  HostName 198.51.100.20
+  User devuser
+  Port 2022
+`,
+      'utf8',
+    );
+
+    const scoped = await discoverSshHosts({ homeDir: root });
+    expect(scoped.hosts).toEqual([
+      { alias: 'admin', hostname: '203.0.113.99', user: 'ops', port: 2200 },
+      { alias: 'dev', hostname: '198.51.100.20', user: 'devuser', port: 2022 },
+    ]);
+
+    const largeLines = Array.from(
+      { length: 2000 },
+      (_, index) => `Host box-${index}\n  HostName 198.51.100.${(index % 250) + 1}\n  User alice\n`,
+    );
+    largeLines.push('Host *\n  Port 2222\n');
+    const largeConfigPath = join(sshDir, 'large-config');
+    await writeFile(largeConfigPath, largeLines.join('\n'), 'utf8');
+
+    const start = performance.now();
+    const large = await discoverSshHosts({ homeDir: root, configPath: largeConfigPath });
+    const elapsedMs = performance.now() - start;
+    expect(large.hosts).toHaveLength(2000);
+    expect(large.hosts[0]).toEqual({
+      alias: 'box-0',
+      hostname: '198.51.100.1',
+      user: 'alice',
+      port: 2222,
+    });
+    expect(elapsedMs).toBeLessThan(250);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminator, and host-key verification', () => {
   const tunnelArgs = buildSshTunnelArgs('devbox-main', 41234, 8917);
   expect(tunnelArgs).toContain('-N');

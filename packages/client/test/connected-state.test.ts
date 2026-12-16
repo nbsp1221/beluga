@@ -1518,3 +1518,72 @@ test('createConversationActivity shares one EventSource across observers until t
   expect(activity.getSnapshot()).toEqual({});
   controller.abort();
 });
+
+test('createConversationActivity replaces a terminally closed 401 stream when a remaining observer reconnects', async (context) => {
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  context.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let streamRequests = 0;
+
+  const fetchHost: typeof fetch = (_input, init) => {
+    streamRequests++;
+    if (streamRequests === 1) {
+      return Promise.resolve(new Response('Unauthorized', { status: 401 }));
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(
+          encoder.encode(
+            'data: {"s1":{"running":true,"lastActivityAt":"2026-01-01T00:00:00.000Z"}}\n\n',
+          ),
+        );
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            try {
+              streamController.close();
+            } catch {
+              // Ignore.
+            }
+          },
+          { once: true },
+        );
+      },
+    });
+    return Promise.resolve(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+  };
+
+  const activity = createConversationActivity(controller.signal, fetchHost, () =>
+    Promise.resolve(undefined),
+  );
+
+  let notifications = 0;
+  const unsubscribe = activity.subscribe(() => {
+    notifications++;
+  });
+  const releaseConversation = activity.observe();
+  const releaseHost = activity.observe();
+  await vi.waitFor(() => expect(notifications).toBeGreaterThanOrEqual(1));
+  expect(streamRequests).toBe(1);
+  unsubscribe();
+
+  // Reconnect detaches and re-attaches only the desktop host observer while the conversation observer stays active.
+  releaseHost();
+  const releaseReconnectedHost = activity.observe();
+  await vi.waitFor(() => expect(activity.getSnapshot().s1?.running).toBe(true));
+  expect(streamRequests).toBe(2);
+
+  releaseReconnectedHost();
+  expect(activity.getSnapshot().s1?.running).toBe(true);
+  releaseConversation();
+  expect(activity.getSnapshot()).toEqual({});
+  controller.abort();
+});

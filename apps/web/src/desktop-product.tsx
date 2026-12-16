@@ -434,6 +434,7 @@ async function pollInactiveActivities(
         !parsed.success ||
         isDisposed() ||
         hosts.get(host.id) !== host ||
+        host.status !== 'connected' ||
         getActiveId() === host.id
       ) {
         return false;
@@ -495,9 +496,15 @@ async function pollRemoteStatuses(hosts: Map<string, ManagedHost>): Promise<bool
       const nextReason =
         remote?.disconnectReason ??
         (remote ? undefined : `Connection to "${host.label}" is no longer active.`);
-      if (host.status !== nextStatus || host.disconnectReason !== nextReason) {
+      const resetActivity =
+        nextStatus === 'disconnected' && (host.runningCount !== 0 || host.unreadCount !== 0);
+      if (host.status !== nextStatus || host.disconnectReason !== nextReason || resetActivity) {
         host.status = nextStatus;
         host.disconnectReason = nextReason;
+        if (nextStatus === 'disconnected') {
+          host.runningCount = 0;
+          host.unreadCount = 0;
+        }
         changed = true;
       }
     }
