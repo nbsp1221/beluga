@@ -165,6 +165,68 @@ Host dev
   }
 });
 
+test('discoverSshHosts supports repeated Includes, Match all resets, and grouped nested Includes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-repeated-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(join(sshDir, 'shared.conf'), 'User ops\nPort 2200\n', 'utf8');
+    await writeFile(
+      join(sshDir, 'inventory.conf'),
+      'Host dev\n  HostName 198.51.100.30\n  User devuser\n  Port 2022\n',
+      'utf8',
+    );
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Host admin
+  HostName 203.0.113.10
+  Include shared.conf
+
+Host staging
+  HostName 203.0.113.11
+  Include shared.conf
+
+Match all
+Include inventory.conf
+
+Host *
+  User fallback
+  Port 2222
+`,
+      'utf8',
+    );
+
+    const { hosts } = await discoverSshHosts({ homeDir: root });
+    expect(hosts).toEqual([
+      { alias: 'admin', hostname: '203.0.113.10', user: 'ops', port: 2200 },
+      { alias: 'staging', hostname: '203.0.113.11', user: 'ops', port: 2200 },
+      { alias: 'dev', hostname: '198.51.100.30', user: 'devuser', port: 2022 },
+    ]);
+
+    // Grouped literal Host including 1,000 per-host blocks stays fast and indexes only the smallest literal set.
+    const names = Array.from({ length: 1000 }, (_, index) => `node-${index}`);
+    await writeFile(
+      join(sshDir, 'nodes.conf'),
+      names
+        .map((name, index) => `Host ${name}\n  HostName 198.51.100.${(index % 250) + 1}\n`)
+        .join('\n'),
+      'utf8',
+    );
+    const groupedConfig = join(sshDir, 'grouped-config');
+    await writeFile(groupedConfig, `Host ${names.join(' ')}\n  Include nodes.conf\n`, 'utf8');
+
+    const start = performance.now();
+    const grouped = await discoverSshHosts({ homeDir: root, configPath: groupedConfig });
+    const elapsedMs = performance.now() - start;
+    expect(grouped.hosts).toHaveLength(1000);
+    expect(grouped.hosts[999]).toEqual({ alias: 'node-999', hostname: '198.51.100.250' });
+    expect(elapsedMs).toBeLessThan(250);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminator, and host-key verification', () => {
   const tunnelArgs = buildSshTunnelArgs('devbox-main', 41234, 8917);
   expect(tunnelArgs).toContain('-N');

@@ -130,84 +130,92 @@ async function parseConfigFile(
   state.visited.add(canonical);
   state.filesRead++;
 
-  let text: string;
   try {
-    text = await readFile(canonical, 'utf8');
-  } catch {
-    return;
-  }
-
-  let activeConditions: readonly CompiledCondition[] | undefined = enclosingConditions;
-  let currentBlock: ConfigBlock | undefined;
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripComment(rawLine).trim();
-    if (!line) {
-      continue;
+    let text: string;
+    try {
+      text = await readFile(canonical, 'utf8');
+    } catch {
+      return;
     }
-    const match = /^([^\s=]+)(?:\s*=\s*|\s+)(.+)$/.exec(line);
-    if (!match) {
-      continue;
-    }
-    const keyword = match[1].toLowerCase();
-    const value = match[2].trim();
 
-    if (keyword === 'include') {
-      if (depth < maxIncludeDepth && activeConditions !== undefined) {
-        const included = await resolveIncludePatterns(value, state.homeDir, state.sshDir);
-        for (const targetFile of included) {
-          if (state.filesRead >= maxIncludeFiles) {
-            break;
+    let activeConditions: readonly CompiledCondition[] | undefined = enclosingConditions;
+    let currentBlock: ConfigBlock | undefined;
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = stripComment(rawLine).trim();
+      if (!line) {
+        continue;
+      }
+      const match = /^([^\s=]+)(?:\s*=\s*|\s+)(.+)$/.exec(line);
+      if (!match) {
+        continue;
+      }
+      const keyword = match[1].toLowerCase();
+      const value = match[2].trim();
+
+      if (keyword === 'include') {
+        if (depth < maxIncludeDepth && activeConditions !== undefined) {
+          const included = await resolveIncludePatterns(value, state.homeDir, state.sshDir);
+          for (const targetFile of included) {
+            if (state.filesRead >= maxIncludeFiles) {
+              break;
+            }
+            await parseConfigFile(targetFile, state, depth + 1, activeConditions);
           }
-          await parseConfigFile(targetFile, state, depth + 1, activeConditions);
+          // Directives after Include take effect after the included blocks in declaration order.
+          currentBlock = undefined;
         }
-        // Directives after Include take effect after the included blocks in declaration order.
+        continue;
+      }
+
+      if (keyword === 'match') {
+        const tokens = splitTokens(value);
+        activeConditions =
+          tokens.length === 1 && tokens[0].toLowerCase() === 'all'
+            ? enclosingConditions
+            : undefined;
         currentBlock = undefined;
+        continue;
       }
-      continue;
-    }
 
-    if (keyword === 'match') {
-      activeConditions = undefined;
-      currentBlock = undefined;
-      continue;
-    }
-
-    if (keyword === 'host') {
-      const patterns = splitTokens(value);
-      const condition = compileCondition(patterns);
-      activeConditions = [...enclosingConditions, condition];
-      currentBlock = undefined;
-      for (const pattern of patterns) {
-        if (/[*?!]/.test(pattern)) {
-          continue;
+      if (keyword === 'host') {
+        const patterns = splitTokens(value);
+        const condition = compileCondition(patterns);
+        activeConditions = [...enclosingConditions, condition];
+        currentBlock = undefined;
+        for (const pattern of patterns) {
+          if (/[*?!]/.test(pattern)) {
+            continue;
+          }
+          const valid = validateSshTarget(pattern);
+          if (valid && matchesAllConditions(valid, enclosingConditions)) {
+            state.aliases.add(valid);
+          }
         }
-        const valid = validateSshTarget(pattern);
-        if (valid && matchesAllConditions(valid, enclosingConditions)) {
-          state.aliases.add(valid);
-        }
+        continue;
       }
-      continue;
-    }
 
-    if (activeConditions === undefined) {
-      continue;
-    }
+      if (activeConditions === undefined) {
+        continue;
+      }
 
-    const unquoted = unquote(value);
-    if (keyword === 'hostname') {
-      currentBlock ??= registerBlock(state, activeConditions);
-      currentBlock.hostname ??= unquoted;
-    } else if (keyword === 'user') {
-      currentBlock ??= registerBlock(state, activeConditions);
-      currentBlock.user ??= unquoted;
-    } else if (keyword === 'port') {
-      const port = Number(unquoted);
-      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      const unquoted = unquote(value);
+      if (keyword === 'hostname') {
         currentBlock ??= registerBlock(state, activeConditions);
-        currentBlock.port ??= port;
+        currentBlock.hostname ??= unquoted;
+      } else if (keyword === 'user') {
+        currentBlock ??= registerBlock(state, activeConditions);
+        currentBlock.user ??= unquoted;
+      } else if (keyword === 'port') {
+        const port = Number(unquoted);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+          currentBlock ??= registerBlock(state, activeConditions);
+          currentBlock.port ??= port;
+        }
       }
     }
+  } finally {
+    state.visited.delete(canonical);
   }
 }
 
@@ -229,12 +237,17 @@ function compileCondition(patterns: readonly string[]): CompiledCondition {
 
 function registerBlock(state: ParseState, conditions: readonly CompiledCondition[]): ConfigBlock {
   const block: ConfigBlock = { order: state.nextOrder++, conditions };
-  const literalCondition = conditions.find(
-    (condition): condition is Extract<CompiledCondition, { kind: 'literals' }> =>
-      condition.kind === 'literals',
-  );
-  if (literalCondition) {
-    for (const alias of literalCondition.literals) {
+  let smallestLiterals: ReadonlySet<string> | undefined;
+  for (const condition of conditions) {
+    if (
+      condition.kind === 'literals' &&
+      (!smallestLiterals || condition.literals.size < smallestLiterals.size)
+    ) {
+      smallestLiterals = condition.literals;
+    }
+  }
+  if (smallestLiterals) {
+    for (const alias of smallestLiterals) {
       let list = state.literalBlocks.get(alias);
       if (!list) {
         list = [];
