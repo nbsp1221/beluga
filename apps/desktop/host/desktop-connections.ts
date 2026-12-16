@@ -59,6 +59,7 @@ interface Connection {
   disconnectReason?: string;
   remoteVersion?: string;
   lingerEnabled?: boolean;
+  lifecycle: AbortController;
   tunnel?: SshTunnel;
   unsubscribeTunnel?: () => void;
 }
@@ -189,6 +190,7 @@ export function createDesktopConnections(
     const connection = state.active.get(id);
     state.active.delete(id);
     if (connection) {
+      connection.lifecycle.abort();
       connection.unsubscribeTunnel?.();
       await connection.tunnel?.close();
     }
@@ -227,6 +229,7 @@ export function createDesktopConnections(
     stop() {
       state.lifetime.abort();
       for (const connection of state.active.values()) {
+        connection.lifecycle.abort();
         connection.unsubscribeTunnel?.();
         void connection.tunnel?.close();
       }
@@ -432,6 +435,7 @@ async function handleSshConnect(
       status: 'connected',
       remoteVersion: bootstrap.remoteVersion,
       lingerEnabled: bootstrap.lingerEnabled,
+      lifecycle: new AbortController(),
       tunnel,
     };
     connection.unsubscribeTunnel = tunnel.onClose((reason) => {
@@ -505,6 +509,7 @@ async function handleUrlConnect(
       remoteOrigin: origin,
       token: authResult.session.token,
       status: 'connected',
+      lifecycle: new AbortController(),
     };
     state.active.set(id, connection);
     setCookie(c, cookieName, authResult.session.token, {
@@ -530,6 +535,7 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
 
   const signal = AbortSignal.any([
     state.lifetime.signal,
+    connection.lifecycle.signal,
     c.req.raw.signal,
     AbortSignal.timeout(30_000),
   ]);
@@ -565,6 +571,10 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
       return c.json({ error: authResult.error }, authResult.status);
     }
     signal.throwIfAborted();
+    if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
+      await tunnel.close();
+      return c.json({ error: 'Connection is no longer available.' }, 404);
+    }
 
     const oldTunnel = connection.tunnel;
     connection.unsubscribeTunnel?.();
@@ -586,6 +596,9 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
     return c.json(summarize(connection), 200);
   } catch (error) {
     await tunnel?.close();
+    if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
+      return c.json({ error: 'Connection is no longer available.' }, 404);
+    }
     if (error instanceof SshError) {
       return c.json(
         { error: error.message, ...(error.details ? { details: error.details } : {}) },
@@ -619,22 +632,31 @@ async function handleProxyRequest(c: Context, state: ConnectionsState) {
     );
   }
 
+  const requestToken = connection.token;
   try {
     const body = c.req.raw.body ? await c.req.text() : undefined;
     const response = await remoteFetch(
       connection.transportOrigin,
       connection.remoteOrigin,
-      connection.token,
+      requestToken,
       path + url.search,
       {
         method: c.req.method,
         body,
         headers: c.req.raw.headers,
-        signal: AbortSignal.any([state.lifetime.signal, c.req.raw.signal]),
+        signal: AbortSignal.any([
+          state.lifetime.signal,
+          connection.lifecycle.signal,
+          c.req.raw.signal,
+        ]),
       },
     );
     if (response.status === 401) {
       await response.body?.cancel();
+      if (connection.kind === 'ssh' && connection.token === requestToken) {
+        connection.status = 'disconnected';
+        connection.disconnectReason = 'Remote session expired. Reconnect to resume.';
+      }
       return c.json({ error: 'Remote session expired. Reconnect in Settings → Connections.' }, 401);
     }
     const receipt =
@@ -780,9 +802,14 @@ function remoteFetch(
   if (init.body) {
     headers.set('Content-Type', 'application/json');
   }
-  const validator = new Headers(init.headers).get('If-None-Match');
+  const requestHeaders = new Headers(init.headers);
+  const validator = requestHeaders.get('If-None-Match');
   if (validator) {
     headers.set('If-None-Match', validator);
+  }
+  const accept = requestHeaders.get('Accept');
+  if (accept) {
+    headers.set('Accept', accept);
   }
   return fetch(url, { ...init, headers, redirect: 'error' });
 }

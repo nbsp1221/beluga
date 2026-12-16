@@ -1,8 +1,10 @@
 import type { Plugin, Runtime } from '@workspace/runtime';
 import {
+  type ConversationActivity,
   DESKTOP_CONNECTIONS_PATH,
   DESKTOP_SSH_BOOTSTRAP_PATH,
   type DesktopConnectionSummary,
+  conversationActivitySchema,
   desktopConnectionStreamEventSchema,
   desktopConnectionSummarySchema,
   desktopConnectionsListSchema,
@@ -54,6 +56,8 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
   let snapshot: HostSnapshot = { activeId: 'local', hosts: [] };
   let disposed = false;
 
+  const isDisposed = () => disposed;
+
   const rebuildSnapshot = () => {
     snapshot = {
       activeId,
@@ -73,12 +77,28 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
 
   const getSnapshot = () => snapshot;
 
+  const syncActiveActivity = () => {
+    for (const host of hosts.values()) {
+      if (host.id !== activeId && host.stopObserving) {
+        host.stopObserving();
+        host.stopObserving = undefined;
+      }
+    }
+    const active = hosts.get(activeId);
+    if (active && !active.stopObserving) {
+      attachActivityObserver(active, rebuildSnapshot);
+    }
+  };
+
+  const pollBackgroundActivity = () => pollInactiveActivities(hosts, () => activeId, isDisposed);
+
   const syncConnectionStatuses = async () => {
-    if (disposed || hosts.size <= 1) {
+    if (isDisposed() || hosts.size <= 1) {
       return;
     }
-    const changed = await pollRemoteStatuses(hosts);
-    if (changed) {
+    const statusChanged = await pollRemoteStatuses(hosts);
+    const activityChanged = await pollBackgroundActivity();
+    if (!isDisposed() && (statusChanged || activityChanged)) {
       rebuildSnapshot();
     }
   };
@@ -145,7 +165,7 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
     unreadCount: 0,
   };
   hosts.set('local', localHost);
-  attachActivityObserver(localHost, rebuildSnapshot);
+  syncActiveActivity();
   rebuildSnapshot();
 
   const statusTimer = window.setInterval(() => {
@@ -158,8 +178,16 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
       return;
     }
     activeId = target.id;
+    syncActiveActivity();
     rebuildSnapshot();
     publish({ id: target.id, runtime: target.runtime, path: target.path });
+    if (hosts.size > 1) {
+      void pollBackgroundActivity().then((changed) => {
+        if (!isDisposed() && changed) {
+          rebuildSnapshot();
+        }
+      });
+    }
   }
 
   function selectHost(id: string) {
@@ -174,17 +202,19 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
   }
 
   async function mountRemoteConnection(summary: DesktopConnectionSummary, signal: AbortSignal) {
-    for (const existing of hosts.values()) {
-      if (existing.kind !== 'local' && existing.identity === summary.identity) {
-        await removeHostLocally(existing.id, true);
-      }
-    }
     const runtime = await createRemoteRuntime({
       summary,
       desktopPlugin,
       signal,
       onUnavailable: () => void syncConnectionStatuses(),
     });
+    if (isDisposed()) {
+      await disposeRemote(runtime, summary.id);
+      return;
+    }
+    const replaced = [...hosts.values()].filter(
+      (existing) => existing.kind !== 'local' && existing.identity === summary.identity,
+    );
     const managed: ManagedHost = {
       id: summary.id,
       kind: summary.kind,
@@ -202,8 +232,15 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
       unreadCount: 0,
     };
     hosts.set(summary.id, managed);
-    attachActivityObserver(managed, rebuildSnapshot);
+    for (const existing of replaced) {
+      hosts.delete(existing.id);
+      existing.stopObserving?.();
+      existing.stopObserving = undefined;
+    }
     activate(summary.id);
+    await Promise.allSettled(
+      replaced.map((existing) => disposeRemote(existing.runtime, existing.id)),
+    );
   }
 
   async function connectUrl(address: string, code: string, signal: AbortSignal) {
@@ -258,12 +295,24 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
       body: JSON.stringify({}),
     });
     const summary = await parseConnectionResponse(response);
+    if (isDisposed() || hosts.get(id) !== existing) {
+      return;
+    }
     existing.status = summary.status;
     existing.disconnectReason = summary.disconnectReason;
     existing.remoteVersion = summary.remoteVersion;
     existing.lingerEnabled = summary.lingerEnabled;
-    existing.stopObserving?.();
-    attachActivityObserver(existing, rebuildSnapshot);
+    if (id === activeId) {
+      existing.stopObserving?.();
+      existing.stopObserving = undefined;
+      syncActiveActivity();
+    } else {
+      void pollBackgroundActivity().then((changed) => {
+        if (!isDisposed() && changed) {
+          rebuildSnapshot();
+        }
+      });
+    }
     rebuildSnapshot();
   }
 
@@ -274,6 +323,7 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
     }
     hosts.delete(id);
     target.stopObserving?.();
+    target.stopObserving = undefined;
     if (activeId === id) {
       activate('local');
     } else {
@@ -331,6 +381,75 @@ function toHostView(host: ManagedHost): DesktopHostView {
   };
 }
 
+function countActivity(snapshot: ConversationActivity): {
+  runningCount: number;
+  unreadCount: number;
+} {
+  let runningCount = 0;
+  let unreadCount = 0;
+  for (const item of Object.values(snapshot)) {
+    if (!item) {
+      continue;
+    }
+    if (item.running) {
+      runningCount++;
+    } else if (item.unreadCompletion) {
+      unreadCount++;
+    }
+  }
+  return { runningCount, unreadCount };
+}
+
+async function pollInactiveActivities(
+  hosts: Map<string, ManagedHost>,
+  getActiveId: () => string,
+  isDisposed: () => boolean,
+): Promise<boolean> {
+  if (isDisposed() || hosts.size <= 1) {
+    return false;
+  }
+  const activeId = getActiveId();
+  const inactive = [...hosts.values()].filter(
+    (host) => host.id !== activeId && host.status === 'connected',
+  );
+  if (inactive.length === 0) {
+    return false;
+  }
+  const results = await Promise.allSettled(
+    inactive.map(async (host) => {
+      const url =
+        host.kind === 'local'
+          ? '/api/conversations/activity'
+          : `${DESKTOP_CONNECTIONS_PATH}/${host.id}/api/conversations/activity`;
+      const response = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+        await response.body?.cancel();
+        return false;
+      }
+      const parsed = conversationActivitySchema.safeParse(await response.json());
+      if (
+        !parsed.success ||
+        isDisposed() ||
+        hosts.get(host.id) !== host ||
+        getActiveId() === host.id
+      ) {
+        return false;
+      }
+      const { runningCount, unreadCount } = countActivity(parsed.data);
+      if (host.runningCount !== runningCount || host.unreadCount !== unreadCount) {
+        host.runningCount = runningCount;
+        host.unreadCount = unreadCount;
+        return true;
+      }
+      return false;
+    }),
+  );
+  return results.some((result) => result.status === 'fulfilled' && result.value);
+}
+
 function attachActivityObserver(host: ManagedHost, onChange: () => void) {
   const activityStore = host.runtime.get('conversation').activity;
   if (!activityStore) {
@@ -338,19 +457,7 @@ function attachActivityObserver(host: ManagedHost, onChange: () => void) {
   }
 
   const updateCounts = () => {
-    const current = activityStore.getSnapshot();
-    let runningCount = 0;
-    let unreadCount = 0;
-    for (const item of Object.values(current)) {
-      if (!item) {
-        continue;
-      }
-      if (item.running) {
-        runningCount++;
-      } else if (item.unreadCompletion) {
-        unreadCount++;
-      }
-    }
+    const { runningCount, unreadCount } = countActivity(activityStore.getSnapshot());
     if (host.runningCount !== runningCount || host.unreadCount !== unreadCount) {
       host.runningCount = runningCount;
       host.unreadCount = unreadCount;
@@ -444,7 +551,7 @@ async function createRemoteRuntime({
             ? AbortSignal.any([request.signal, signal, AbortSignal.timeout(10_000)])
             : request.signal,
         });
-        if (response.status === 503) {
+        if (response.status === 503 || response.status === 401) {
           onUnavailable();
         }
         return response;

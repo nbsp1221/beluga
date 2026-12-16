@@ -71,6 +71,42 @@ Host *
   }
 });
 
+test('discoverSshHosts honors OpenSSH first-value-wins precedence and negated Host patterns', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-precedence-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Host *
+  User global-first
+
+Host devbox-main
+  HostName 203.0.113.10
+  User later-user
+  Port 2222
+
+Host *.prod !bastion.prod
+  Port 2201
+
+Host app.prod bastion.prod
+  HostName 198.51.100.10
+`,
+      'utf8',
+    );
+
+    const { hosts } = await discoverSshHosts({ homeDir: root });
+    expect(hosts).toEqual([
+      { alias: 'devbox-main', hostname: '203.0.113.10', user: 'global-first', port: 2222 },
+      { alias: 'app.prod', hostname: '198.51.100.10', user: 'global-first', port: 2201 },
+      { alias: 'bastion.prod', hostname: '198.51.100.10', user: 'global-first' },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminator, and host-key verification', () => {
   const tunnelArgs = buildSshTunnelArgs('devbox-main', 41234, 8917);
   expect(tunnelArgs).toContain('-N');
@@ -88,17 +124,25 @@ test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminato
   expect(bootstrapArgs.join(' ')).not.toContain('StrictHostKeyChecking=no');
 
   const script = buildRemoteBootstrapScript({ remotePort: 8917, allowInstall: false });
+  expect(script).toContain('umask 077');
+  expect(script).toContain('mkdir -m 700 -p "$BELUGA_DATA_DIR"');
   expect(script).toContain('BELUGA_PORT=8917');
   expect(script).toContain('BELUGA_ALLOW_INSTALL=0');
   expect(script).toContain('"$BELUGA_BIN" auth ssh-session');
+  expect(script).toContain('systemctl --user start beluga.service');
+  expect(script).toContain('__BELUGA_SESSION_BEGIN__');
+  expect(script).not.toContain('"$RAW_SESSION" 2>/dev/null');
 });
 
 test('parseBootstrapStdout ignores MOTD noise and parses ready, consent_required, and node_missing payloads', () => {
   const ready = parseBootstrapStdout(`
 Welcome to Ubuntu 24.04 LTS!
 __BELUGA_STAGE__:probing:Checking...
+__BELUGA_SESSION_BEGIN__
+{"token":"00112233-4455-6677-8899-aabbccddeeff","maxAge":86400}
+__BELUGA_SESSION_END__
 __BELUGA_BOOTSTRAP_BEGIN__
-{"outcome":"ready","remoteOrigin":"http://127.0.0.1:8917","remoteVersion":"0.1.0-preview.1","sessionToken":"00112233-4455-6677-8899-aabbccddeeff","sessionMaxAge":86400,"lingerEnabled":true}
+{"outcome":"ready","remoteOrigin":"http://127.0.0.1:8917","remoteVersion":"0.1.0-preview.1","lingerEnabled":true}
 __BELUGA_BOOTSTRAP_END__
 `);
   expect(ready).toEqual({

@@ -120,6 +120,11 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
     mountRoutes(app: Hono) {
       const { conversationActivity, acknowledgeConversation } = productRoutes;
       app.on(conversationActivity.method, conversationActivity.path, (c) => {
+        const accept = c.req.header('accept') ?? '';
+        if (accept.includes('application/json') && !accept.includes('text/event-stream')) {
+          c.header('Cache-Control', 'no-store');
+          return c.body(current, 200, { 'Content-Type': 'application/json; charset=utf-8' });
+        }
         const response = streamSSE(c, (stream) => follow(stream, c.req.raw.signal));
         response.headers.set('Cache-Control', 'no-store, no-transform');
         return response;

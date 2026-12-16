@@ -5,6 +5,8 @@ import { SshError, classifySshStderr, resolveSshBinary } from './ssh-tunnel.js';
 export const BELUGA_REMOTE_PACKAGE = '@retn0/beluga@preview';
 const BEGIN_MARKER = '__BELUGA_BOOTSTRAP_BEGIN__';
 const END_MARKER = '__BELUGA_BOOTSTRAP_END__';
+const SESSION_BEGIN_MARKER = '__BELUGA_SESSION_BEGIN__';
+const SESSION_END_MARKER = '__BELUGA_SESSION_END__';
 const STAGE_PREFIX = '__BELUGA_STAGE__:';
 const maxOutputBytes = 64 * 1024;
 const bootstrapTimeoutMs = 120_000;
@@ -136,9 +138,15 @@ const REMOTE_BOOTSTRAP_BODY = [
   '',
   'REMOTE_BIND="127.0.0.1"',
   'REMOTE_ORIGIN="http://127.0.0.1:$BELUGA_PORT"',
+  'HAS_SYSTEMD=0',
+  'SVC_LOAD=""',
+  'SVC_ACTIVE=""',
+  'SVC_PORT=8917',
   'if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then',
+  '  HAS_SYSTEMD=1',
+  '  SVC_LOAD=$(systemctl --user show -p LoadState --value beluga.service 2>/dev/null || true)',
+  '  SVC_ACTIVE=$(systemctl --user show -p ActiveState --value beluga.service 2>/dev/null || true)',
   '  SVC_ENV=$(systemctl --user show -p Environment --value beluga.service 2>/dev/null || true)',
-  '  SVC_PORT=8917',
   '  SVC_ORIGIN=""',
   '  SVC_BIND=""',
   '  for pair in $SVC_ENV; do',
@@ -224,10 +232,28 @@ const REMOTE_BOOTSTRAP_BODY = [
   '',
   'if [ "$HOST_RUNNING" -eq 0 ]; then',
   '  emit_stage starting "Starting Beluga Host…"',
-  '  if [ "$BELUGA_PORT" -eq 8917 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then',
-  '    "$BELUGA_BIN" service install >&2',
+  '  if [ "$BELUGA_PORT" -eq 8917 ] && [ "$HAS_SYSTEMD" -eq 1 ]; then',
+  '    if [ "$SVC_LOAD" = "loaded" ]; then',
+  '      if [ "$SVC_PORT" != "$BELUGA_PORT" ]; then',
+  '        printf \'beluga.service is configured for port %s. Connect on port %s or update beluga.service manually.\\n\' "$SVC_PORT" "$SVC_PORT" >&2',
+  '        exit 1',
+  '      fi',
+  '      case "$SVC_ACTIVE" in',
+  '        active)',
+  '          printf \'beluga.service is already active but did not respond on %s:%s. Check systemctl --user status beluga.service.\\n\' "$REMOTE_BIND" "$BELUGA_PORT" >&2',
+  '          exit 1',
+  '          ;;',
+  '        activating|reloading)',
+  '          ;;',
+  '        *)',
+  '          systemctl --user start beluga.service >&2',
+  '          ;;',
+  '      esac',
+  '    else',
+  '      "$BELUGA_BIN" service install >&2',
+  '    fi',
   '  else',
-  '    mkdir -p "$BELUGA_DATA_DIR"',
+  '    mkdir -m 700 -p "$BELUGA_DATA_DIR"',
   '    if [ ! -f "$BELUGA_DATA_DIR/access-code.json" ]; then',
   '      "$BELUGA_BIN" auth init --data-dir "$BELUGA_DATA_DIR" >/dev/null 2>&1 || true',
   '    fi',
@@ -267,8 +293,7 @@ const REMOTE_BOOTSTRAP_BODY = [
   "  printf 'Remote Beluga CLI failed to create an SSH session. Update Beluga on the remote host and try again.\\n' >&2",
   '  exit 1',
   'fi',
-  'SESSION_JSON=$(node -e \'try{const v=JSON.parse(process.argv[1]);if(typeof v.token==="string"&&Number.isInteger(v.maxAge)&&v.maxAge>0){process.stdout.write(",\\"sessionToken\\":"+JSON.stringify(v.token)+",\\"sessionMaxAge\\":"+v.maxAge);}}catch{}\' "$RAW_SESSION" 2>/dev/null || true)',
-  'if [ -z "$SESSION_JSON" ]; then',
+  'if [ -z "$RAW_SESSION" ]; then',
   "  printf 'Remote Beluga CLI returned an invalid SSH session payload.\\n' >&2",
   '  exit 1',
   'fi',
@@ -278,7 +303,8 @@ const REMOTE_BOOTSTRAP_BODY = [
   '  VER_JSON=",\\"remoteVersion\\":\\"$(json_escape "$REMOTE_VERSION")\\""',
   'fi',
   '',
-  'emit_json "{\\"outcome\\":\\"ready\\",\\"remoteBind\\":\\"$(json_escape "$REMOTE_BIND")\\",\\"remoteOrigin\\":\\"$(json_escape "$REMOTE_ORIGIN")\\"$VER_JSON$SESSION_JSON$LINGER_JSON}"',
+  `printf '%s\\n%s\\n%s\\n' '${SESSION_BEGIN_MARKER}' "$RAW_SESSION" '${SESSION_END_MARKER}'`,
+  'emit_json "{\\"outcome\\":\\"ready\\",\\"remoteBind\\":\\"$(json_escape "$REMOTE_BIND")\\",\\"remoteOrigin\\":\\"$(json_escape "$REMOTE_ORIGIN")\\"$VER_JSON$LINGER_JSON}"',
 ].join('\n');
 
 export function buildRemoteBootstrapScript(options: {
@@ -289,6 +315,7 @@ export function buildRemoteBootstrapScript(options: {
   const allowInstall = options.allowInstall ? '1' : '0';
   return [
     'set -eu',
+    'umask 077',
     `BELUGA_PORT=${port}`,
     `BELUGA_ALLOW_INSTALL=${allowInstall}`,
     `BELUGA_PKG='${BELUGA_REMOTE_PACKAGE}'`,
@@ -344,28 +371,55 @@ export function parseBootstrapStdout(stdout: string): SshBootstrapResult {
       packageSpec: record.packageSpec,
     };
   }
-  if (
-    record.outcome === 'ready' &&
-    typeof record.remoteOrigin === 'string' &&
-    typeof record.sessionToken === 'string' &&
-    record.sessionToken.length > 0 &&
-    typeof record.sessionMaxAge === 'number' &&
-    record.sessionMaxAge > 0
-  ) {
-    return {
-      outcome: 'ready',
-      remoteBind:
-        typeof record.remoteBind === 'string' && record.remoteBind
-          ? record.remoteBind
-          : '127.0.0.1',
-      remoteOrigin: record.remoteOrigin,
-      remoteVersion: typeof record.remoteVersion === 'string' ? record.remoteVersion : undefined,
-      sessionToken: record.sessionToken,
-      sessionMaxAge: record.sessionMaxAge,
-      lingerEnabled: typeof record.lingerEnabled === 'boolean' ? record.lingerEnabled : undefined,
-    };
+  if (record.outcome === 'ready' && typeof record.remoteOrigin === 'string') {
+    const session = parseSessionBlock(stdout);
+    if (session) {
+      return {
+        outcome: 'ready',
+        remoteBind:
+          typeof record.remoteBind === 'string' && record.remoteBind
+            ? record.remoteBind
+            : '127.0.0.1',
+        remoteOrigin: record.remoteOrigin,
+        remoteVersion: typeof record.remoteVersion === 'string' ? record.remoteVersion : undefined,
+        sessionToken: session.token,
+        sessionMaxAge: session.maxAge,
+        lingerEnabled: typeof record.lingerEnabled === 'boolean' ? record.lingerEnabled : undefined,
+      };
+    }
   }
   throw new SshError('Remote SSH bootstrap returned an incomplete response.', 502, payload);
+}
+
+function parseSessionBlock(stdout: string): { token: string; maxAge: number } | undefined {
+  const beginIndex = stdout.lastIndexOf(SESSION_BEGIN_MARKER);
+  const endIndex =
+    beginIndex >= 0
+      ? stdout.indexOf(SESSION_END_MARKER, beginIndex + SESSION_BEGIN_MARKER.length)
+      : -1;
+  if (beginIndex < 0 || endIndex < 0) {
+    return undefined;
+  }
+  const raw = stdout.slice(beginIndex + SESSION_BEGIN_MARKER.length, endIndex).trim();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'token' in parsed &&
+      'maxAge' in parsed &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 0 &&
+      typeof parsed.maxAge === 'number' &&
+      Number.isInteger(parsed.maxAge) &&
+      parsed.maxAge > 0
+    ) {
+      return { token: parsed.token, maxAge: parsed.maxAge };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 export async function runSshBootstrap(options: {

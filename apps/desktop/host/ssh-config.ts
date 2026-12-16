@@ -16,8 +16,8 @@ export function validateSshTarget(raw: string): string | undefined {
   return target;
 }
 
-interface MutableHost {
-  alias: string;
+interface ConfigBlock {
+  patterns: string[];
   hostname?: string;
   user?: string;
   port?: number;
@@ -28,8 +28,8 @@ interface ParseState {
   sshDir: string;
   visited: Set<string>;
   filesRead: number;
-  hosts: Map<string, MutableHost>;
-  wildcardDefaults: { user?: string; port?: number };
+  aliases: Set<string>;
+  blocks: ConfigBlock[];
 }
 
 export async function discoverSshHosts(options?: {
@@ -44,19 +44,28 @@ export async function discoverSshHosts(options?: {
     sshDir,
     visited: new Set(),
     filesRead: 0,
-    hosts: new Map(),
-    wildcardDefaults: {},
+    aliases: new Set(),
+    blocks: [],
   };
 
   await parseConfigFile(configPath, state, 0);
 
   const hosts: SshHostEntry[] = [];
-  for (const entry of state.hosts.values()) {
-    const user = entry.user ?? state.wildcardDefaults.user;
-    const port = entry.port ?? state.wildcardDefaults.port;
+  for (const alias of state.aliases) {
+    let hostname: string | undefined;
+    let user: string | undefined;
+    let port: number | undefined;
+    for (const block of state.blocks) {
+      if (!matchesHostPatterns(alias, block.patterns)) {
+        continue;
+      }
+      hostname ??= block.hostname;
+      user ??= block.user;
+      port ??= block.port;
+    }
     hosts.push({
-      alias: entry.alias,
-      ...(entry.hostname ? { hostname: entry.hostname } : {}),
+      alias,
+      ...(hostname ? { hostname } : {}),
       ...(user ? { user } : {}),
       ...(port !== undefined ? { port } : {}),
     });
@@ -99,8 +108,8 @@ async function parseConfigFile(filePath: string, state: ParseState, depth: numbe
     return;
   }
 
-  let currentTargets: MutableHost[] = [];
-  let inGlobalWildcard = false;
+  let currentBlock: ConfigBlock | undefined = { patterns: ['*'] };
+  state.blocks.push(currentBlock);
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = stripComment(rawLine).trim();
@@ -128,57 +137,56 @@ async function parseConfigFile(filePath: string, state: ParseState, depth: numbe
     }
 
     if (keyword === 'match') {
-      currentTargets = [];
-      inGlobalWildcard = false;
+      currentBlock = undefined;
       continue;
     }
 
     if (keyword === 'host') {
       const patterns = splitTokens(value);
-      currentTargets = [];
-      inGlobalWildcard = patterns.includes('*');
+      currentBlock = { patterns };
+      state.blocks.push(currentBlock);
       for (const pattern of patterns) {
         if (/[*?!]/.test(pattern)) {
           continue;
         }
         const valid = validateSshTarget(pattern);
-        if (!valid) {
-          continue;
+        if (valid) {
+          state.aliases.add(valid);
         }
-        let existing = state.hosts.get(valid);
-        if (!existing) {
-          existing = { alias: valid };
-          state.hosts.set(valid, existing);
-        }
-        currentTargets.push(existing);
       }
+      continue;
+    }
+
+    if (!currentBlock) {
       continue;
     }
 
     const unquoted = unquote(value);
     if (keyword === 'hostname') {
-      for (const target of currentTargets) {
-        target.hostname ??= unquoted;
-      }
+      currentBlock.hostname ??= unquoted;
     } else if (keyword === 'user') {
-      if (inGlobalWildcard) {
-        state.wildcardDefaults.user ??= unquoted;
-      }
-      for (const target of currentTargets) {
-        target.user ??= unquoted;
-      }
+      currentBlock.user ??= unquoted;
     } else if (keyword === 'port') {
       const port = Number(unquoted);
       if (Number.isInteger(port) && port >= 1 && port <= 65535) {
-        if (inGlobalWildcard) {
-          state.wildcardDefaults.port ??= port;
-        }
-        for (const target of currentTargets) {
-          target.port ??= port;
-        }
+        currentBlock.port ??= port;
       }
     }
   }
+}
+
+function matchesHostPatterns(alias: string, patterns: string[]) {
+  let matched = false;
+  for (const pattern of patterns) {
+    if (pattern.startsWith('!')) {
+      if (globToRegex(pattern.slice(1)).test(alias)) {
+        return false;
+      }
+    } else if (globToRegex(pattern).test(alias)) {
+      matched = true;
+    }
+  }
+  return matched;
 }
 
 function stripComment(line: string) {

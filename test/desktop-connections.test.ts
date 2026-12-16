@@ -405,6 +405,219 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
   expect(tunnelClosedCount).toBe(1);
 });
 
+test('DELETE during an in-flight SSH reconnect closes the replacement tunnel and returns 404', async (context) => {
+  let openCalls = 0;
+  let closedTunnels = 0;
+  let releaseSecondTunnel!: (tunnel: SshTunnel) => void;
+  const secondTunnelReady = new Promise<SshTunnel>((resolve) => {
+    releaseSecondTunnel = resolve;
+  });
+  const sshOrigin = 'http://127.0.0.1:8917';
+  const mintedToken = '33445566-7788-99aa-bbcc-ddeeff001122';
+
+  const makeTunnel = (localPort: number): SshTunnel => {
+    let open = true;
+    return {
+      localPort,
+      transportOrigin: `http://127.0.0.1:${localPort}`,
+      isOpen: () => open,
+      onClose: () => () => undefined,
+      close: () => {
+        if (open) {
+          open = false;
+          closedTunnels++;
+        }
+        return Promise.resolve();
+      },
+    };
+  };
+
+  const service = createDesktopConnections(desktop, () => true, {
+    runSshBootstrap: () =>
+      Promise.resolve({
+        outcome: 'ready',
+        remoteBind: '127.0.0.1',
+        remoteOrigin: sshOrigin,
+        sessionToken: mintedToken,
+        sessionMaxAge: 86_400,
+      }),
+    openSshTunnel: () => {
+      openCalls++;
+      return openCalls === 1 ? Promise.resolve(makeTunnel(45201)) : secondTunnelReady;
+    },
+  });
+  context.onTestFinished(() => {
+    service.stop();
+    vi.unstubAllGlobals();
+  });
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: URL) => {
+      if (input.pathname === '/api/auth/visit') {
+        return new Response(null, {
+          status: 204,
+          headers: { 'Set-Cookie': `beluga_session=${mintedToken}; Max-Age=86400; HttpOnly` },
+        });
+      }
+      return Response.json({ ok: true });
+    }),
+  );
+
+  const req = async (path: string, method = 'GET', body?: object) => {
+    const response = await service.handle(
+      new Request(desktop + base + path, {
+        method,
+        headers: {
+          Origin: desktop,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body && method !== 'GET' ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+    if (!response) {
+      throw new Error('Expected desktop response.');
+    }
+    return response;
+  };
+
+  const boot = parseNdjsonEvents(
+    await (await req('/ssh/bootstrap', 'POST', { host: 'devbox-main', remotePort: 8917 })).text(),
+  );
+  const bootstrapId = boot.find((event) => event.type === 'ready')?.bootstrapId ?? '';
+  const id = readIdField(
+    await (
+      await req('', 'POST', { kind: 'ssh', host: 'devbox-main', remotePort: 8917, bootstrapId })
+    ).json(),
+  );
+
+  // Start reconnect, delete connection while openSshTunnel is pending, then resolve the tunnel.
+  const reconnectPromise = req(`/${id}/reconnect`, 'POST', {});
+  await vi.waitFor(() => expect(openCalls).toBe(2));
+  expect((await req(`/${id}`, 'DELETE')).status).toBe(204);
+  releaseSecondTunnel(makeTunnel(45202));
+
+  const reconnectRes = await reconnectPromise;
+  expect(reconnectRes.status).toBe(404);
+  expect(closedTunnels).toBe(2);
+});
+
+test('remote 401 marks an SSH connection disconnected and forwards Accept for activity snapshots', async (context) => {
+  const sshOrigin = 'http://127.0.0.1:8917';
+  let currentToken = '44556677-8899-aabb-ccdd-eeff00112233';
+  let return401 = false;
+  let seenAccept: string | null = null;
+
+  const makeTunnel = (localPort: number): SshTunnel => ({
+    localPort,
+    transportOrigin: `http://127.0.0.1:${localPort}`,
+    isOpen: () => true,
+    onClose: () => () => undefined,
+    close: () => Promise.resolve(),
+  });
+
+  const service = createDesktopConnections(desktop, () => true, {
+    runSshBootstrap: () =>
+      Promise.resolve({
+        outcome: 'ready',
+        remoteBind: '127.0.0.1',
+        remoteOrigin: sshOrigin,
+        sessionToken: currentToken,
+        sessionMaxAge: 86_400,
+      }),
+    openSshTunnel: () => Promise.resolve(makeTunnel(45301)),
+  });
+  context.onTestFinished(() => {
+    service.stop();
+    vi.unstubAllGlobals();
+  });
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: URL, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      if (input.pathname === '/api/auth/visit') {
+        return new Response(null, {
+          status: 204,
+          headers: { 'Set-Cookie': `beluga_session=${currentToken}; Max-Age=86400; HttpOnly` },
+        });
+      }
+      if (input.pathname === '/api/conversations/activity') {
+        seenAccept = headers.get('accept');
+        return Response.json({ s1: { running: true, lastActivityAt: '2026-01-01T00:00:00.000Z' } });
+      }
+      if (return401) {
+        return Response.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+      return Response.json({ ok: true });
+    }),
+  );
+
+  const req = async (
+    path: string,
+    method = 'GET',
+    body?: object,
+    headers?: Record<string, string>,
+  ) => {
+    const response = await service.handle(
+      new Request(desktop + base + path, {
+        method,
+        headers: {
+          Origin: desktop,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          ...headers,
+        },
+        ...(body && method !== 'GET' ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+    if (!response) {
+      throw new Error('Expected desktop response.');
+    }
+    return response;
+  };
+
+  const boot = parseNdjsonEvents(
+    await (await req('/ssh/bootstrap', 'POST', { host: 'devbox-main', remotePort: 8917 })).text(),
+  );
+  const bootstrapId = boot.find((event) => event.type === 'ready')?.bootstrapId ?? '';
+  const id = readIdField(
+    await (
+      await req('', 'POST', { kind: 'ssh', host: 'devbox-main', remotePort: 8917, bootstrapId })
+    ).json(),
+  );
+
+  // Activity JSON negotiation forwards Accept header.
+  const activity = await req(`/${id}/api/conversations/activity`, 'GET', undefined, {
+    Accept: 'application/json',
+  });
+  expect(activity.status).toBe(200);
+  expect(seenAccept).toBe('application/json');
+  expect(await activity.json()).toMatchObject({ s1: { running: true } });
+
+  // Expired remote session transitions SSH connection to disconnected so UI offers Reconnect.
+  return401 = true;
+  expect((await req(`/${id}${conversation}`)).status).toBe(401);
+  const listAfter401: unknown = await (await req('')).json();
+  expect(listAfter401).toMatchObject({
+    connections: [
+      {
+        id,
+        status: 'disconnected',
+        disconnectReason: 'Remote session expired. Reconnect to resume.',
+      },
+    ],
+  });
+
+  // Reconnecting with a fresh token restores connected state.
+  currentToken = '55667788-99aa-bbcc-ddee-ff0011223344';
+  return401 = false;
+  expect((await req(`/${id}/reconnect`, 'POST', {})).status).toBe(200);
+  const listAfterReconnect: unknown = await (await req('')).json();
+  expect(listAfterReconnect).toMatchObject({
+    connections: [{ id, status: 'connected' }],
+  });
+});
+
 function parseNdjsonEvents(body: string): Array<{ type: string; bootstrapId?: string }> {
   return body
     .trim()

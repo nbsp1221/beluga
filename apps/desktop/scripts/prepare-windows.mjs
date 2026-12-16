@@ -211,9 +211,28 @@ const keepPaths = new Set([
 const keepDirs = new Set(
   Array.from(piExternal, (pkg) => join(host, 'node_modules', ...pkg.split('/')).toLowerCase()),
 );
-const licenseFilePattern = /^(?:licen[cs]e|notice|copying|third[_-]?party|patents)(?:\.[^.]+)?$/i;
+const noticeDirPattern = /^(?:third[_-]?party[_-]?notices?|licen[cs]es?|notices?)$/i;
+const licenseFilePattern =
+  /^(?:licen[cs]es?|notices?|copying|copyright|third[_-]?party|patents)(?:[._-].*)?$/i;
 
-async function pruneBundledNodeModules(dir) {
+async function collectNoticeFiles(dir, insideNoticeDir = false, results = new Set()) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error('Desktop Host deployment must not contain links.');
+    }
+    if (entry.isDirectory()) {
+      await collectNoticeFiles(full, insideNoticeDir || noticeDirPattern.test(entry.name), results);
+      continue;
+    }
+    if (insideNoticeDir || licenseFilePattern.test(entry.name)) {
+      results.add(full.toLowerCase());
+    }
+  }
+  return results;
+}
+
+async function pruneBundledNodeModules(dir, insideNoticeDir = false) {
   if (keepDirs.has(dir.toLowerCase())) {
     return true;
   }
@@ -224,7 +243,10 @@ async function pruneBundledNodeModules(dir) {
       throw new Error('Desktop Host deployment must not contain links.');
     }
     if (entry.isDirectory()) {
-      const childKept = await pruneBundledNodeModules(full);
+      const childKept = await pruneBundledNodeModules(
+        full,
+        insideNoticeDir || noticeDirPattern.test(entry.name),
+      );
       if (!childKept) {
         await rm(full, { recursive: true, force: true });
       } else {
@@ -232,7 +254,11 @@ async function pruneBundledNodeModules(dir) {
       }
       continue;
     }
-    if (keepPaths.has(full.toLowerCase()) || licenseFilePattern.test(entry.name)) {
+    if (
+      insideNoticeDir ||
+      keepPaths.has(full.toLowerCase()) ||
+      licenseFilePattern.test(entry.name)
+    ) {
       keptAny = true;
       continue;
     }
@@ -241,7 +267,15 @@ async function pruneBundledNodeModules(dir) {
   return keptAny;
 }
 
-await pruneBundledNodeModules(join(host, 'node_modules'));
+const nodeModulesDir = join(host, 'node_modules');
+const noticesBefore = await collectNoticeFiles(nodeModulesDir);
+await pruneBundledNodeModules(nodeModulesDir);
+const noticesAfter = await collectNoticeFiles(nodeModulesDir);
+for (const notice of noticesBefore) {
+  if (!noticesAfter.has(notice)) {
+    throw new Error(`Third-party notice file was pruned unexpectedly: ${notice}`);
+  }
+}
 
 for (const entry of await readdir(host, { recursive: true, withFileTypes: true })) {
   if (entry.isSymbolicLink()) {

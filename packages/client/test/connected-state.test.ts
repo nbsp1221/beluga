@@ -6,6 +6,7 @@ import {
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
 import { createConnectedAgentPresets } from '../src/features/agent-presets/data/connected.js';
+import { createConversationActivity } from '../src/features/conversation/data/activity.js';
 import { createConnectedConversation } from '../src/features/conversation/data/connected.js';
 import { createConversationViews } from '../src/features/conversation/view-registry.js';
 import { createConnectedModelProviders } from '../src/features/model-providers/data/connected.js';
@@ -1458,4 +1459,62 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
 
   controller.abort();
   await Promise.allSettled([newerTextSend, oldPdfSend, retrySecond]);
+});
+
+test('createConversationActivity shares one EventSource across observers until the last unsubscribes', async (context) => {
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  context.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let streamRequests = 0;
+
+  const fetchHost: typeof fetch = (_input, init) => {
+    streamRequests++;
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(
+          encoder.encode(
+            'data: {"s1":{"running":true,"lastActivityAt":"2026-01-01T00:00:00.000Z"}}\n\n',
+          ),
+        );
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            try {
+              streamController.close();
+            } catch {
+              // Ignore.
+            }
+          },
+          { once: true },
+        );
+      },
+    });
+    return Promise.resolve(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+  };
+
+  const activity = createConversationActivity(controller.signal, fetchHost, () =>
+    Promise.resolve(undefined),
+  );
+
+  const releaseFirst = activity.observe();
+  const releaseSecond = activity.observe();
+  await vi.waitFor(() => expect(activity.getSnapshot().s1?.running).toBe(true));
+  expect(streamRequests).toBe(1);
+
+  // Releasing one observer keeps the shared stream and snapshot intact.
+  releaseFirst();
+  expect(activity.getSnapshot().s1?.running).toBe(true);
+
+  // Releasing the last observer closes the stream and clears the snapshot.
+  releaseSecond();
+  expect(activity.getSnapshot()).toEqual({});
+  controller.abort();
 });
