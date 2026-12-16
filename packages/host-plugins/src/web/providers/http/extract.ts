@@ -1,6 +1,5 @@
 import htmlEncodingSniffer from 'html-encoding-sniffer';
 import { WebError } from '../../contract.js';
-import { extractHtmlContent } from './extract-html.js';
 
 export interface ExtractedWebContent {
   readonly contentType: string;
@@ -139,5 +138,6 @@ export async function extractWebContent({
     };
   }
 
+  const { extractHtmlContent } = await import('./extract-html.js');
   return extractHtmlContent({ bytes, mime, ...(charset ? { charset } : {}), url });
 }

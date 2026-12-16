@@ -58,6 +58,7 @@ export function AccessMode({
   onChange,
   preview,
   disabled,
+  hostLabel,
 }: {
   mobile: boolean;
   value: AccessModeId;
@@ -65,6 +66,7 @@ export function AccessMode({
   onChange(this: void, mode: AccessModeId): void | Promise<void>;
   preview?: boolean;
   disabled?: boolean;
+  hostLabel?: string;
 }) {
   const id = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -165,10 +167,17 @@ export function AccessMode({
         <Dialog open={confirming} onOpenChange={setConfirming}>
           <DialogContent showCloseButton={false} initialFocus={cancelRef} finalFocus={triggerRef}>
             <DialogHeader>
-              <DialogTitle>{preview ? 'Preview Full access?' : 'Enable Full access?'}</DialogTitle>
+              <DialogTitle>
+                {preview
+                  ? 'Preview Full access?'
+                  : hostLabel
+                    ? `Enable Full access on ${hostLabel}?`
+                    : 'Enable Full access?'}
+              </DialogTitle>
               <DialogDescription>
-                Full access lets this agent run commands with the Host account’s permissions,
-                including reading, changing, and deleting files outside the workspace.
+                Full access lets this agent run commands{hostLabel ? ` on ${hostLabel}` : ''} with
+                the Host account’s permissions, including reading, changing, and deleting files
+                outside the workspace.
                 {preview
                   ? ' This preview does not change Host permissions.'
                   : ' This grant stays with this conversation, even after the Host restarts.'}

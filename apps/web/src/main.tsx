@@ -13,10 +13,13 @@ type HotDisposal = { dispose(callback: () => Promise<void>): void };
 async function start() {
   const connected =
     document.querySelector('meta[name="beluga-mode"][content="connected"]') !== null;
-  const login = connected && window.location.pathname === '/login';
-  if (connected && !login && !(await visitSite())) {
+  const desktop = document.querySelector('meta[name="beluga-desktop"]');
+  const desktopModule = desktop ? import('./desktop-product.tsx') : undefined;
+  const login = connected && !desktop && window.location.pathname === '/login';
+  if (connected && !desktop && !login && !(await visitSite())) {
     return;
   }
+  const removeContextMenuGuard = desktop ? installDesktopContextMenuGuard() : undefined;
   const container = document.getElementById('root');
   if (!container) {
     throw new Error('The Beluga root element is missing.');
@@ -32,9 +35,7 @@ async function start() {
           <TooltipProvider delay={500}>
             {desktop ? (
               <MemoryRouter key={desktop.id} initialEntries={[desktop.path]}>
-                {desktop.id === 'local' && trackLocalRoute && (
-                  <DesktopRoute track={trackLocalRoute} />
-                )}
+                {trackRoute && <DesktopRoute id={desktop.id} track={trackRoute} />}
                 {content}
               </MemoryRouter>
             ) : (
@@ -46,21 +47,18 @@ async function start() {
     );
   };
 
-  let trackLocalRoute: ((path: string) => void) | undefined;
-  const desktop = document.querySelector('meta[name="beluga-desktop"]');
-  const product = desktop
+  let trackRoute: ((id: string, path: string) => void) | undefined;
+  const product = desktopModule
     ? await (
-        await import('./desktop-product.tsx')
-      ).createDesktopProduct(({ runtime, remote, path }) =>
-        render(runtime, { id: remote?.id ?? 'local', path }),
-      )
+        await desktopModule
+      ).createDesktopProduct(({ id, runtime, path }) => render(runtime, { id, path }))
     : login
       ? undefined
       : await (await import('./product.ts')).createProduct(connected);
 
   if (product && 'initial' in product) {
-    trackLocalRoute = product.trackLocalRoute;
-    render(product.initial.runtime, { id: 'local', path: product.initial.path });
+    trackRoute = product.trackRoute;
+    render(product.initial.runtime, { id: product.initial.id, path: product.initial.path });
   } else {
     render(product);
   }
@@ -68,15 +66,38 @@ async function start() {
   // Vite awaits disposal before loading the replacement module.
   const hot: HotDisposal | undefined = import.meta.hot;
   hot?.dispose(async () => {
+    removeContextMenuGuard?.();
     root.unmount();
     await product?.dispose();
   });
 }
 
-function DesktopRoute({ track }: { track: (path: string) => void }) {
+function DesktopRoute({ id, track }: { id: string; track: (id: string, path: string) => void }) {
   const { pathname, search, hash } = useLocation();
-  useLayoutEffect(() => track(pathname + search + hash), [pathname, search, hash, track]);
+  useLayoutEffect(() => track(id, pathname + search + hash), [id, pathname, search, hash, track]);
   return null;
+}
+
+function installDesktopContextMenuGuard() {
+  const onContextMenu = (event: MouseEvent) => {
+    if (event.defaultPrevented) {
+      return;
+    }
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')
+    ) {
+      return;
+    }
+    if (window.getSelection()?.toString().trim()) {
+      return;
+    }
+    event.preventDefault();
+  };
+
+  window.addEventListener('contextmenu', onContextMenu);
+  return () => window.removeEventListener('contextmenu', onContextMenu);
 }
 
 void start().catch((error: unknown) => {

@@ -89,12 +89,14 @@ export function Conversation({
   workspaceClient,
   agentPresets,
   modelProviders,
+  hostLabel,
 }: {
   client: ConversationClient;
   views: ConversationViews;
   workspaceClient: WorkspaceClient;
   agentPresets?: AgentPresetsClient;
   modelProviders?: ModelProvidersClient;
+  hostLabel?: string;
 }) {
   const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
   const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
@@ -162,8 +164,10 @@ export function Conversation({
   );
 
   useEffect(() => {
-    document.title = `${mobile && !routeId ? 'Chats' : session ? sessionTitle(session) : 'Session not found'} · Beluga`;
-  }, [mobile, routeId, session]);
+    const pageTitle =
+      mobile && !routeId ? 'Chats' : session ? sessionTitle(session) : 'Session not found';
+    document.title = hostLabel ? `${pageTitle} · ${hostLabel} · Beluga` : `${pageTitle} · Beluga`;
+  }, [hostLabel, mobile, routeId, session]);
 
   if (!session) {
     return (
@@ -359,6 +363,7 @@ export function Conversation({
                     : undefined
                 }
                 accessModes={accessModes}
+                hostLabel={hostLabel}
                 models={models?.models}
                 defaultModel={models?.defaultModel}
                 onModeChange={setMode}

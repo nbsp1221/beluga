@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { type Runtime, createRuntime } from '@workspace/runtime';
 import { type TestContext, expect, test, vi } from 'vitest';
 import { createAccessCodeVerifier } from '../src/auth/access-code.js';
-import { createAccessCodeAuth } from '../src/auth/host.js';
+import { createAccessCodeAuth, issueAccessCode, issueAccessCodeSession } from '../src/auth/host.js';
 
 const origin = 'https://beluga.example';
 const accessCode = 'test-only-random-access-code';
@@ -139,4 +139,39 @@ test('rejects sessions and credentials from before an access-code rotation', asy
   expect(
     (await afterRotation.http.fetch(post('/api/auth/login', '', origin, { code: newCode }))).status,
   ).toBe(204);
+});
+
+test('mints an SSH session accepted by auth-access-code and revoked when rotated', async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beluga-ssh-auth-'));
+  const verifierPath = join(dir, 'access-code.json');
+  const databasePath = join(dir, 'auth.sqlite');
+  let runtime: Awaited<ReturnType<typeof createRuntime>> | undefined;
+  context.onTestFinished(async () => {
+    await runtime?.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await issueAccessCode(verifierPath, false);
+  const minted = await issueAccessCodeSession({ origin, databasePath, verifierPath });
+  expect(minted.token).toMatch(/^[\da-f-]{36}$/i);
+  expect(minted.maxAge).toBe(86_400);
+
+  const { readAccessCodeVerifier } = await import('../src/auth/host.js');
+  runtime = await createRuntime([
+    createAccessCodeAuth({
+      origin,
+      databasePath,
+      loadVerifier: () => readAccessCodeVerifier(verifierPath),
+    }),
+  ]);
+  const auth = runtime.get('auth');
+  assert(auth.http);
+  expect(
+    (await auth.http.fetch(post('/api/auth/visit', `beluga_session=${minted.token}`))).status,
+  ).toBe(204);
+
+  await issueAccessCode(verifierPath, true);
+  expect(
+    (await auth.http.fetch(post('/api/auth/visit', `beluga_session=${minted.token}`))).status,
+  ).toBe(401);
 });

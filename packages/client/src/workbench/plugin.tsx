@@ -23,3 +23,4 @@ export function createWorkbenchPlugin(defaultSidebarOpen?: boolean): Plugin {
 }
 
 export const workbenchClient = createWorkbenchPlugin();
+export { useLayout } from './contract.js';

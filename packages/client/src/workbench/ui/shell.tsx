@@ -61,6 +61,35 @@ export function Workbench({
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsRequest, setSettingsRequest] = useState<
+    { id: number; section: string } | undefined
+  >(undefined);
+  const settingsRequestIdRef = useRef(0);
+
+  const openSettings = (sectionId = 'general') => {
+    settingsRequestIdRef.current += 1;
+    setSettingsRequest({ id: settingsRequestIdRef.current, section: sectionId });
+    setSettingsOpen(true);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.isComposing &&
+        event.key === ',' &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        event.preventDefault();
+        setSettingsOpen((current) => !current);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const active = entries.find(
     (entry) => location.pathname === entry.path || location.pathname.startsWith(`${entry.path}/`),
@@ -166,6 +195,7 @@ export function Workbench({
         panels,
         activePanel: panel?.id ?? null,
         togglePanel,
+        openSettings,
       }}
     >
       <a
@@ -183,6 +213,9 @@ export function Workbench({
           settings={settings}
           mobile={mobile}
           hidden={mobileDetail}
+          settingsOpen={settingsOpen}
+          onSettingsOpenChange={setSettingsOpen}
+          settingsRequest={settingsRequest}
         />
         <div ref={frameRef} className="min-h-0 min-w-0 flex-1">
           <ResizablePanelGroup
@@ -314,11 +347,17 @@ function WorkbenchNavigation({
   settings,
   mobile,
   hidden,
+  settingsOpen,
+  onSettingsOpenChange,
+  settingsRequest,
 }: {
   entries: ReturnType<Destinations['getSnapshot']>;
   settings: ReturnType<Destinations['getSettings']>;
   mobile: boolean;
   hidden: boolean;
+  settingsOpen: boolean;
+  onSettingsOpenChange: (open: boolean) => void;
+  settingsRequest?: { id: number; section: string };
 }) {
   return (
     <nav
@@ -384,6 +423,9 @@ function WorkbenchNavigation({
         sections={settings}
         mobile={mobile}
         triggerClassName={mobile ? mobileNavigationButtonClassName : undefined}
+        open={settingsOpen}
+        onOpenChange={onSettingsOpenChange}
+        requestedSection={settingsRequest}
       />
     </nav>
   );
