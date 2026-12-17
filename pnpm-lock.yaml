@@ -42,6 +42,9 @@ catalogs:
     react-router:
       specifier: 8.5.1
       version: 8.5.1
+    ssh-config:
+      specifier: 5.3.2
+      version: 5.3.2
     typescript:
       specifier: 6.0.3
       version: 6.0.3
@@ -147,6 +150,9 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.16
+      ssh-config:
+        specifier: 'catalog:'
+        version: 5.3.2
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -5686,6 +5692,10 @@ packages:
   space-separated-tokens@2.0.2:
     resolution: {integrity: sha512-PEGlAwrG8yXGXRjW32fGbg66JAlOAwbObuqVoJpv/mRgoWDQfgH1wDPvtzWyUSNAXBGSk8h755YDbbcEy3SH2Q==}
 
+  ssh-config@5.3.2:
+    resolution: {integrity: sha512-yChZWSPB4rD4RkOLZ1MKCEv7+q25+PlnqvowTonARAdoCQKH2aMi8wt5QteXHorsqQWpqFWXpV0Y245PjULnzg==}
+    engines: {node: '>= 14.18.0'}
+
   standardwebhooks@1.1.1:
     resolution: {integrity: sha512-bCbX9ZEyFkWPsRz7Bl3NuQUJohmwGSev/yhr7vhaGPlc4AfIrspIRa6cPTBuI1ItmrTDJ4d/S2hCsfe4+vQGnQ==}
 
@@ -6533,7 +6543,7 @@ snapshots:
       '@csstools/css-color-parser': 4.2.7(@csstools/css-parser-algorithms@4.0.2(@csstools/css-tokenizer@4.0.2))(@csstools/css-tokenizer@4.0.2)
       '@csstools/css-parser-algorithms': 4.0.2(@csstools/css-tokenizer@4.0.2)
       '@csstools/css-tokenizer': 4.0.2
-      lru-cache: 11.5.3
+      lru-cache: 11.6.0
 
   '@asamuzakjp/dom-selector@6.8.1':
     dependencies:
@@ -6541,7 +6551,7 @@ snapshots:
       bidi-js: 1.1.0
       css-tree: 3.2.1
       is-potential-custom-element-name: 1.0.1
-      lru-cache: 11.5.3
+      lru-cache: 11.6.0
 
   '@asamuzakjp/nwsapi@2.3.9': {}
 
@@ -9565,7 +9575,7 @@ snapshots:
       '@asamuzakjp/css-color': 4.1.2
       '@csstools/css-syntax-patches-for-csstree': 1.1.16(css-tree@3.2.1)
       css-tree: 3.2.1
-      lru-cache: 11.5.3
+      lru-cache: 11.6.0
 
   csstype@3.2.3: {}
 
@@ -11922,6 +11932,8 @@ snapshots:
   source-map@0.6.1: {}
 
   space-separated-tokens@2.0.2: {}
+
+  ssh-config@5.3.2: {}
 
   standardwebhooks@1.1.1:
     dependencies:

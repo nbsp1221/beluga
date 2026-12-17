@@ -23,6 +23,7 @@
     "@workspace/host-server": "workspace:*",
     "@workspace/protocol": "workspace:*",
     "hono": "catalog:",
+    "ssh-config": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
