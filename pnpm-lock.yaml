@@ -48,9 +48,6 @@ catalogs:
     react-router:
       specifier: 8.5.1
       version: 8.5.1
-    ssh-config:
-      specifier: 5.3.2
-      version: 5.3.2
     typescript:
       specifier: 6.0.3
       version: 6.0.3
@@ -159,9 +156,6 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.16
-      ssh-config:
-        specifier: 'catalog:'
-        version: 5.3.2
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -5724,10 +5718,6 @@ packages:
 
   space-separated-tokens@2.0.2:
     resolution: {integrity: sha512-PEGlAwrG8yXGXRjW32fGbg66JAlOAwbObuqVoJpv/mRgoWDQfgH1wDPvtzWyUSNAXBGSk8h755YDbbcEy3SH2Q==}
-
-  ssh-config@5.3.2:
-    resolution: {integrity: sha512-yChZWSPB4rD4RkOLZ1MKCEv7+q25+PlnqvowTonARAdoCQKH2aMi8wt5QteXHorsqQWpqFWXpV0Y245PjULnzg==}
-    engines: {node: '>= 14.18.0'}
 
   standardwebhooks@1.1.1:
     resolution: {integrity: sha512-bCbX9ZEyFkWPsRz7Bl3NuQUJohmwGSev/yhr7vhaGPlc4AfIrspIRa6cPTBuI1ItmrTDJ4d/S2hCsfe4+vQGnQ==}
@@ -11993,8 +11983,6 @@ snapshots:
   source-map@0.6.1: {}
 
   space-separated-tokens@2.0.2: {}
-
-  ssh-config@5.3.2: {}
 
   standardwebhooks@1.1.1:
     dependencies:

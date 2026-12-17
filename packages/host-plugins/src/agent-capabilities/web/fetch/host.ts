@@ -405,7 +405,12 @@ function matchesSnapshotUrl(entry: CachedSnapshot, url: string, canonicalUrl: st
 function createSnapshotCache(maxEntries: number, ttlMs: number) {
   const enabled = maxEntries >= 1 && ttlMs >= 1;
   const entries = enabled
-    ? new LRUCache<string, CachedSnapshot>({ max: maxEntries, ttl: ttlMs })
+    ? new LRUCache<string, CachedSnapshot>({
+        max: maxEntries,
+        ttl: ttlMs,
+        ttlResolution: 0,
+        perf: { now: () => Date.now() },
+      })
     : undefined;
 
   return {
@@ -444,6 +449,7 @@ function createSnapshotCache(maxEntries: number, ttlMs: number) {
       if (!entries) {
         return;
       }
+      entries.purgeStale();
       const key = `${scopeId}\0${url}\0${version}`;
       entries.set(key, {
         scopeId,

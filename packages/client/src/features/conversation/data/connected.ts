@@ -138,10 +138,18 @@ export function createConnectedConversation({
 
   const update = (id: string, change: (session: Session) => Session) => {
     const snapshot = getSnapshot();
-    publish({
-      ...snapshot,
-      sessions: snapshot.sessions.map((session) => (session.id === id ? change(session) : session)),
-    });
+    const index = snapshot.sessions.findIndex((session) => session.id === id);
+    if (index < 0) {
+      return;
+    }
+    const current = snapshot.sessions[index];
+    const next = change(current);
+    if (next === current) {
+      return;
+    }
+    const sessions = snapshot.sessions.slice();
+    sessions[index] = next;
+    publish({ ...snapshot, sessions });
   };
 
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);

@@ -606,3 +606,48 @@ test('validates url and offset arguments and enforces authorization before calli
   );
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+test('purges expired entries before inserting so a recently accessed stale snapshot cannot evict a valid one', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  let nextFetch = 0;
+  const fetchMock = vi.fn(({ url }: WebFetchRequest) => {
+    nextFetch += 1;
+    return Promise.resolve<WebFetchResult>({
+      url,
+      finalUrl: url,
+      redirectCount: 0,
+      contentType: 'text/plain',
+      content: `payload-${nextFetch}-0123456789abcdefghijklmnopqrstuvwxyz`,
+      truncated: false,
+    });
+  });
+
+  const { runtime, run } = await setupFetchTool(fetchMock, {
+    maxChars: 120,
+    maxDocumentChars: 500,
+    snapshotCacheSize: 2,
+    snapshotTtlMs: 1_000,
+  });
+  onTestFinished(() => {
+    vi.useRealTimers();
+    return runtime.dispose();
+  });
+
+  // Insert A at t=0, insert B at t=600ms, touch A at t=700ms so A is MRU but still expires at t=1000ms.
+  await run({ url: 'https://cache.example/a' }, 'call-a');
+  await vi.advanceTimersByTimeAsync(600);
+  await run({ url: 'https://cache.example/b' }, 'call-b');
+  await vi.advanceTimersByTimeAsync(100);
+  await run({ url: 'https://cache.example/a', offset: 11 }, 'call-a-touch');
+
+  // At t=1100ms, A has expired while B is valid until t=1600ms. Inserting C must purge A, not evict B.
+  await vi.advanceTimersByTimeAsync(400);
+  await run({ url: 'https://cache.example/c' }, 'call-c');
+
+  const continuedB = await run({ url: 'https://cache.example/b', offset: 11 }, 'call-b-cont');
+  assert(typeof continuedB === 'string');
+  expect(continuedB).toContain('123456789abcdefghijklmnopqrstuvwxyz');
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+});

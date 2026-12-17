@@ -1,18 +1,11 @@
 import {
+  type ScrollToOptions,
   type VirtualItem,
-  Virtualizer,
-  elementScroll,
-  observeElementOffset,
   observeElementRect,
+  useVirtualizer,
 } from '@tanstack/react-virtual';
-import { type RefObject, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
-import { createStore } from '../../state/store.js';
+import { type RefObject, useEffect, useRef } from 'react';
 import type { LedgerRow } from './ledger-rows.js';
-
-interface VirtualSnapshot {
-  items: readonly VirtualItem[];
-  totalSize: number;
-}
 
 const initialRect = { width: 800, height: 600 };
 
@@ -25,106 +18,67 @@ const observeViewportRect: typeof observeElementRect = (instance, cb) =>
     );
   });
 
-function readSnapshot(instance: Virtualizer<HTMLDivElement, HTMLTableRowElement>): VirtualSnapshot {
-  return {
-    items: instance.getVirtualItems(),
-    totalSize: instance.getTotalSize(),
-  };
-}
-
-function sameSnapshot(left: VirtualSnapshot, right: VirtualSnapshot) {
-  if (left.totalSize !== right.totalSize || left.items.length !== right.items.length) {
-    return false;
-  }
-  for (let i = 0; i < left.items.length; i += 1) {
-    const a = left.items[i];
-    const b = right.items[i];
-    if (a.key !== b.key || a.index !== b.index || a.start !== b.start || a.end !== b.end) {
-      return false;
-    }
-  }
-  return true;
+export interface LedgerVirtualizerResult {
+  items: readonly VirtualItem[];
+  totalSize: number;
+  measureElement: (node: HTMLTableRowElement | null) => void;
+  scrollToIndex: (
+    index: number,
+    options?: { align?: 'auto' | 'start' | 'center' | 'end'; behavior?: ScrollBehavior },
+  ) => void;
+  scrollToOffset: (offset: number, options?: ScrollToOptions) => void;
+  scrollToEnd: (options?: { behavior?: ScrollBehavior }) => void;
+  isAtEnd: (threshold?: number) => boolean;
 }
 
 export function useLedgerVirtualizer({
   rows,
   rowHeight,
+  scrollMargin,
+  anchorTo,
+  followOnAppend,
   viewportRef,
-  scrollToRowRef,
 }: {
   rows: readonly LedgerRow[];
   rowHeight: number;
+  scrollMargin: number;
+  anchorTo: 'start' | 'end';
+  followOnAppend: boolean;
   viewportRef: RefObject<HTMLDivElement | null>;
-  scrollToRowRef: RefObject<((index: number, align: 'auto' | 'end') => void) | null>;
-}): VirtualSnapshot {
-  const [controller] = useState(() => {
-    let publish!: (next: VirtualSnapshot) => void;
-    let getSnapshot!: () => VirtualSnapshot;
-    const instance = new Virtualizer<HTMLDivElement, HTMLTableRowElement>({
-      count: rows.length,
-      getScrollElement: () => null,
-      estimateSize: () => rowHeight,
-      overscan: 12,
-      getItemKey: (index) => rows[index].key,
-      observeElementRect: observeViewportRect,
-      observeElementOffset,
-      scrollToFn: elementScroll,
-      initialRect,
-      onChange: (current) => {
-        const next = readSnapshot(current);
-        if (!sameSnapshot(getSnapshot(), next)) {
-          publish(next);
-        }
-      },
-    });
-    const store = createStore<VirtualSnapshot>(readSnapshot(instance));
-    publish = store.publish;
-    getSnapshot = store.getSnapshot;
-    return { instance, store };
+}): LedgerVirtualizerResult {
+  'use no memo';
+  // TanStack Virtual exposes an imperative instance; isolate it in a `'use no memo'` hook.
+  // oxlint-disable-next-line react/incompatible-library
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLTableRowElement>({
+    count: rows.length,
+    getScrollElement: () => viewportRef.current,
+    estimateSize: () => rowHeight,
+    measureElement: (element) => element.getBoundingClientRect().height || rowHeight,
+    overscan: 12,
+    getItemKey: (index) => rows[index].key,
+    observeElementRect: observeViewportRect,
+    initialRect,
+    scrollMargin,
+    anchorTo,
+    followOnAppend,
+    scrollEndThreshold: 8,
   });
 
-  useLayoutEffect(() => {
-    const { instance, store } = controller;
-    instance.setOptions({
-      count: rows.length,
-      getScrollElement: () => viewportRef.current,
-      estimateSize: () => rowHeight,
-      overscan: 12,
-      getItemKey: (index) => rows[index].key,
-      observeElementRect: observeViewportRect,
-      observeElementOffset,
-      scrollToFn: elementScroll,
-      initialRect,
-      onChange: (current) => {
-        const next = readSnapshot(current);
-        if (!sameSnapshot(store.getSnapshot(), next)) {
-          store.publish(next);
-        }
-      },
-    });
-    instance._willUpdate();
-    const next = readSnapshot(instance);
-    if (!sameSnapshot(store.getSnapshot(), next)) {
-      store.publish(next);
-    }
-    scrollToRowRef.current = (index, align) => {
-      instance.scrollToIndex(index, { align });
-    };
-  }, [controller, rowHeight, rows, scrollToRowRef, viewportRef]);
-
+  const previousRowHeightRef = useRef(rowHeight);
   useEffect(() => {
-    const { instance, store } = controller;
-    const cleanup = instance._didMount();
-    instance._willUpdate();
-    const next = readSnapshot(instance);
-    if (!sameSnapshot(store.getSnapshot(), next)) {
-      store.publish(next);
+    if (previousRowHeightRef.current !== rowHeight) {
+      previousRowHeightRef.current = rowHeight;
+      virtualizer.measure();
     }
-    return () => {
-      cleanup();
-      scrollToRowRef.current = null;
-    };
-  }, [controller, scrollToRowRef]);
+  }, [rowHeight, virtualizer]);
 
-  return useSyncExternalStore(controller.store.subscribe, controller.store.getSnapshot);
+  return {
+    items: virtualizer.getVirtualItems(),
+    totalSize: virtualizer.getTotalSize(),
+    measureElement: virtualizer.measureElement,
+    scrollToIndex: virtualizer.scrollToIndex,
+    scrollToOffset: virtualizer.scrollToOffset,
+    scrollToEnd: virtualizer.scrollToEnd,
+    isAtEnd: virtualizer.isAtEnd,
+  };
 }

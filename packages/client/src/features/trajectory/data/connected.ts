@@ -48,6 +48,7 @@ export function createConnectedTrajectory(
 
       let etag: string | null = null;
       let latestPage: TrajectoryPage | undefined;
+      let lastPublishedPage: TrajectoryPage | undefined;
       let hasLoaded = observedQueries.get(id) === query;
       let loadingEarlier = false;
       const path = `${CONVERSATION_PATH}/${encodeURIComponent(id)}/trajectory`;
@@ -122,6 +123,7 @@ export function createConnectedTrajectory(
         retry: false,
         refetchOnWindowFocus: false,
         refetchIntervalInBackground: false,
+        notifyOnChangeProps: ['data', 'status', 'error'],
         refetchInterval: (q) =>
           q.state.data?.requests.some(({ request }) => request.status === 'in-progress')
             ? 750
@@ -156,9 +158,13 @@ export function createConnectedTrajectory(
           return;
         }
         const page = result.data;
+        const current = snapshot();
+        if (current.phase === 'live' && page === lastPublishedPage) {
+          return;
+        }
         hasLoaded = true;
         observedQueries.set(id, query);
-        const current = snapshot();
+        lastPublishedPage = page;
         const first = page.requests.at(0)?.turn;
         const overlaps = page.requests.some(({ request }) =>
           current.requests.some((cached) => cached.request.id === request.id),

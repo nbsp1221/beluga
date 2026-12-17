@@ -12,7 +12,6 @@ export function callGroup(
 }
 
 export type LedgerRow =
-  | { kind: 'earlier'; key: string }
   | {
       kind: 'record';
       key: string;
@@ -49,23 +48,18 @@ export type LedgerRow =
 
 export function buildLedgerRows({
   turns,
-  hasEarlier,
   term,
   foldedTurns,
   foldedCalls,
   matches,
 }: {
   turns: TrajectorySnapshot['requests'];
-  hasEarlier: boolean;
   term: string;
   foldedTurns: ReadonlySet<string>;
   foldedCalls: ReadonlySet<string>;
   matches?: ReadonlySet<string>;
 }): LedgerRow[] {
   const rows: LedgerRow[] = [];
-  if (hasEarlier) {
-    rows.push({ kind: 'earlier', key: 'earlier' });
-  }
 
   for (const turn of turns) {
     const { request, turn: turnNumber } = turn;

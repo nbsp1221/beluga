@@ -20,6 +20,7 @@ export function createConnectedModelProviders(
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
   }),
 ): ModelProvidersClient {
+  queryClient.setQueryDefaults(queryKey, { gcTime: Infinity });
   queryClient.setQueryData(queryKey, initial);
 
   const getSnapshot = () => queryClient.getQueryData<ModelCatalog>(queryKey) ?? initial;

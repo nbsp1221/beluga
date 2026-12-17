@@ -18,6 +18,7 @@ export function createConnectedAgentPresets(
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
   }),
 ): AgentPresetsClient {
+  queryClient.setQueryDefaults(queryKey, { gcTime: Infinity });
   queryClient.setQueryData(queryKey, initial);
 
   const getSnapshot = () => queryClient.getQueryData<AgentPresets>(queryKey) ?? initial;

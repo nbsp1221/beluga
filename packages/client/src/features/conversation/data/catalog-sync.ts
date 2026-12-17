@@ -90,6 +90,7 @@ export function observeConversationUsage({
     refetchOnWindowFocus: false,
     refetchInterval: 1500,
     refetchIntervalInBackground: false,
+    notifyOnChangeProps: ['data', 'status'],
     queryFn: async ({ signal: querySignal }) => {
       const etag = usageEtags.get(id);
       const response = await fetchHost(path, {
