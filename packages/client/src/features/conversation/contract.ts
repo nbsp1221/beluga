@@ -141,6 +141,7 @@ export interface ConversationClient {
   setRunSettings?(this: void, id: string, settings: RunSettings): Promise<void>;
   setAccessMode?(this: void, id: string, mode: AccessMode): Promise<void>;
   updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
+  refreshCatalog?(this: void): Promise<void>;
   pruneWorkspaceSessions?(this: void, workspaceId: string): void;
   observeSession?(this: void, id: string): () => void;
   observeUsage?(this: void, id: string): () => void;

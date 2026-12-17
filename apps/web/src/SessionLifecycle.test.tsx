@@ -159,9 +159,11 @@ test('removing the last workspace preserves unsent drafts, shows WorkspaceStart,
   const archivedLink = await screen.findByRole('link', { name: 'Explore the project' });
   expect(archivedLink).toBeVisible();
 
-  // Opening the archived conversation with 0 active workspaces still renders the read-only Restore bar.
+  // Opening the archived conversation with 0 active workspaces still renders the read-only Restore bar and Chat/Trajectory tabs.
   await user.click(archivedLink);
   expect(await screen.findByText(/This conversation is archived\./i)).toBeVisible();
+  expect(screen.getByRole('tab', { name: 'Chat' })).toBeVisible();
+  expect(screen.getByRole('tab', { name: 'Trajectory' })).toBeVisible();
 
   // Restoring brings back the parent demo workspace too.
   await user.click(screen.getByRole('button', { name: 'Restore' }));
@@ -313,4 +315,147 @@ test('connected mode resolves direct archived URLs and navigates to a fresh draf
 
   expect(await screen.findByRole('textbox', { name: 'Message' })).toBeVisible();
   expect(screen.getByTestId('location')).not.toHaveTextContent(persistedInitialId);
+});
+
+test('reassigns detached demo drafts to a surviving workspace and opens a fresh draft when archiving the last demo conversation', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const { product } = await renderApp(['/chat']);
+  onTestFinished(() => product.dispose());
+
+  const workspaces = product.get('workspaces');
+  const secondWorkspaceId = await workspaces.addWorkspace('Backup project');
+
+  // Draft in Example project, then remove Example project and reassign to Backup project.
+  const composer = screen.getByRole('textbox', { name: 'Message' });
+  composer.focus();
+  await user.keyboard('Draft kept across removal');
+
+  const exampleButton = await screen.findByRole('button', { name: 'Example project' });
+  await user.pointer({ target: exampleButton, keys: '[MouseRight]' });
+  await user.click(await screen.findByRole('menuitem', { name: 'Remove workspace' }));
+  const dialog = await screen.findByRole('dialog', { name: /Remove workspace/i });
+  await user.click(within(dialog).getByRole('button', { name: 'Remove workspace' }));
+
+  const conversation = product.get('conversation');
+  const detachedDraft = conversation.getSnapshot().sessions.find((s) => s.isDraft);
+  expect(detachedDraft?.workspaceId).toBeNull();
+  expect(detachedDraft?.draft).toBe('Draft kept across removal');
+
+  if (!detachedDraft) {
+    throw new Error('Expected detached draft.');
+  }
+  conversation.setDraftConfiguration?.(detachedDraft.id, secondWorkspaceId);
+  expect(
+    conversation.getSnapshot().sessions.find((s) => s.id === detachedDraft.id)?.workspaceId,
+  ).toBe(secondWorkspaceId);
+
+  // Send the draft so no drafts remain, then archive that final active conversation.
+  await conversation.send(detachedDraft.id, { mode: 'code', attachments: [] });
+  await openMenu(
+    user,
+    await screen.findByRole('button', { name: 'Actions for Draft kept across removal' }),
+  );
+  await user.click(await screen.findByRole('menuitem', { name: 'Archive' }));
+
+  // A fresh editable draft is created cleanly under the surviving workspace without rejection.
+  expect(await screen.findByRole('textbox', { name: 'Message' })).toBeVisible();
+});
+
+test('Show archived refreshes catalog to discover conversations archived by another window', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let peerArchivedAt: string | null = null;
+  let catalogRequests = 0;
+
+  const fetchHost: typeof fetch = (input, init) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      'http://localhost',
+    );
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.pathname === '/api/conversations' && method === 'GET') {
+      catalogRequests += 1;
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'project', path: '/srv/project' }],
+          sessions: [
+            {
+              id: 'peer-session',
+              title: 'Peer archived chat',
+              workspaceId: 'ws-1',
+              agentPresetId: 'standard',
+              agentPresetName: 'Standard',
+              agentPresetVersion: 1,
+              agentPresetCapabilities: [],
+              runSettings: { model: 'demo/m', effort: 'default' },
+              accessMode: 'read-only',
+              createdOrder: 1,
+              pinnedAt: null,
+              archivedAt: peerArchivedAt,
+            },
+          ],
+          models: [{ id: 'demo/m', name: 'Demo', providerName: 'Demo', efforts: ['default'] }],
+          defaultModel: 'demo/m',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          presets: [
+            {
+              id: 'standard',
+              version: 1,
+              name: 'Standard',
+              description: '',
+              instructions: 'Help.',
+              capabilities: [],
+            },
+          ],
+          capabilities: [],
+          defaultPresetId: 'standard',
+        }),
+      );
+    }
+    if (url.pathname === '/api/providers') {
+      return Promise.resolve(Response.json({ providers: [], defaultModel: 'demo/m' }));
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { headers: { 'Content-Type': 'text/event-stream' } }),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  expect(await screen.findByRole('link', { name: 'Peer archived chat' })).toBeVisible();
+  expect(catalogRequests).toBe(1);
+
+  // Another window archives the conversation on the Host.
+  peerArchivedAt = '2026-12-17T00:00:00.000Z';
+
+  await openMenu(user, screen.getByRole('button', { name: 'View options' }));
+  await user.click(await screen.findByRole('menuitem', { name: 'Show archived' }));
+
+  const archivedRegion = await screen.findByRole('region', { name: 'Archived' });
+  expect(
+    await within(archivedRegion).findByRole('link', { name: 'Peer archived chat' }),
+  ).toBeVisible();
+  expect(catalogRequests).toBe(2);
 });

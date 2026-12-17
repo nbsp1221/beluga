@@ -106,16 +106,18 @@ export function createConnectedConversation({
     sessions: [initial, ...savedSessions],
   });
   const activity = createConversationActivity(signal, fetchHost, request);
-  const refreshMissingSessions = createMissingSessionRefresher({
+  const draftBindings: DraftBindings = new Map();
+  const catalogSync = createCatalogSync({
     signal,
     request,
     activity,
     workspaces,
+    draftBindings,
     getSnapshot,
     publish,
   });
 
-  activity.subscribe(() => void refreshMissingSessions());
+  activity.subscribe(() => void catalogSync.refreshOnActivity());
 
   const update = (id: string, change: (session: Session) => Session) => {
     const snapshot = getSnapshot();
@@ -124,8 +126,6 @@ export function createConnectedConversation({
       sessions: snapshot.sessions.map((session) => (session.id === id ? change(session) : session)),
     });
   };
-
-  const draftBindings: DraftBindings = new Map();
 
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
 
@@ -139,10 +139,12 @@ export function createConnectedConversation({
     request,
     connect,
     draftBindings,
+    workspaces,
     getSnapshot,
     update,
     agentPresets,
     modelProviders,
+    onStaleWorkspaceCreated: () => void catalogSync.refreshCatalog().catch(() => undefined),
     refreshActive: (id) => {
       if (activeObservation?.id === id) {
         activeObservation.refresh();
@@ -163,6 +165,8 @@ export function createConnectedConversation({
     getSnapshot,
     publish,
     update,
+    catalogSync,
+    releaseRemovedWorkspace: submission.releaseRemovedWorkspace,
   });
 
   return {
@@ -353,18 +357,23 @@ function createSessionLifecycleActions({
   getSnapshot,
   publish,
   update,
+  catalogSync,
+  releaseRemovedWorkspace,
 }: {
   request: HostRequest;
   workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
   update: UpdateSession;
-}): Pick<ConversationClient, 'updateSession' | 'pruneWorkspaceSessions'> {
+  catalogSync: ReturnType<typeof createCatalogSync>;
+  releaseRemovedWorkspace: (workspaceId: string) => void;
+}): Pick<ConversationClient, 'updateSession' | 'refreshCatalog' | 'pruneWorkspaceSessions'> {
   return {
     async updateSession(id, patch) {
       const updated = sessionSummarySchema.parse(
         await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}`, patch, 'PATCH'),
       );
+      catalogSync.markMutated();
       if (
         patch.archived === false &&
         !workspaces.getSnapshot().some((item) => item.id === updated.workspaceId)
@@ -380,7 +389,10 @@ function createSessionLifecycleActions({
         archivedAt: updated.archivedAt ?? null,
       }));
     },
+    refreshCatalog: catalogSync.refreshCatalog,
     pruneWorkspaceSessions(workspaceId) {
+      catalogSync.markMutated();
+      releaseRemovedWorkspace(workspaceId);
       const now = new Date().toISOString();
       const current = getSnapshot();
       publish({
@@ -496,23 +508,28 @@ function createSubmissionClient({
   request,
   connect,
   draftBindings,
+  workspaces,
   getSnapshot,
   update,
   agentPresets,
   modelProviders,
+  onStaleWorkspaceCreated,
   refreshActive,
 }: {
   signal: AbortSignal;
   request: HostRequest;
   connect: (id: string) => ReturnType<typeof connectConversation>;
   draftBindings: DraftBindings;
+  workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   update: UpdateSession;
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
+  onStaleWorkspaceCreated: () => void;
   refreshActive: (id: string) => void;
 }): Pick<ConversationClient, 'send' | 'stop'> & {
-  retireAttachment(sessionId: string, attachmentId: string): void;
+  retireAttachment: (sessionId: string, attachmentId: string) => void;
+  releaseRemovedWorkspace: (workspaceId: string) => void;
 } {
   const pendingDeliveries = new Map<
     string,
@@ -591,18 +608,31 @@ function createSubmissionClient({
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
+      const workspaceRemoved = !workspaces
+        .getSnapshot()
+        .some((item) => item.id === created.workspaceId);
       update(id, (draft) => ({
         ...draft,
         ...created,
         isDraft: false,
         savingDraft: isLocked(id),
+        ...(workspaceRemoved
+          ? { archivedAt: created.archivedAt ?? new Date().toISOString(), pinnedAt: null }
+          : {}),
       }));
+      if (workspaceRemoved) {
+        onStaleWorkspaceCreated();
+      }
     } catch (error) {
-      // An uncertain transport outcome keeps the original binding available for retry.
-      if (error instanceof HostRequestError) {
+      // An uncertain transport outcome keeps the original binding available for retry,
+      // unless the bound workspace was removed in the meantime.
+      const workspaceRemoved = !workspaces
+        .getSnapshot()
+        .some((item) => item.id === binding.workspaceId);
+      if (error instanceof HostRequestError || workspaceRemoved) {
         draftBindings.delete(id);
         releaseFirstSend(id, lockToken);
-        if (error.status === 409) {
+        if (error instanceof HostRequestError && error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
       }
@@ -614,6 +644,14 @@ function createSubmissionClient({
     retireAttachment(sessionId, attachmentId) {
       if (pendingDeliveries.get(sessionId)?.attachmentIds.includes(attachmentId)) {
         pendingDeliveries.delete(sessionId);
+      }
+    },
+    releaseRemovedWorkspace(workspaceId) {
+      for (const [id, binding] of draftBindings) {
+        if (binding.workspaceId === workspaceId) {
+          draftBindings.delete(id);
+          syncLock(id);
+        }
       }
     },
     async send(id, options) {
@@ -742,11 +780,12 @@ function createSubmissionClient({
   };
 }
 
-function createMissingSessionRefresher({
+function createCatalogSync({
   signal,
   request,
   activity,
   workspaces,
+  draftBindings,
   getSnapshot,
   publish,
 }: {
@@ -754,50 +793,92 @@ function createMissingSessionRefresher({
   request: HostRequest;
   activity: ReturnType<typeof createConversationActivity>;
   workspaces: ConnectedWorkspaceClient;
+  draftBindings: DraftBindings;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
 }) {
-  let refreshingCatalog = false;
+  let mutationEpoch = 0;
+  let refreshingActivity = false;
 
-  return async function refreshMissingSessions() {
-    if (refreshingCatalog || signal.aborted) {
+  async function refreshCatalog() {
+    if (signal.aborted) {
+      return;
+    }
+    const startedEpoch = mutationEpoch;
+    const catalog = await loadConversationCatalog(request, signal);
+    signal.throwIfAborted();
+    if (startedEpoch !== mutationEpoch) {
+      return;
+    }
+
+    workspaces.merge(catalog.workspaces);
+    const current = getSnapshot();
+    const local = new Map(current.sessions.map((session) => [session.id, session]));
+    const saved = new Set(catalog.sessions.map(({ id }) => id));
+    publish({
+      ...current,
+      sessions: [
+        ...current.sessions.filter(({ id }) => !saved.has(id)),
+        ...catalog.sessions.map((summary) => {
+          const existing = local.get(summary.id);
+          if (!existing) {
+            return emptySavedSession(summary);
+          }
+          if (existing.isDraft || draftBindings.has(summary.id)) {
+            return existing;
+          }
+          return {
+            ...existing,
+            title: summary.title,
+            workspaceId: summary.workspaceId,
+            createdOrder: summary.createdOrder ?? existing.createdOrder,
+            pinnedAt: summary.pinnedAt ?? null,
+            archivedAt: summary.archivedAt ?? null,
+          };
+        }),
+      ],
+    });
+  }
+
+  async function refreshOnActivity() {
+    if (refreshingActivity || signal.aborted) {
       return;
     }
 
     const observed = activity.getSnapshot();
-    const known = new Set(getSnapshot().sessions.map(({ id }) => id));
-    if (Object.keys(observed).every((id) => known.has(id))) {
+    const local = new Map(getSnapshot().sessions.map((session) => [session.id, session]));
+    const activeWorkspaces = new Set(workspaces.getSnapshot().map(({ id }) => id));
+    const needsRefresh = Object.keys(observed).some((id) => {
+      const session = local.get(id);
+      return (
+        !session ||
+        Boolean(session.archivedAt) ||
+        (session.workspaceId !== null && !activeWorkspaces.has(session.workspaceId))
+      );
+    });
+    if (!needsRefresh) {
       return;
     }
 
-    refreshingCatalog = true;
+    refreshingActivity = true;
     try {
-      const catalog = await loadConversationCatalog(request);
-      signal.throwIfAborted();
-
-      workspaces.merge(catalog.workspaces);
-      const current = getSnapshot();
-      const local = new Map(current.sessions.map((session) => [session.id, session]));
-      if (catalog.sessions.some(({ id }) => !local.has(id))) {
-        const saved = new Set(catalog.sessions.map(({ id }) => id));
-        publish({
-          ...current,
-          sessions: [
-            ...current.sessions.filter(({ id }) => !saved.has(id)),
-            ...catalog.sessions.map(
-              (session) => local.get(session.id) ?? emptySavedSession(session),
-            ),
-          ],
-        });
-      }
+      await refreshCatalog();
     } catch {
       // The next activity update or reconnect can retry a failed catalog read.
     } finally {
-      refreshingCatalog = false;
+      refreshingActivity = false;
       if (observed !== activity.getSnapshot()) {
-        void refreshMissingSessions();
+        void refreshOnActivity();
       }
     }
+  }
+
+  return {
+    markMutated() {
+      mutationEpoch += 1;
+    },
+    refreshCatalog,
+    refreshOnActivity,
   };
 }
 

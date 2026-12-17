@@ -161,8 +161,9 @@ export function Conversation({
   const floatingComposer = active?.composer === 'floating';
   const conversationVisible = !mobile || Boolean(routeId);
   const hasWorkspaces = workspaces.length > 0;
+  const canViewConversation = hasWorkspaces || Boolean(session?.archivedAt);
   const usageId =
-    hasWorkspaces && active?.composer && conversationVisible ? observableId : undefined;
+    canViewConversation && active?.composer && conversationVisible ? observableId : undefined;
   useEffect(() => {
     if (usageId) {
       return client.observeUsage?.(usageId);
@@ -172,7 +173,7 @@ export function Conversation({
   const { composerSeatRef, composerHeight } = useComposerSeat(
     floatingComposer,
     session !== undefined,
-    hasWorkspaces,
+    canViewConversation,
   );
 
   useEffect(() => {
@@ -273,7 +274,7 @@ export function Conversation({
         session={session}
         entries={entries}
         activeViewId={active?.id}
-        hasWorkspaces={hasWorkspaces}
+        hasWorkspaces={canViewConversation}
         isEmptyConversation={isEmptyConversation}
         clientMode={client.mode}
         mode={mode}
@@ -282,7 +283,7 @@ export function Conversation({
         }}
       />
       <Dialog open={addingWorkspace} onOpenChange={setAddingWorkspace}>
-        {hasWorkspaces || session.archivedAt ? (
+        {canViewConversation ? (
           <div
             className={
               floatingComposer

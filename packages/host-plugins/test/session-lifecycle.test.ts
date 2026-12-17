@@ -259,45 +259,48 @@ test('rejects archiving or removing workspaces while a session turn is running',
   ).toBe(200);
 });
 
-test('blocks message dispatch when a session is archived while the request body is streaming', async (context) => {
-  const { prepareWorkspace, createPreset, create, fetch, observed } = await setupHarness(context);
+test('blocks message dispatch when a session is archived after initial validation', async (context) => {
+  const { prepareWorkspace, createPreset, create, fetch, observed, getRuntime } =
+    await setupHarness(context);
   const workspace = await prepareWorkspace();
   const preset = await createPreset();
   const session = await create(workspace.id, preset.id);
 
-  let releaseBody!: () => void;
-  const bodyGate = new Promise<void>((resolve) => {
-    releaseBody = resolve;
+  // Pause inside providers.supportsRunSettings (after the first archivedAt check,
+  // before parseUserSubmission / presetRouter.fetch) so this test only passes with
+  // the post-parse synchronous recheck.
+  const providers = getRuntime().get('hostModelProviders');
+  let reachedCheck!: () => void;
+  const checkStarted = new Promise<void>((resolve) => {
+    reachedCheck = resolve;
   });
-  let bodyReadStarted!: () => void;
-  const bodyStarted = new Promise<void>((resolve) => {
-    bodyReadStarted = resolve;
+  let releaseCheck!: () => void;
+  const checkGate = new Promise<void>((resolve) => {
+    releaseCheck = resolve;
   });
 
-  const payload = new TextEncoder().encode(
-    JSON.stringify({
-      message: { kind: 'user', body: JSON.stringify({ path: 'README.md' }) },
-      idempotencyKey: crypto.randomUUID(),
-    }),
-  );
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      bodyReadStarted();
-      await bodyGate;
-      controller.enqueue(payload);
-      controller.close();
-    },
+  const spy = vi.spyOn(providers, 'supportsRunSettings').mockImplementationOnce(async () => {
+    reachedCheck();
+    await checkGate;
+    return true;
+  });
+  context.onTestFinished(() => spy.mockRestore());
+
+  const body = JSON.stringify({
+    kind: 'user',
+    body: JSON.stringify({ path: 'README.md' }),
   });
 
   const sendPromise = fetch(`${origin}/api/conversations/${session.id}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: stream,
-    // @ts-expect-error Node fetch requires duplex for ReadableStream request bodies.
-    duplex: 'half',
+    headers: {
+      'content-type': 'application/json',
+      'idempotency-key': crypto.randomUUID(),
+    },
+    body,
   });
 
-  await bodyStarted;
+  await checkStarted;
 
   const archiveRes = await fetch(`${origin}/api/conversations/${session.id}`, {
     method: 'PATCH',
@@ -306,7 +309,7 @@ test('blocks message dispatch when a session is archived while the request body 
   });
   expect(archiveRes.status).toBe(200);
 
-  releaseBody();
+  releaseCheck();
   const sendRes = await sendPromise;
   expect(sendRes.status).toBe(409);
   expect(observed).toHaveLength(0);

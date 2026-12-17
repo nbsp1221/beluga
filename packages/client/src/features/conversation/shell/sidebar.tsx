@@ -69,12 +69,10 @@ export function ConversationSidebar({
   const { mobile, drawer, toggleSidebar, closeDrawer } = useLayout();
   const navigate = useNavigate();
   const routeSessionId = useLocation().pathname.split('/')[2];
-  const fallbackSession =
-    snapshot.sessions.find(
-      (session) => session.id === (client.initialSessionId ?? 'welcome') && !session.archivedAt,
-    ) ??
-    snapshot.sessions.find((session) => !session.archivedAt && session.isDraft) ??
-    snapshot.sessions.find((session) => !session.archivedAt);
+  const fallbackSession = resolveFallbackSession(
+    snapshot.sessions,
+    client.initialSessionId ?? 'welcome',
+  );
   const sessionId = routeSessionId || fallbackSession?.id || client.initialSessionId || 'welcome';
   const currentSession = snapshot.sessions.find((session) => session.id === sessionId);
 
@@ -160,7 +158,13 @@ export function ConversationSidebar({
   );
 
   const toggleShowArchived = () => {
-    setShowArchived((value) => !value);
+    const next = !showArchived;
+    setShowArchived(next);
+    if (next) {
+      void client.refreshCatalog?.().catch(() => {
+        toast.add({ type: 'error', title: 'Could not refresh archived conversations.' });
+      });
+    }
   };
 
   const restoreSession = async (id: string) => {
@@ -187,9 +191,16 @@ export function ConversationSidebar({
       await navigate(`/chat/${next.id}`);
       return;
     }
-    if (workspaceClient.getSnapshot().length > 0) {
-      await navigate(`/chat/${await client.createSession(null)}`);
-      return;
+    const activeWorkspaces = workspaceClient.getSnapshot();
+    if (activeWorkspaces.length > 0) {
+      try {
+        const fallbackWorkspaceId =
+          client.mode === 'demo' ? (activeWorkspaces[0]?.id ?? null) : null;
+        await navigate(`/chat/${await client.createSession(fallbackWorkspaceId)}`);
+        return;
+      } catch {
+        // Fall through to /chat if creating a replacement draft fails.
+      }
     }
     await navigate('/chat');
   };
@@ -284,19 +295,13 @@ export function ConversationSidebar({
                   {query &&
                     !sessionsByWorkspace.size &&
                     (!showArchived || !archivedSessions.length) && (
-                      <div className="px-2 py-4 text-sm text-muted-foreground">
-                        <p className="break-words">No sessions match “{query}”.</p>
-                        <Button
-                          variant="link"
-                          className="touch-target px-0"
-                          onClick={() => {
-                            setQuery('');
-                            searchInputRef.current?.focus();
-                          }}
-                        >
-                          Clear search
-                        </Button>
-                      </div>
+                      <EmptySearchResults
+                        query={query}
+                        onClear={() => {
+                          setQuery('');
+                          searchInputRef.current?.focus();
+                        }}
+                      />
                     )}
                 </div>
               </section>
@@ -357,6 +362,17 @@ export function ConversationSidebar({
         />
       </div>
     </Dialog>
+  );
+}
+
+function EmptySearchResults({ query, onClear }: { query: string; onClear: () => void }) {
+  return (
+    <div className="px-2 py-4 text-sm text-muted-foreground">
+      <p className="break-words">No sessions match “{query}”.</p>
+      <Button variant="link" className="touch-target px-0" onClick={onClear}>
+        Clear search
+      </Button>
+    </div>
   );
 }
 
@@ -623,6 +639,14 @@ function WorkspaceSection({
         ))}
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+function resolveFallbackSession(sessions: readonly Session[], initialId: string) {
+  return (
+    sessions.find((session) => session.id === initialId && !session.archivedAt) ??
+    sessions.find((session) => !session.archivedAt && session.isDraft) ??
+    sessions.find((session) => !session.archivedAt)
   );
 }
 

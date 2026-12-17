@@ -97,6 +97,12 @@ export function createDemoConversation(
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
+    setDraftConfiguration(id, workspaceId) {
+      if (workspaceId && !workspaces.getSnapshot().some((item) => item.id === workspaceId)) {
+        return;
+      }
+      update(id, (session) => (session.isDraft ? { ...session, workspaceId } : session));
+    },
     updateSession(id, patch) {
       const now = new Date().toISOString();
       const target = getSnapshot().sessions.find((session) => session.id === id);
