@@ -234,6 +234,7 @@ export function createCatalogSync({
 
     publish({
       ...current,
+      defaultAccessMode: catalog.defaultAccessMode,
       sessions: [
         ...retainedLocal,
         ...catalog.sessions.map((summary) => {

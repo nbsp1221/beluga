@@ -2440,3 +2440,53 @@ test('successful earlier-page pagination preserves reconnecting when the latest-
   );
   expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting');
 });
+
+test('updates defaultAccessMode and lists workspace files through connected conversation client', async () => {
+  const controller = new AbortController();
+  const requests: Array<{ path: string; method?: string; body?: unknown }> = [];
+
+  const request: HostRequest = (path, body, method) => {
+    requests.push({ path, method, body });
+    if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
+      return Promise.resolve({ mode: 'workspace-write' });
+    }
+    if (path.startsWith('/api/workspaces/ws-1/files') && method === 'GET') {
+      return Promise.resolve({
+        items: [{ path: 'src/app.ts', kind: 'file' }],
+        truncated: false,
+      });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'read-only',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [],
+      capabilities: [],
+      defaultPresetId: null,
+    }),
+    modelProviders: createConnectedModelProviders(request, { models: [], defaultModel: null }),
+  });
+
+  expect(client.getSnapshot().defaultAccessMode).toBe('read-only');
+  await client.setDefaultAccessMode?.('workspace-write');
+  expect(client.getSnapshot().defaultAccessMode).toBe('workspace-write');
+
+  const listing = await client.listWorkspaceFiles?.('ws-1', 'app', controller.signal);
+  expect(listing).toEqual({
+    items: [{ path: 'src/app.ts', kind: 'file' }],
+    truncated: false,
+  });
+  expect(requests).toContainEqual({
+    path: '/api/conversations/default-access-mode',
+    method: 'PUT',
+    body: { mode: 'workspace-write' },
+  });
+  controller.abort();
+});

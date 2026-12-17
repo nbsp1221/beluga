@@ -1,3 +1,4 @@
+import { Slot, type ViewRegistry } from '@workspace/runtime/react';
 import { PaneHeader } from '@workspace/ui/components/pane-header';
 import {
   ResizableHandle,
@@ -30,11 +31,43 @@ const sidebarPanelId = 'destination-sidebar';
 // Layout widths include the divider; the panel library sizes only the content.
 const sidebarDividerWidthPx = 1;
 
+function useWorkbenchShortcuts(onToggleSettings: () => void, onToggleSidebar: () => void) {
+  const callbacksRef = useRef({ onToggleSettings, onToggleSidebar });
+  useEffect(() => {
+    callbacksRef.current = { onToggleSettings, onToggleSidebar };
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.ctrlKey || event.metaKey)
+      ) {
+        return;
+      }
+      if (event.key === ',') {
+        event.preventDefault();
+        callbacksRef.current.onToggleSettings();
+      } else if (event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        callbacksRef.current.onToggleSidebar();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+}
+
 export function Workbench({
   destinations,
+  views,
   defaultSidebarOpen,
 }: {
   destinations: Destinations;
+  views?: ViewRegistry;
   defaultSidebarOpen?: boolean;
 }) {
   const entries = useSyncExternalStore(destinations.subscribe, destinations.getSnapshot);
@@ -74,24 +107,6 @@ export function Workbench({
     setSettingsOpen(true);
   };
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        !event.isComposing &&
-        event.key === ',' &&
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey
-      ) {
-        event.preventDefault();
-        setSettingsOpen((current) => !current);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   const active = entries.find(
     (entry) => location.pathname === entry.path || location.pathname.startsWith(`${entry.path}/`),
   );
@@ -125,6 +140,8 @@ export function Workbench({
       setCollapsedPreference(!collapsed);
     }
   };
+
+  useWorkbenchShortcuts(() => setSettingsOpen((current) => !current), toggleSidebar);
 
   const togglePanel = (id: string) => {
     if (activePanel !== id) {
@@ -213,6 +230,7 @@ export function Workbench({
           <WorkbenchNavigation
             entries={entries}
             settings={settings}
+            views={views}
             mobile={mobile}
             hidden={mobileDetail}
             settingsOpen={settingsOpen}
@@ -340,6 +358,7 @@ export function Workbench({
             {panelBody}
           </SheetContent>
         </Sheet>
+        {views && <Slot views={views} name="workbench-overlay" />}
       </LayoutContext>
     </Toaster>
   );
@@ -348,6 +367,7 @@ export function Workbench({
 function WorkbenchNavigation({
   entries,
   settings,
+  views,
   mobile,
   hidden,
   settingsOpen,
@@ -356,6 +376,7 @@ function WorkbenchNavigation({
 }: {
   entries: ReturnType<Destinations['getSnapshot']>;
   settings: ReturnType<Destinations['getSettings']>;
+  views?: ViewRegistry;
   mobile: boolean;
   hidden: boolean;
   settingsOpen: boolean;
@@ -424,6 +445,7 @@ function WorkbenchNavigation({
       {!mobile && <div className="flex-1" />}
       <Settings
         sections={settings}
+        views={views}
         mobile={mobile}
         triggerClassName={mobile ? mobileNavigationButtonClassName : undefined}
         open={settingsOpen}
