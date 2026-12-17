@@ -87,11 +87,8 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
   const selectWorkspaces = db.prepare(
     'SELECT id, name, path FROM workspaces WHERE archived_at IS NULL ORDER BY rowid',
   );
-  const selectActiveSessions = db.prepare(
-    'SELECT * FROM sessions WHERE archived_at IS NULL ORDER BY (pinned_at IS NULL), pinned_at DESC, rowid DESC',
-  );
   const selectAllSessions = db.prepare(
-    'SELECT * FROM sessions ORDER BY (archived_at IS NOT NULL), (pinned_at IS NULL), pinned_at DESC, rowid DESC',
+    'SELECT rowid AS created_order, * FROM sessions ORDER BY (archived_at IS NOT NULL), (pinned_at IS NULL), pinned_at DESC, rowid DESC',
   );
   const selectWorkspaceByPath = db.prepare(
     'SELECT id, name, path, archived_at FROM workspaces WHERE path = ?',
@@ -124,7 +121,7 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
   const selectContextModel = db.prepare(
     'SELECT model_id, model_revision FROM sessions WHERE id = ?',
   );
-  const selectSession = db.prepare('SELECT * FROM sessions WHERE id = ?');
+  const selectSession = db.prepare('SELECT rowid AS created_order, * FROM sessions WHERE id = ?');
   const updateAccessMode = db.prepare('UPDATE sessions SET access_mode = ? WHERE id = ?');
   const updateSessionTitle = db.prepare('UPDATE sessions SET title = ? WHERE id = ?');
   const updateSessionPinned = db.prepare('UPDATE sessions SET pinned_at = ? WHERE id = ?');
@@ -134,8 +131,6 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
   const clearSessionUnread = db.prepare(
     'UPDATE session_activity SET unread_completion = NULL WHERE session_id = ?',
   );
-  const deleteSessionActivity = db.prepare('DELETE FROM session_activity WHERE session_id = ?');
-  const deleteSessionById = db.prepare('DELETE FROM sessions WHERE id = ?');
   const selectSessionWorkspacePath = db.prepare(`SELECT w.path FROM sessions AS s
     JOIN workspaces AS w ON w.id = s.workspace_id
     WHERE s.id = ?`);
@@ -184,6 +179,7 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       agentPresetCapabilities: preset.capabilities,
       accessMode: accessModeSchema.parse(row.access_mode),
       runSettings: runSettingsSchema.parse({ model: row.model_id, effort: row.effort }),
+      createdOrder: Number(row.created_order),
       pinnedAt: typeof row.pinned_at === 'string' ? row.pinned_at : null,
       archivedAt: typeof row.archived_at === 'string' ? row.archived_at : null,
     };
@@ -221,11 +217,9 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
     saveDefaultModel(defaultModel: string | null) {
       writePreferences.run(JSON.stringify({ defaultModel }));
     },
-    list: (options?: { includeArchived?: boolean }) => ({
+    list: () => ({
       workspaces: selectWorkspaces.all().map((row) => workspaceSchema.parse(row)),
-      sessions: (options?.includeArchived ? selectAllSessions : selectActiveSessions)
-        .all()
-        .map(summary),
+      sessions: selectAllSessions.all().map(summary),
     }),
     add(this: void, folder: string) {
       const existing = selectWorkspaceByPath.get(folder);
@@ -291,25 +285,6 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       const updated = selectSession.get(id);
       return updated ? summary(updated) : undefined;
     },
-    deleteArchivedSession(id: string): 'not_found' | 'not_archived' | 'deleted' {
-      const existing = selectSession.get(id);
-      if (!existing) {
-        return 'not_found';
-      }
-      if (typeof existing.archived_at !== 'string') {
-        return 'not_archived';
-      }
-      db.exec('BEGIN');
-      try {
-        deleteSessionActivity.run(id);
-        deleteSessionById.run(id);
-        db.exec('COMMIT');
-        return 'deleted';
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    },
     find(id: string) {
       const row = selectWorkspaceById.get(id);
       return row ? workspaceSchema.parse(row) : undefined;
@@ -324,6 +299,9 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       settings: RunSettings,
       accessMode: AccessMode = 'read-only',
     ): SessionSummary {
+      if (!selectWorkspaceById.get(workspaceId)) {
+        throw new Error('Workspace is not active.');
+      }
       insertSession.run(
         id,
         workspaceId,

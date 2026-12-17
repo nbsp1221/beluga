@@ -47,8 +47,13 @@ export function createDemoConversation(
     },
   ],
 ): ConversationClient {
+  let nextOrder = initialSessions.length + 1;
+  const seeded = initialSessions.map((session, index) => ({
+    ...session,
+    createdOrder: session.createdOrder ?? initialSessions.length - index,
+  }));
   const { getSnapshot, publish, subscribe } = createStore<ConversationSnapshot>({
-    sessions: initialSessions,
+    sessions: seeded,
   });
 
   const update = (id: string, change: (session: Session) => Session) => {
@@ -75,7 +80,15 @@ export function createDemoConversation(
       publish({
         ...snapshot,
         sessions: [
-          { id, workspaceId, title: null, isDraft: true, messages: [], draft: '' },
+          {
+            id,
+            workspaceId,
+            title: null,
+            isDraft: true,
+            createdOrder: nextOrder++,
+            messages: [],
+            draft: '',
+          },
           ...snapshot.sessions,
         ],
       });
@@ -86,6 +99,10 @@ export function createDemoConversation(
     },
     updateSession(id, patch) {
       const now = new Date().toISOString();
+      const target = getSnapshot().sessions.find((session) => session.id === id);
+      if (patch.archived === false && target?.workspaceId) {
+        workspaces.restoreWorkspace?.(target.workspaceId);
+      }
       update(id, (session) => ({
         ...session,
         ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -99,27 +116,19 @@ export function createDemoConversation(
       }));
       return Promise.resolve();
     },
-    deleteSession(id) {
-      const snapshot = getSnapshot();
-      publish({
-        ...snapshot,
-        sessions: snapshot.sessions.filter((session) => session.id !== id),
-      });
-      return Promise.resolve();
-    },
     pruneWorkspaceSessions(workspaceId) {
       const now = new Date().toISOString();
       const snapshot = getSnapshot();
       publish({
         ...snapshot,
-        sessions: snapshot.sessions.flatMap((session) => {
+        sessions: snapshot.sessions.map((session) => {
           if (session.workspaceId !== workspaceId) {
-            return [session];
+            return session;
           }
           if (session.isDraft) {
-            return [];
+            return { ...session, workspaceId: null };
           }
-          return [{ ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null }];
+          return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
         }),
       });
     },

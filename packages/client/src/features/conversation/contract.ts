@@ -86,6 +86,7 @@ export interface Session {
   savingDraft?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
+  createdOrder?: number;
   pinnedAt?: string | null;
   archivedAt?: string | null;
   activeSubmissionId?: string;
@@ -140,8 +141,6 @@ export interface ConversationClient {
   setRunSettings?(this: void, id: string, settings: RunSettings): Promise<void>;
   setAccessMode?(this: void, id: string, mode: AccessMode): Promise<void>;
   updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
-  deleteSession?(this: void, id: string): Promise<void>;
-  loadArchivedSessions?(this: void, signal?: AbortSignal): Promise<void>;
   pruneWorkspaceSessions?(this: void, workspaceId: string): void;
   observeSession?(this: void, id: string): () => void;
   observeUsage?(this: void, id: string): () => void;

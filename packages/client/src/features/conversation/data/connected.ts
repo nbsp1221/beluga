@@ -31,14 +31,10 @@ import {
 } from './attachments.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
-export async function loadConversationCatalog(
-  request: HostRequest,
-  options?: { includeArchived?: boolean; signal?: AbortSignal },
-) {
-  const path = options?.includeArchived
-    ? `${CONVERSATION_PATH}?includeArchived=1`
-    : CONVERSATION_PATH;
-  return conversationCatalogSchema.parse(await request(path, undefined, 'GET', options?.signal));
+export async function loadConversationCatalog(request: HostRequest, signal?: AbortSignal) {
+  return conversationCatalogSchema.parse(
+    await request(CONVERSATION_PATH, undefined, 'GET', signal),
+  );
 }
 
 function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
@@ -85,7 +81,7 @@ export function createConnectedConversation({
     const catalog = workspaces.getSnapshot();
     return (
       catalog.find(({ id }) => id === lastWorkspaceId)?.id ??
-      sessions.find((session) => !session.isDraft)?.workspaceId ??
+      sessions.find((session) => !session.isDraft && !session.archivedAt)?.workspaceId ??
       catalog.at(-1)?.id ??
       null
     );
@@ -162,7 +158,6 @@ export function createConnectedConversation({
   );
 
   const lifecycleActions = createSessionLifecycleActions({
-    signal,
     request,
     workspaces,
     getSnapshot,
@@ -353,23 +348,18 @@ export function createConnectedConversation({
 type UpdateSession = (id: string, change: (session: Session) => Session) => void;
 
 function createSessionLifecycleActions({
-  signal,
   request,
   workspaces,
   getSnapshot,
   publish,
   update,
 }: {
-  signal: AbortSignal;
   request: HostRequest;
   workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
   update: UpdateSession;
-}): Pick<
-  ConversationClient,
-  'updateSession' | 'deleteSession' | 'loadArchivedSessions' | 'pruneWorkspaceSessions'
-> {
+}): Pick<ConversationClient, 'updateSession' | 'pruneWorkspaceSessions'> {
   return {
     async updateSession(id, patch) {
       const updated = sessionSummarySchema.parse(
@@ -385,61 +375,24 @@ function createSessionLifecycleActions({
       update(id, (item) => ({
         ...item,
         title: updated.title,
+        createdOrder: updated.createdOrder ?? item.createdOrder,
         pinnedAt: updated.pinnedAt ?? null,
         archivedAt: updated.archivedAt ?? null,
       }));
-    },
-    async deleteSession(id) {
-      await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}`, undefined, 'DELETE');
-      const snapshot = getSnapshot();
-      publish({
-        ...snapshot,
-        sessions: snapshot.sessions.filter((session) => session.id !== id),
-      });
-    },
-    async loadArchivedSessions(requestSignal) {
-      const catalog = await loadConversationCatalog(request, {
-        includeArchived: true,
-        signal: requestSignal,
-      });
-      if (signal.aborted || requestSignal?.aborted) {
-        return;
-      }
-      workspaces.merge(catalog.workspaces);
-      const current = getSnapshot();
-      const local = new Map(current.sessions.map((session) => [session.id, session]));
-      const byServerId = new Set(catalog.sessions.map(({ id }) => id));
-      publish({
-        ...current,
-        sessions: [
-          ...current.sessions.filter((session) => session.isDraft || !byServerId.has(session.id)),
-          ...catalog.sessions.map((summary) => {
-            const existing = local.get(summary.id);
-            return existing
-              ? {
-                  ...existing,
-                  title: summary.title,
-                  pinnedAt: summary.pinnedAt ?? null,
-                  archivedAt: summary.archivedAt ?? null,
-                }
-              : emptySavedSession(summary);
-          }),
-        ],
-      });
     },
     pruneWorkspaceSessions(workspaceId) {
       const now = new Date().toISOString();
       const current = getSnapshot();
       publish({
         ...current,
-        sessions: current.sessions.flatMap((session) => {
+        sessions: current.sessions.map((session) => {
           if (session.workspaceId !== workspaceId) {
-            return [session];
+            return session;
           }
           if (session.isDraft) {
-            return [];
+            return { ...session, workspaceId: null };
           }
-          return [{ ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null }];
+          return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
         }),
       });
     },

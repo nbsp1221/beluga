@@ -116,33 +116,6 @@ function RenameSessionDialogContent({
   );
 }
 
-export function DeleteSessionDialog({
-  session,
-  onOpenChange,
-  onConfirm,
-}: {
-  session: Session | null;
-  onOpenChange: (open: boolean) => void;
-  onConfirm: (id: string) => Promise<void>;
-}) {
-  return (
-    <Dialog open={Boolean(session)} onOpenChange={onOpenChange}>
-      {session && (
-        <ConfirmDestructiveContent
-          key={session.id}
-          title="Delete conversation permanently?"
-          description={`“${sessionTitle(session)}” and its recorded history will be permanently removed from this Host. This cannot be undone.`}
-          confirmLabel="Delete permanently"
-          pendingLabel="Deleting…"
-          fallbackError="Could not delete this conversation."
-          onClose={() => onOpenChange(false)}
-          onConfirm={() => onConfirm(session.id)}
-        />
-      )}
-    </Dialog>
-  );
-}
-
 export function RemoveWorkspaceDialog({
   workspace,
   onOpenChange,

@@ -120,9 +120,6 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
     isRunning(sessionId: string) {
       return running.has(sessionId);
     },
-    hasRunningSession(sessionIds: readonly string[]) {
-      return sessionIds.some((sessionId) => running.has(sessionId));
-    },
     refresh() {
       publish();
     },

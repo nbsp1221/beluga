@@ -44,11 +44,7 @@ import { getEmptySnapshot, subscribeToEmptyStore } from '../../../state/store.js
 import { useLayout } from '../../../workbench/contract.js';
 import { type ConversationClient, type Session, sessionTitle } from '../contract.js';
 import { SessionActivity } from './session-activity.js';
-import {
-  DeleteSessionDialog,
-  RemoveWorkspaceDialog,
-  RenameSessionDialog,
-} from './session-dialogs.js';
+import { RemoveWorkspaceDialog, RenameSessionDialog } from './session-dialogs.js';
 import { SessionRow, type SessionRowActions } from './session-row.js';
 import { WorkspaceDialogContent, WorkspaceStart } from './workspace-form.js';
 import { workspaceLabel } from './workspace-label.js';
@@ -73,7 +69,13 @@ export function ConversationSidebar({
   const { mobile, drawer, toggleSidebar, closeDrawer } = useLayout();
   const navigate = useNavigate();
   const routeSessionId = useLocation().pathname.split('/')[2];
-  const sessionId = routeSessionId || client.initialSessionId || 'welcome';
+  const fallbackSession =
+    snapshot.sessions.find(
+      (session) => session.id === (client.initialSessionId ?? 'welcome') && !session.archivedAt,
+    ) ??
+    snapshot.sessions.find((session) => !session.archivedAt && session.isDraft) ??
+    snapshot.sessions.find((session) => !session.archivedAt);
+  const sessionId = routeSessionId || fallbackSession?.id || client.initialSessionId || 'welcome';
   const currentSession = snapshot.sessions.find((session) => session.id === sessionId);
 
   const sessionActivity = (session: Session) => getSessionActivity(session, activity, sessionId);
@@ -103,7 +105,6 @@ export function ConversationSidebar({
   const [showArchived, setShowArchived] = useState(false);
   const [adding, setAdding] = useState(false);
   const [renaming, setRenaming] = useState<Session | null>(null);
-  const [deleting, setDeleting] = useState<Session | null>(null);
   const [removingWorkspace, setRemovingWorkspace] = useState<{ id: string; label: string } | null>(
     null,
   );
@@ -159,13 +160,7 @@ export function ConversationSidebar({
   );
 
   const toggleShowArchived = () => {
-    const next = !showArchived;
-    setShowArchived(next);
-    if (next && client.loadArchivedSessions) {
-      void client.loadArchivedSessions().catch(() => {
-        toast.add({ type: 'error', title: 'Could not load archived conversations.' });
-      });
-    }
+    setShowArchived((value) => !value);
   };
 
   const restoreSession = async (id: string) => {
@@ -179,25 +174,32 @@ export function ConversationSidebar({
     }
   };
 
-  const navigateAwayFrom = (removedIds: ReadonlySet<string>) => {
+  const navigateAwayFrom = async (removedIds: ReadonlySet<string>) => {
     if (!removedIds.has(sessionId)) {
       return;
     }
-    const next = snapshot.sessions.find(
-      (item) => !removedIds.has(item.id) && !item.archivedAt && !item.isDraft,
-    );
+    const latestSessions = client.getSnapshot().sessions;
+    const next =
+      latestSessions.find(
+        (item) => !removedIds.has(item.id) && !item.archivedAt && !item.isDraft,
+      ) ?? latestSessions.find((item) => !removedIds.has(item.id) && !item.archivedAt);
     if (next) {
-      void navigate(`/chat/${next.id}`);
-    } else {
-      void navigate('/chat');
+      await navigate(`/chat/${next.id}`);
+      return;
     }
+    if (workspaceClient.getSnapshot().length > 0) {
+      await navigate(`/chat/${await client.createSession(null)}`);
+      return;
+    }
+    await navigate('/chat');
   };
 
   const sessionActions = createSidebarSessionActions({
     client,
     onRename: setRenaming,
-    onDelete: setDeleting,
-    onArchiveDone: (id) => navigateAwayFrom(new Set([id])),
+    onArchiveDone: (id) => {
+      void navigateAwayFrom(new Set([id]));
+    },
     onRestore: restoreSession,
   });
 
@@ -311,7 +313,17 @@ export function ConversationSidebar({
             </div>
           </>
         ) : (
-          (mobile || drawer) && <WorkspaceStart />
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain">
+            {(mobile || drawer) && <WorkspaceStart />}
+            {archivedSessions.length > 0 && (
+              <ArchivedSection
+                sessions={archivedSessions}
+                currentId={mobile ? undefined : sessionId}
+                actions={sessionActions}
+                onOpen={closeDrawer}
+              />
+            )}
+          </div>
         )}
         <WorkspaceDialogContent
           client={workspaceClient}
@@ -324,27 +336,22 @@ export function ConversationSidebar({
         />
         <SidebarLifecycleDialogs
           renaming={renaming}
-          deleting={deleting}
           removingWorkspace={removingWorkspace}
           onCloseRename={() => setRenaming(null)}
-          onCloseDelete={() => setDeleting(null)}
           onCloseRemoveWorkspace={() => setRemovingWorkspace(null)}
           onSaveRename={async (id, title) => {
             await client.updateSession?.(id, { title });
           }}
-          onConfirmDelete={async (id) => {
-            await client.deleteSession?.(id);
-            navigateAwayFrom(new Set([id]));
-          }}
           onConfirmRemoveWorkspace={async (id) => {
             const affected = new Set(
-              snapshot.sessions
-                .filter((session) => session.workspaceId === id)
+              client
+                .getSnapshot()
+                .sessions.filter((session) => session.workspaceId === id && !session.isDraft)
                 .map((session) => session.id),
             );
             await workspaceClient.removeWorkspace?.(id);
             client.pruneWorkspaceSessions?.(id);
-            navigateAwayFrom(affected);
+            await navigateAwayFrom(affected);
             toast.add({ title: 'Workspace removed' });
           }}
         />
@@ -355,23 +362,17 @@ export function ConversationSidebar({
 
 function SidebarLifecycleDialogs({
   renaming,
-  deleting,
   removingWorkspace,
   onCloseRename,
-  onCloseDelete,
   onCloseRemoveWorkspace,
   onSaveRename,
-  onConfirmDelete,
   onConfirmRemoveWorkspace,
 }: {
   renaming: Session | null;
-  deleting: Session | null;
   removingWorkspace: { id: string; label: string } | null;
   onCloseRename: () => void;
-  onCloseDelete: () => void;
   onCloseRemoveWorkspace: () => void;
   onSaveRename: (id: string, title: string) => Promise<void>;
-  onConfirmDelete: (id: string) => Promise<void>;
   onConfirmRemoveWorkspace: (id: string) => Promise<void>;
 }) {
   return (
@@ -384,15 +385,6 @@ function SidebarLifecycleDialogs({
           }
         }}
         onSave={onSaveRename}
-      />
-      <DeleteSessionDialog
-        session={deleting}
-        onOpenChange={(open) => {
-          if (!open) {
-            onCloseDelete();
-          }
-        }}
-        onConfirm={onConfirmDelete}
       />
       <RemoveWorkspaceDialog
         workspace={removingWorkspace}
@@ -494,13 +486,11 @@ function WorkspacesToolbar({
 function createSidebarSessionActions({
   client,
   onRename,
-  onDelete,
   onArchiveDone,
   onRestore,
 }: {
   client: ConversationClient;
   onRename: (session: Session) => void;
-  onDelete: (session: Session) => void;
   onArchiveDone: (id: string) => void;
   onRestore: (id: string) => Promise<void>;
 }): SessionRowActions | undefined {
@@ -545,7 +535,6 @@ function createSidebarSessionActions({
     onRestore: (session) => {
       void onRestore(session.id);
     },
-    onDelete: client.deleteSession ? onDelete : undefined,
   };
 }
 
@@ -660,7 +649,10 @@ function groupActiveSessions(
       }
       return rightPinned.localeCompare(leftPinned);
     }
-    return sortByName ? sessionTitle(left).localeCompare(sessionTitle(right)) : 0;
+    if (sortByName) {
+      return sessionTitle(left).localeCompare(sessionTitle(right));
+    }
+    return (right.createdOrder ?? 0) - (left.createdOrder ?? 0);
   });
   const groups = new Map<Session['workspaceId'], Session[]>();
   for (const session of matches) {

@@ -117,7 +117,6 @@ export const productRoutes = {
   createConversation: { method: 'POST', path: CONVERSATION_PATH },
   readConversation: { method: 'GET', path: `${CONVERSATION_PATH}/:id` },
   updateConversation: { method: 'PATCH', path: `${CONVERSATION_PATH}/:id` },
-  deleteConversation: { method: 'DELETE', path: `${CONVERSATION_PATH}/:id` },
   readAttachment: {
     method: 'GET',
     path: `${CONVERSATION_PATH}/:id/attachments/:attachmentId`,
@@ -498,6 +497,7 @@ export const sessionSummarySchema = z.object({
   agentPresetCapabilities: z.array(z.string()),
   runSettings: runSettingsSchema,
   accessMode: accessModeSchema,
+  createdOrder: z.number().int().positive().optional(),
   pinnedAt: z.iso.datetime().nullable().optional(),
   archivedAt: z.iso.datetime().nullable().optional(),
 });

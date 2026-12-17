@@ -6,7 +6,7 @@ import {
   sessionSummarySchema,
   workspaceSchema,
 } from '@workspace/protocol/host';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { fileReadCapability } from '../src/agent-capabilities/file/read/host.js';
 import { createWorkspaceCatalog } from '../src/workspace/catalog.js';
 import { origin, setupHarness } from './fixtures/harness.js';
@@ -57,22 +57,26 @@ test('migrates legacy workspace and session tables to add pin and archive column
   const listed = catalog.list();
   expect(listed.workspaces).toEqual([{ id: 'ws-legacy', name: 'project', path: '/srv/project' }]);
   expect(
-    listed.sessions.map(({ id, title, pinnedAt, archivedAt }) => ({
+    listed.sessions.map(({ id, title, createdOrder, pinnedAt, archivedAt }) => ({
       id,
       title,
+      createdOrder,
       pinnedAt,
       archivedAt,
     })),
-  ).toEqual([{ id: 'sess-legacy', title: 'Legacy chat', pinnedAt: null, archivedAt: null }]);
+  ).toEqual([
+    { id: 'sess-legacy', title: 'Legacy chat', createdOrder: 1, pinnedAt: null, archivedAt: null },
+  ]);
 });
 
-test('renames, pins, archives, and restores sessions via PATCH /api/conversations/:id', async (context) => {
+test('renames, pins, archives, and restores sessions with stable createdOrder in a single catalog', async (context) => {
   const { prepareWorkspace, createPreset, create, fetch, post, sdk } = await setupHarness(context);
   const workspace = await prepareWorkspace();
   const preset = await createPreset();
 
   const first = await create(workspace.id, preset.id);
   const second = await create(workspace.id, preset.id);
+  expect(second.createdOrder).toBeGreaterThan(first.createdOrder ?? 0);
 
   const patch = (id: string, body: unknown) =>
     fetch(`${origin}/api/conversations/${id}`, {
@@ -99,28 +103,38 @@ test('renames, pins, archives, and restores sessions via PATCH /api/conversation
   );
   expect(catalogPinned.sessions.map(({ id }) => id)).toEqual([first.id, second.id]);
 
+  const unpinnedRes = await patch(first.id, { pinned: false });
+  expect(unpinnedRes.status).toBe(200);
+  const catalogUnpinned = conversationCatalogSchema.parse(
+    await (await fetch(`${origin}/api/conversations`)).json(),
+  );
+  expect(catalogUnpinned.sessions.map(({ id }) => id)).toEqual([second.id, first.id]);
+
   const archivedRes = await patch(first.id, { archived: true });
   expect(archivedRes.status).toBe(200);
   const archived = sessionSummarySchema.parse(await archivedRes.json());
   expect(archived.archivedAt).toEqual(expect.any(String));
   expect(archived.pinnedAt).toBeNull();
 
-  const activeCatalog = conversationCatalogSchema.parse(
+  // Single catalog includes both active and archived summaries.
+  const catalogAfterArchive = conversationCatalogSchema.parse(
     await (await fetch(`${origin}/api/conversations`)).json(),
   );
-  expect(activeCatalog.sessions.map(({ id }) => id)).toEqual([second.id]);
-
-  const allCatalog = conversationCatalogSchema.parse(
-    await (await fetch(`${origin}/api/conversations?includeArchived=1`)).json(),
-  );
-  expect(allCatalog.sessions.map(({ id }) => id)).toContain(first.id);
+  expect(
+    catalogAfterArchive.sessions.map(({ id, archivedAt }) => ({
+      id,
+      archived: Boolean(archivedAt),
+    })),
+  ).toEqual([
+    { id: second.id, archived: false },
+    { id: first.id, archived: true },
+  ]);
 
   const sendArchived = await post(`/api/conversations/${first.id}`, {
     message: { kind: 'user', body: 'Should be blocked' },
   });
   expect(sendArchived.status).toBe(409);
 
-  // Also ensure Flue SDK cannot submit into an archived conversation.
   await expect(
     sdk(first.id).send({
       message: { kind: 'user', body: 'Still blocked' },
@@ -132,48 +146,6 @@ test('renames, pins, archives, and restores sessions via PATCH /api/conversation
   expect(restoredRes.status).toBe(200);
   const restored = sessionSummarySchema.parse(await restoredRes.json());
   expect(restored.archivedAt).toBeNull();
-
-  const restoredCatalog = conversationCatalogSchema.parse(
-    await (await fetch(`${origin}/api/conversations`)).json(),
-  );
-  expect(restoredCatalog.sessions.map(({ id }) => id)).toContain(first.id);
-});
-
-test('permanently deletes only archived sessions and removes their trajectory records', async (context) => {
-  const { prepareWorkspace, createPreset, create, fetch, turn } = await setupHarness(context);
-  const workspace = await prepareWorkspace();
-  const preset = await createPreset();
-  const session = await create(workspace.id, preset.id);
-
-  await turn(session.id, 'README.md');
-  expect((await fetch(`${origin}/api/conversations/${session.id}/trajectory`)).status).toBe(200);
-
-  expect(
-    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
-  ).toBe(409);
-
-  expect(
-    (
-      await fetch(`${origin}/api/conversations/${session.id}`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ archived: true }),
-      })
-    ).status,
-  ).toBe(200);
-
-  expect(
-    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
-  ).toBe(204);
-  expect(
-    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
-  ).toBe(404);
-  expect((await fetch(`${origin}/api/conversations/${session.id}/trajectory`)).status).toBe(404);
-
-  const allCatalog = conversationCatalogSchema.parse(
-    await (await fetch(`${origin}/api/conversations?includeArchived=1`)).json(),
-  );
-  expect(allCatalog.sessions.find(({ id }) => id === session.id)).toBeUndefined();
 });
 
 test('removes a workspace softly without touching disk files and restores it when re-added or when a session is restored', async (context) => {
@@ -196,7 +168,9 @@ test('removes a workspace softly without touching disk files and restores it whe
     await (await fetch(`${origin}/api/conversations`)).json(),
   );
   expect(catalog.workspaces).toEqual([]);
-  expect(catalog.sessions).toEqual([]);
+  expect(
+    catalog.sessions.map(({ id, archivedAt }) => ({ id, archived: Boolean(archivedAt) })),
+  ).toEqual([{ id: session.id, archived: true }]);
 
   // Restoring a session from a removed workspace restores its parent workspace so it is never orphaned.
   const restoreRes = await fetch(`${origin}/api/conversations/${session.id}`, {
@@ -210,7 +184,9 @@ test('removes a workspace softly without touching disk files and restores it whe
     await (await fetch(`${origin}/api/conversations`)).json(),
   );
   expect(restoredCatalog.workspaces.map(({ id }) => id)).toEqual([workspace.id]);
-  expect(restoredCatalog.sessions.map(({ id }) => id)).toEqual([session.id]);
+  expect(restoredCatalog.sessions.map(({ id, archivedAt }) => ({ id, archivedAt }))).toEqual([
+    { id: session.id, archivedAt: null },
+  ]);
 
   // Removing again and re-adding the same folder restores the workspace row.
   expect(
@@ -221,7 +197,7 @@ test('removes a workspace softly without touching disk files and restores it whe
   expect(workspaceSchema.parse(await readded.json()).id).toBe(workspace.id);
 });
 
-test('rejects archiving, deleting, or removing workspaces while a session turn is running', async (context) => {
+test('rejects archiving or removing workspaces while a session turn is running', async (context) => {
   let enteredTool!: () => void;
   const toolStarted = new Promise<void>((resolve) => {
     enteredTool = resolve;
@@ -264,10 +240,6 @@ test('rejects archiving, deleting, or removing workspaces while a session turn i
     ).toBe(409);
 
     expect(
-      (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
-    ).toBe(409);
-
-    expect(
       (await fetch(`${origin}/api/workspaces/${workspace.id}`, { method: 'DELETE' })).status,
     ).toBe(409);
   } finally {
@@ -285,4 +257,98 @@ test('rejects archiving, deleting, or removing workspaces while a session turn i
       })
     ).status,
   ).toBe(200);
+});
+
+test('blocks message dispatch when a session is archived while the request body is streaming', async (context) => {
+  const { prepareWorkspace, createPreset, create, fetch, observed } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset();
+  const session = await create(workspace.id, preset.id);
+
+  let releaseBody!: () => void;
+  const bodyGate = new Promise<void>((resolve) => {
+    releaseBody = resolve;
+  });
+  let bodyReadStarted!: () => void;
+  const bodyStarted = new Promise<void>((resolve) => {
+    bodyReadStarted = resolve;
+  });
+
+  const payload = new TextEncoder().encode(
+    JSON.stringify({
+      message: { kind: 'user', body: JSON.stringify({ path: 'README.md' }) },
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      bodyReadStarted();
+      await bodyGate;
+      controller.enqueue(payload);
+      controller.close();
+    },
+  });
+
+  const sendPromise = fetch(`${origin}/api/conversations/${session.id}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: stream,
+    // @ts-expect-error Node fetch requires duplex for ReadableStream request bodies.
+    duplex: 'half',
+  });
+
+  await bodyStarted;
+
+  const archiveRes = await fetch(`${origin}/api/conversations/${session.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ archived: true }),
+  });
+  expect(archiveRes.status).toBe(200);
+
+  releaseBody();
+  const sendRes = await sendPromise;
+  expect(sendRes.status).toBe(409);
+  expect(observed).toHaveLength(0);
+});
+
+test('rejects session creation when the workspace is removed during async folder validation', async (context) => {
+  const { prepareWorkspace, createPreset, fetch, post, getRuntime } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset();
+
+  const catalog = getRuntime().get('workspaceCatalog');
+  let enteredValidation!: () => void;
+  const validationStarted = new Promise<void>((resolve) => {
+    enteredValidation = resolve;
+  });
+  let releaseValidation!: () => void;
+  const validationGate = new Promise<void>((resolve) => {
+    releaseValidation = resolve;
+  });
+
+  const spy = vi.spyOn(catalog, 'canStartSession').mockImplementationOnce(async () => {
+    enteredValidation();
+    await validationGate;
+    return true;
+  });
+  context.onTestFinished(() => spy.mockRestore());
+
+  const createPromise = post('/api/conversations', {
+    workspaceId: workspace.id,
+    agentPresetId: preset.id,
+  });
+
+  await validationStarted;
+  expect(
+    (await fetch(`${origin}/api/workspaces/${workspace.id}`, { method: 'DELETE' })).status,
+  ).toBe(204);
+  releaseValidation();
+
+  expect((await createPromise).status).toBe(404);
+  const listed = conversationCatalogSchema.parse(
+    await (await fetch(`${origin}/api/conversations`)).json(),
+  );
+  expect(listed.workspaces).toEqual([]);
+  expect(listed.sessions).toEqual([]);
 });

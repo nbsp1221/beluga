@@ -14,7 +14,6 @@ export interface TrajectoryService {
     text: string,
     attachments?: readonly AttachmentSummary[],
   ): void;
-  deleteSession(sessionId: string): void;
 }
 
 declare module '@workspace/runtime' {

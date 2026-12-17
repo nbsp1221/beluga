@@ -37,7 +37,6 @@ import {
   Pin,
   PinOff,
   SquareArrowOutUpRight,
-  Trash2,
 } from 'lucide-react';
 import { useRef } from 'react';
 import { Link } from 'react-router';
@@ -48,7 +47,6 @@ export interface SessionRowActions {
   onTogglePin?(session: Session): void;
   onArchive?(session: Session): void;
   onRestore?(session: Session): void;
-  onDelete?(session: Session): void;
 }
 
 export function SessionRow({
@@ -176,34 +174,20 @@ function SessionMenuItems({
 
   if (archived) {
     return (
-      <>
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            className="touch-target"
-            disabled={!actions?.onRestore}
-            onClick={() => actions?.onRestore?.(session)}
-          >
-            <ArchiveRestore />
-            Restore
-          </DropdownMenuItem>
-          <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
-            <Hash />
-            Copy session ID
-          </DropdownMenuItem>
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            variant="destructive"
-            className="touch-target"
-            disabled={!actions?.onDelete || running}
-            onClick={() => actions?.onDelete?.(session)}
-          >
-            <Trash2 />
-            Delete permanently
-          </DropdownMenuItem>
-        </DropdownMenuGroup>
-      </>
+      <DropdownMenuGroup>
+        <DropdownMenuItem
+          className="touch-target"
+          disabled={!actions?.onRestore}
+          onClick={() => actions?.onRestore?.(session)}
+        >
+          <ArchiveRestore />
+          Restore
+        </DropdownMenuItem>
+        <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
+          <Hash />
+          Copy session ID
+        </DropdownMenuItem>
+      </DropdownMenuGroup>
     );
   }
 
