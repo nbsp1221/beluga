@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { createConnection, createServer, isIP } from 'node:net';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const tunnelReadyTimeoutMs = 12_000;
 const tunnelPollIntervalMs = 100;
@@ -293,7 +294,7 @@ async function waitForTunnelReady({
       }
       return;
     }
-    await delay(tunnelPollIntervalMs, signal);
+    await delay(tunnelPollIntervalMs, undefined, { signal });
   }
   if (isClosed()) {
     throw getFailure();
@@ -315,26 +316,6 @@ function probeLoopbackPort(port: number): Promise<boolean> {
     socket.once('connect', () => done(true));
     socket.once('error', () => done(false));
     socket.once('timeout', () => done(false));
-  });
-}
-
-function delay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
-    };
-
-    signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 

@@ -9,6 +9,7 @@ import {
   desktopConnectionSummarySchema,
   desktopConnectionsListSchema,
 } from '@workspace/protocol/host';
+import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { Network } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import {
@@ -599,12 +600,13 @@ async function runBootstrapStream({
   if (!bootstrapResponse.ok) {
     throw await readConnectionError(bootstrapResponse, `Could not connect to "${host}".`);
   }
-  const reader = bootstrapResponse.body?.getReader();
-  if (!reader) {
+  if (!bootstrapResponse.body) {
     throw new ConnectionError(`Could not read SSH bootstrap status for "${host}".`);
   }
-  const decoder = new TextDecoder();
-  let buffer = '';
+  const reader = bootstrapResponse.body
+    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new EventSourceParserStream())
+    .getReader();
   let bootstrapId: string | undefined;
   try {
     for (;;) {
@@ -612,37 +614,35 @@ async function runBootstrapStream({
       if (done) {
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
-      let newlineIndex = buffer.indexOf('\n');
-      while (newlineIndex >= 0) {
-        const line = buffer.slice(0, newlineIndex).trim();
-        buffer = buffer.slice(newlineIndex + 1);
-        if (line) {
-          const parsed = desktopConnectionStreamEventSchema.safeParse(JSON.parse(line));
-          if (parsed.success) {
-            const event = parsed.data;
-            if (event.type === 'stage') {
-              onStage(event.message);
-            } else if (event.type === 'consent') {
-              return {
-                status: 'consent',
-                consent: {
-                  host: event.host,
-                  remotePort,
-                  nodeVersion: event.nodeVersion,
-                  installDir: event.installDir,
-                  packageSpec: event.packageSpec,
-                  message: event.message,
-                },
-              };
-            } else if (event.type === 'error') {
-              throw new ConnectionError(event.message, false, event.details);
-            } else if (event.type === 'ready') {
-              bootstrapId = event.bootstrapId;
-            }
-          }
-        }
-        newlineIndex = buffer.indexOf('\n');
+      const data = value.data.trim();
+      if (!data) {
+        continue;
+      }
+      const parsed = desktopConnectionStreamEventSchema.safeParse(JSON.parse(data));
+      if (!parsed.success) {
+        continue;
+      }
+      const event = parsed.data;
+      if (event.type === 'stage') {
+        onStage(event.message);
+      } else if (event.type === 'consent') {
+        await reader.cancel().catch(() => undefined);
+        return {
+          status: 'consent',
+          consent: {
+            host: event.host,
+            remotePort,
+            nodeVersion: event.nodeVersion,
+            installDir: event.installDir,
+            packageSpec: event.packageSpec,
+            message: event.message,
+          },
+        };
+      } else if (event.type === 'error') {
+        await reader.cancel().catch(() => undefined);
+        throw new ConnectionError(event.message, false, event.details);
+      } else if (event.type === 'ready') {
+        bootstrapId = event.bootstrapId;
       }
     }
   } finally {

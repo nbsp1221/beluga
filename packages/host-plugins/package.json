@@ -122,13 +122,16 @@
     "@workspace/protocol": "workspace:*",
     "@workspace/runtime": "workspace:*",
     "defuddle": "0.19.13",
+    "eventsource-parser": "catalog:",
     "hono": "catalog:",
     "html-encoding-sniffer": "7.0.0",
     "linkedom": "0.18.15",
+    "lru-cache": "catalog:",
     "typebox": "1.3.27",
     "undici": "8.14.1",
     "valibot": "1.5.0",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@flue/sdk": "2.3.1",

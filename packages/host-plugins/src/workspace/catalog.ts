@@ -10,6 +10,7 @@ import {
   runSettingsSchema,
   workspaceSchema,
 } from '@workspace/protocol/host';
+import { applyMigrations, withTransaction } from '../sqlite/services.js';
 import { resolveFolder } from './folders.js';
 import { createAgentPresetCatalog } from './preset-catalog.js';
 
@@ -76,8 +77,12 @@ function ensureColumns(db: DatabaseSync) {
 
 export function createWorkspaceCatalog(db: DatabaseSync) {
   const presets = createAgentPresetCatalog(db);
-  db.exec(tables);
-  ensureColumns(db);
+  applyMigrations(db, [
+    (database) => {
+      database.exec(tables);
+      ensureColumns(database);
+    },
+  ]);
 
   const readPreferences = db.prepare('SELECT value FROM model_preferences WHERE id = 1');
   const writePreferences = db.prepare(
@@ -242,17 +247,12 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
         return false;
       }
       const now = new Date().toISOString();
-      db.exec('BEGIN');
-      try {
+      return withTransaction(db, () => {
         archiveWorkspaceById.run(now, id);
         archiveWorkspaceSessions.run(now, id);
         clearWorkspaceUnread.run(id);
-        db.exec('COMMIT');
         return true;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
     updateSession(id: string, patch: UpdateSessionInput): SessionSummary | undefined {
       const existing = selectSession.get(id);
@@ -260,8 +260,7 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
         return undefined;
       }
       const now = new Date().toISOString();
-      db.exec('BEGIN');
-      try {
+      withTransaction(db, () => {
         if (patch.title !== undefined) {
           updateSessionTitle.run(patch.title, id);
         }
@@ -277,11 +276,7 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
             restoreWorkspaceById.run(String(existing.workspace_id));
           }
         }
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
       const updated = selectSession.get(id);
       return updated ? summary(updated) : undefined;
     },

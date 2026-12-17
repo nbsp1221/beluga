@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { parse } from 'hono/utils/cookie';
+import { applyMigrations } from '../sqlite/services.js';
 import {
   type AccessCodeVerifier,
   issueAccessCode,
@@ -47,7 +48,7 @@ export async function issueAccessCodeSession(options: {
   const db = new DatabaseSync(options.databasePath);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
-    db.exec(authSessionsTableSql);
+    applyMigrations(db, [(database) => database.exec(authSessionsTableSql)]);
     const issuedAt = Date.now();
     db.prepare('DELETE FROM auth_sessions WHERE expires <= ? OR revision <> ?').run(
       issuedAt,
@@ -81,7 +82,7 @@ export function createAccessCodeAuth(options: AccessCodeOptions): Plugin {
       const db = new DatabaseSync(options.databasePath);
       context.onDispose(() => db.close());
       db.exec('PRAGMA busy_timeout = 5000');
-      db.exec(authSessionsTableSql);
+      applyMigrations(db, [(database) => database.exec(authSessionsTableSql)]);
       const activeSession = db.prepare(
         'SELECT 1 FROM auth_sessions WHERE token_hash = ? AND revision = ? AND expires > ?',
       );

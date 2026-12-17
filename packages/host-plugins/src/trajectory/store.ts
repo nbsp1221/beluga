@@ -13,6 +13,7 @@ import {
   trajectoryRecordSchema,
   trajectoryStatusSchema,
 } from '@workspace/protocol/host';
+import { applyMigrations } from '../sqlite/services.js';
 
 function prepareInputEstimate(db: DatabaseSync) {
   // A byte-based estimate of the stored text and JSON, independent of provider usage.
@@ -73,47 +74,49 @@ function preparePageQueries(db: DatabaseSync) {
   return { selectPage, selectTurnRecords };
 }
 
+const trajectorySchemaSql = `
+  CREATE TABLE IF NOT EXISTS trajectory_turn (
+    sequence INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    settled_at TEXT,
+    error TEXT,
+    UNIQUE (session_id, submission_id)
+  );
+  CREATE TABLE IF NOT EXISTS trajectory_record (
+    sequence INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    value TEXT NOT NULL,
+    UNIQUE (session_id, submission_id, record_id),
+    FOREIGN KEY (session_id, submission_id)
+      REFERENCES trajectory_turn (session_id, submission_id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS trajectory_input_content (
+    hash TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS trajectory_model_input (
+    sequence INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    prompt_hash TEXT,
+    message_hashes TEXT NOT NULL,
+    tools_hash TEXT NOT NULL,
+    UNIQUE (session_id, submission_id, model_id),
+    FOREIGN KEY (session_id, submission_id)
+      REFERENCES trajectory_turn (session_id, submission_id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS trajectory_turn_session_sequence
+    ON trajectory_turn(session_id, sequence);
+`;
+
 function initializeTrajectory(db: DatabaseSync) {
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS trajectory_turn (
-      sequence INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      submission_id TEXT NOT NULL,
-      status TEXT NOT NULL,
-      settled_at TEXT,
-      error TEXT,
-      UNIQUE (session_id, submission_id)
-    );
-    CREATE TABLE IF NOT EXISTS trajectory_record (
-      sequence INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      submission_id TEXT NOT NULL,
-      record_id TEXT NOT NULL,
-      value TEXT NOT NULL,
-      UNIQUE (session_id, submission_id, record_id),
-      FOREIGN KEY (session_id, submission_id)
-        REFERENCES trajectory_turn (session_id, submission_id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS trajectory_input_content (
-      hash TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS trajectory_model_input (
-      sequence INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      submission_id TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      prompt_hash TEXT,
-      message_hashes TEXT NOT NULL,
-      tools_hash TEXT NOT NULL,
-      UNIQUE (session_id, submission_id, model_id),
-      FOREIGN KEY (session_id, submission_id)
-        REFERENCES trajectory_turn (session_id, submission_id) ON DELETE CASCADE
-    );
-    CREATE INDEX IF NOT EXISTS trajectory_turn_session_sequence
-      ON trajectory_turn(session_id, sequence);
-  `);
+  db.exec('PRAGMA foreign_keys = ON');
+  applyMigrations(db, [(database) => database.exec(trajectorySchemaSql)]);
   db.exec(`
     UPDATE trajectory_record SET value = json_set(value, '$.status', 'interrupted')
     WHERE json_extract(value, '$.kind') = 'compaction'

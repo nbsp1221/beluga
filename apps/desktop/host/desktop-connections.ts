@@ -12,6 +12,8 @@ import {
 import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
 import { runSshBootstrap } from './ssh-bootstrap.js';
 import { discoverSshHosts, validateSshTarget } from './ssh-config.js';
 import { SshError, type SshTunnel, isSshAvailable, openSshTunnel } from './ssh-tunnel.js';
@@ -239,17 +241,20 @@ export function createDesktopConnections(
   };
 }
 
+const sshBootstrapBodySchema = z
+  .object({
+    host: z.unknown().optional(),
+    remotePort: z.unknown().optional(),
+    allowInstall: z.boolean().optional(),
+  })
+  .catch({});
+
 async function handleSshBootstrap(c: Context, state: ConnectionsState) {
-  const input: unknown = await c.req.json().catch(() => null);
   const {
     host: rawHost,
     remotePort: rawPort,
     allowInstall,
-  } = (input ?? {}) as {
-    host?: unknown;
-    remotePort?: unknown;
-    allowInstall?: unknown;
-  };
+  } = sshBootstrapBodySchema.parse(await c.req.json().catch(() => null));
   const host = typeof rawHost === 'string' ? validateSshTarget(rawHost) : undefined;
   const remotePort = parseRemotePort(rawPort);
   if (!host) {
@@ -261,96 +266,82 @@ async function handleSshBootstrap(c: Context, state: ConnectionsState) {
 
   pruneBootstraps(state.pendingBootstraps);
   const signal = AbortSignal.any([state.lifetime.signal, c.req.raw.signal]);
-  const encoder = new TextEncoder();
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const emit = (event: DesktopConnectionStreamEvent) => {
-        try {
-          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
-        } catch {
-          // Stream already closed.
-        }
-      };
-
+  return streamSSE(c, async (stream) => {
+    const emit = async (event: DesktopConnectionStreamEvent) => {
       try {
-        const result = await state.bootstrapSsh({
+        await stream.writeSSE({ data: JSON.stringify(event) });
+      } catch {
+        // Stream already closed.
+      }
+    };
+
+    try {
+      const result = await state.bootstrapSsh({
+        host,
+        remotePort,
+        allowInstall: allowInstall === true,
+        signal,
+        onStage: (stage, message) => {
+          void emit({ type: 'stage', stage, message });
+        },
+      });
+      if (result.outcome === 'node_missing') {
+        const detected = result.nodeVersion
+          ? `Found Node.js ${result.nodeVersion} on "${host}", but Beluga requires Node.js 24 or newer.`
+          : `Node.js 24 or newer was not found on "${host}".`;
+        await emit({
+          type: 'error',
+          status: 422,
+          message: `${detected} Install Node.js 24 LTS on the remote host (e.g. via nvm, mise, fnm, or nodejs.org) and try again.`,
+        });
+      } else if (result.outcome === 'consent_required') {
+        await emit({
+          type: 'consent',
+          host,
+          nodeVersion: result.nodeVersion,
+          installDir: result.installDir,
+          packageSpec: result.packageSpec,
+          message: `"${host}" has Node.js ${result.nodeVersion}, but Beluga is not installed yet. Install ${result.packageSpec} into ${result.installDir} and start the Host?`,
+        });
+      } else {
+        const bootstrapId = randomUUID();
+        state.pendingBootstraps.set(bootstrapId, {
           host,
           remotePort,
-          allowInstall: allowInstall === true,
-          signal,
-          onStage: (stage, message) => emit({ type: 'stage', stage, message }),
+          remoteBind: result.remoteBind,
+          remoteOrigin: result.remoteOrigin,
+          sessionToken: result.sessionToken,
+          sessionMaxAge: result.sessionMaxAge,
+          remoteVersion: result.remoteVersion,
+          lingerEnabled: result.lingerEnabled,
+          expiresAt: Date.now() + bootstrapTtlMs,
         });
-        if (result.outcome === 'node_missing') {
-          const detected = result.nodeVersion
-            ? `Found Node.js ${result.nodeVersion} on "${host}", but Beluga requires Node.js 24 or newer.`
-            : `Node.js 24 or newer was not found on "${host}".`;
-          emit({
-            type: 'error',
-            status: 422,
-            message: `${detected} Install Node.js 24 LTS on the remote host (e.g. via nvm, mise, fnm, or nodejs.org) and try again.`,
-          });
-        } else if (result.outcome === 'consent_required') {
-          emit({
-            type: 'consent',
-            host,
-            nodeVersion: result.nodeVersion,
-            installDir: result.installDir,
-            packageSpec: result.packageSpec,
-            message: `"${host}" has Node.js ${result.nodeVersion}, but Beluga is not installed yet. Install ${result.packageSpec} into ${result.installDir} and start the Host?`,
-          });
-        } else {
-          const bootstrapId = randomUUID();
-          state.pendingBootstraps.set(bootstrapId, {
-            host,
-            remotePort,
-            remoteBind: result.remoteBind,
-            remoteOrigin: result.remoteOrigin,
-            sessionToken: result.sessionToken,
-            sessionMaxAge: result.sessionMaxAge,
-            remoteVersion: result.remoteVersion,
-            lingerEnabled: result.lingerEnabled,
-            expiresAt: Date.now() + bootstrapTtlMs,
-          });
-          emit({
-            type: 'ready',
-            bootstrapId,
-            ...(result.remoteVersion ? { remoteVersion: result.remoteVersion } : {}),
-            ...(result.lingerEnabled !== undefined ? { lingerEnabled: result.lingerEnabled } : {}),
-          });
-        }
-      } catch (error) {
-        if (error instanceof SshError) {
-          emit({
-            type: 'error',
-            status: error.status,
-            message: error.message,
-            ...(error.details ? { details: error.details } : {}),
-          });
-        } else {
-          emit({
-            type: 'error',
-            status: 502,
-            message: `Could not prepare Beluga on "${host}".`,
-          });
-        }
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          // Already closed.
-        }
+        await emit({
+          type: 'ready',
+          bootstrapId,
+          ...(result.remoteVersion ? { remoteVersion: result.remoteVersion } : {}),
+          ...(result.lingerEnabled !== undefined ? { lingerEnabled: result.lingerEnabled } : {}),
+        });
       }
-    },
-  });
-
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/x-ndjson',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    },
+    } catch (error) {
+      if (error instanceof SshError) {
+        await emit({
+          type: 'error',
+          status: error.status,
+          message: error.message,
+          ...(error.details ? { details: error.details } : {}),
+        });
+      } else {
+        await emit({
+          type: 'error',
+          status: 502,
+          message: `Could not prepare Beluga on "${host}".`,
+        });
+      }
+    }
   });
 }
 

@@ -9,6 +9,7 @@ use std::{
     },
     path::Path,
     ptr::{null, null_mut},
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
@@ -41,8 +42,9 @@ impl HostProcess {
         self.process.try_clone()
     }
 
-    pub fn running(&self) -> bool {
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) != WAIT_OBJECT_0 }
+    pub fn wait_exit(&self, timeout: Duration) -> bool {
+        let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) == WAIT_OBJECT_0 }
     }
 
     pub fn terminate_tree(&self) -> io::Result<()> {
