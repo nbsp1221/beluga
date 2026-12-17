@@ -31,8 +31,10 @@ import {
 } from './attachments.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
-export async function loadConversationCatalog(request: HostRequest) {
-  return conversationCatalogSchema.parse(await request(CONVERSATION_PATH));
+export async function loadConversationCatalog(request: HostRequest, signal?: AbortSignal) {
+  return conversationCatalogSchema.parse(
+    await request(CONVERSATION_PATH, undefined, 'GET', signal),
+  );
 }
 
 function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
@@ -79,7 +81,7 @@ export function createConnectedConversation({
     const catalog = workspaces.getSnapshot();
     return (
       catalog.find(({ id }) => id === lastWorkspaceId)?.id ??
-      sessions.find((session) => !session.isDraft)?.workspaceId ??
+      sessions.find((session) => !session.isDraft && !session.archivedAt)?.workspaceId ??
       catalog.at(-1)?.id ??
       null
     );
@@ -104,50 +106,33 @@ export function createConnectedConversation({
     sessions: [initial, ...savedSessions],
   });
   const activity = createConversationActivity(signal, fetchHost, request);
-  let refreshingCatalog = false;
+  const draftBindings: DraftBindings = new Map();
+  const activeFirstSends = new Map<string, Set<symbol>>();
+  const usageEpochs = new Map<string, number>();
 
-  async function refreshMissingSessions() {
-    if (refreshingCatalog || signal.aborted) {
-      return;
-    }
+  const usageEpoch = (id: string) => usageEpochs.get(id) ?? 0;
 
-    const observed = activity.getSnapshot();
-    const known = new Set(getSnapshot().sessions.map(({ id }) => id));
-    if (Object.keys(observed).every((id) => known.has(id))) {
-      return;
-    }
+  const invalidateModelUsage = (id: string) => {
+    usageEpochs.set(id, usageEpoch(id) + 1);
+  };
 
-    refreshingCatalog = true;
-    try {
-      const catalog = await loadConversationCatalog(request);
-      signal.throwIfAborted();
+  const isFirstSendActive = (id: string) => (activeFirstSends.get(id)?.size ?? 0) > 0;
+  const isFirstSendLocked = (id: string) => draftBindings.has(id) || isFirstSendActive(id);
 
-      workspaces.merge(catalog.workspaces);
-      const current = getSnapshot();
-      const local = new Map(current.sessions.map((session) => [session.id, session]));
-      if (catalog.sessions.some(({ id }) => !local.has(id))) {
-        const saved = new Set(catalog.sessions.map(({ id }) => id));
-        publish({
-          ...current,
-          sessions: [
-            ...current.sessions.filter(({ id }) => !saved.has(id)),
-            ...catalog.sessions.map(
-              (session) => local.get(session.id) ?? emptySavedSession(session),
-            ),
-          ],
-        });
-      }
-    } catch {
-      // The next activity update or reconnect can retry a failed catalog read.
-    } finally {
-      refreshingCatalog = false;
-      if (observed !== activity.getSnapshot()) {
-        void refreshMissingSessions();
-      }
-    }
-  }
+  const catalogSync = createCatalogSync({
+    signal,
+    request,
+    activity,
+    workspaces,
+    draftBindings,
+    isFirstSendActive,
+    isFirstSendLocked,
+    invalidateModelUsage,
+    getSnapshot,
+    publish,
+  });
 
-  activity.subscribe(() => void refreshMissingSessions());
+  activity.subscribe(() => void catalogSync.refreshOnActivity());
 
   const update = (id: string, change: (session: Session) => Session) => {
     const snapshot = getSnapshot();
@@ -157,24 +142,23 @@ export function createConnectedConversation({
     });
   };
 
-  const draftBindings: DraftBindings = new Map();
-
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
 
   let activeObservation: { id: string; refresh(): void } | undefined;
-  const usageEpochs = new Map<string, number>();
-
-  const usageEpoch = (id: string) => usageEpochs.get(id) ?? 0;
 
   const submission = createSubmissionClient({
     signal,
     request,
     connect,
     draftBindings,
+    activeFirstSends,
+    workspaces,
     getSnapshot,
     update,
     agentPresets,
     modelProviders,
+    onSessionCreated: () => catalogSync.markMutated(),
+    onStaleWorkspaceCreated: () => void catalogSync.refreshCatalog().catch(() => undefined),
     refreshActive: (id) => {
       if (activeObservation?.id === id) {
         activeObservation.refresh();
@@ -188,6 +172,16 @@ export function createConnectedConversation({
     update,
     (sessionId, attachmentId) => submission.retireAttachment(sessionId, attachmentId),
   );
+
+  const lifecycleActions = createSessionLifecycleActions({
+    request,
+    workspaces,
+    draftBindings,
+    getSnapshot,
+    publish,
+    update,
+    catalogSync,
+  });
 
   return {
     mode: 'connected',
@@ -254,11 +248,14 @@ export function createConnectedConversation({
               'PUT',
             ),
           );
+      if (!session.isDraft) {
+        catalogSync.markMutated();
+      }
       update(id, (item) => {
         if (item.runSettings?.model === runSettings.model) {
           return { ...item, runSettings };
         }
-        usageEpochs.set(id, usageEpoch(id) + 1);
+        invalidateModelUsage(id);
         return {
           ...item,
           runSettings,
@@ -280,8 +277,12 @@ export function createConnectedConversation({
               'PUT',
             ),
           ).mode;
+      if (!session.isDraft) {
+        catalogSync.markMutated();
+      }
       update(id, (item) => ({ ...item, accessMode }));
     },
+    ...lifecycleActions,
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
@@ -326,42 +327,13 @@ export function createConnectedConversation({
       };
     },
     observeUsage(id) {
-      const controller = new AbortController();
-      const stopSignal = AbortSignal.any([signal, controller.signal]);
-      const path = `${CONVERSATION_PATH}/${encodeURIComponent(id)}/usage`;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let etag: string | null = null;
-      let previousEpoch: number | undefined;
-
-      async function refresh() {
-        const epoch = usageEpoch(id);
-        try {
-          const response = await fetchHost(path, {
-            signal: stopSignal,
-            ...(etag && epoch === previousEpoch ? { headers: { 'If-None-Match': etag } } : {}),
-          });
-          if (response.ok) {
-            const usage = conversationUsageSchema.parse(await response.json());
-            if (!stopSignal.aborted && epoch === usageEpoch(id)) {
-              etag = response.headers.get('ETag');
-              previousEpoch = epoch;
-              update(id, (session) => ({ ...session, usage }));
-            }
-          }
-        } catch {
-          // Keep the last known counts while the connection recovers.
-        } finally {
-          if (!stopSignal.aborted) {
-            timer = setTimeout(() => void refresh(), 1500);
-          }
-        }
-      }
-
-      void refresh();
-      return () => {
-        controller.abort();
-        clearTimeout(timer);
-      };
+      return observeConversationUsage({
+        id,
+        signal,
+        fetchHost,
+        usageEpoch,
+        update,
+      });
     },
     send: submission.send,
     stop: submission.stop,
@@ -369,6 +341,121 @@ export function createConnectedConversation({
 }
 
 type UpdateSession = (id: string, change: (session: Session) => Session) => void;
+
+function observeConversationUsage({
+  id,
+  signal,
+  fetchHost,
+  usageEpoch,
+  update,
+}: {
+  id: string;
+  signal: AbortSignal;
+  fetchHost: typeof fetch;
+  usageEpoch: (id: string) => number;
+  update: UpdateSession;
+}) {
+  const controller = new AbortController();
+  const stopSignal = AbortSignal.any([signal, controller.signal]);
+  const path = `${CONVERSATION_PATH}/${encodeURIComponent(id)}/usage`;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let etag: string | null = null;
+  let previousEpoch: number | undefined;
+
+  async function refresh() {
+    const epoch = usageEpoch(id);
+    try {
+      const response = await fetchHost(path, {
+        signal: stopSignal,
+        ...(etag && epoch === previousEpoch ? { headers: { 'If-None-Match': etag } } : {}),
+      });
+      if (response.ok) {
+        const usage = conversationUsageSchema.parse(await response.json());
+        if (!stopSignal.aborted && epoch === usageEpoch(id)) {
+          etag = response.headers.get('ETag');
+          previousEpoch = epoch;
+          update(id, (session) => ({ ...session, usage }));
+        }
+      }
+    } catch {
+      // Keep the last known counts while the connection recovers.
+    } finally {
+      if (!stopSignal.aborted) {
+        timer = setTimeout(() => void refresh(), 1500);
+      }
+    }
+  }
+
+  void refresh();
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
+}
+
+function createSessionLifecycleActions({
+  request,
+  workspaces,
+  draftBindings,
+  getSnapshot,
+  publish,
+  update,
+  catalogSync,
+}: {
+  request: HostRequest;
+  workspaces: ConnectedWorkspaceClient;
+  draftBindings: DraftBindings;
+  getSnapshot: () => ConversationSnapshot;
+  publish: (snapshot: ConversationSnapshot) => void;
+  update: UpdateSession;
+  catalogSync: ReturnType<typeof createCatalogSync>;
+}): Pick<ConversationClient, 'updateSession' | 'refreshCatalog' | 'pruneWorkspaceSessions'> {
+  return {
+    async updateSession(id, patch) {
+      const updated = sessionSummarySchema.parse(
+        await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}`, patch, 'PATCH'),
+      );
+      catalogSync.markMutated();
+      if (
+        patch.archived === false &&
+        !workspaces.getSnapshot().some((item) => item.id === updated.workspaceId)
+      ) {
+        await catalogSync.refreshCatalog();
+      }
+      update(id, (item) => ({
+        ...item,
+        title: updated.title,
+        createdOrder: updated.createdOrder ?? item.createdOrder,
+        pinnedAt: updated.pinnedAt ?? null,
+        archivedAt: updated.archivedAt ?? null,
+      }));
+    },
+    refreshCatalog: catalogSync.refreshCatalog,
+    pruneWorkspaceSessions(workspaceId) {
+      catalogSync.markMutated();
+      const hasBinding = [...draftBindings.values()].some(
+        (binding) => binding.workspaceId === workspaceId,
+      );
+      const now = new Date().toISOString();
+      const current = getSnapshot();
+      publish({
+        ...current,
+        sessions: current.sessions.map((session) => {
+          if (session.workspaceId !== workspaceId) {
+            return session;
+          }
+          if (session.isDraft) {
+            return { ...session, workspaceId: null };
+          }
+          return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
+        }),
+      });
+      if (hasBinding) {
+        void catalogSync.refreshCatalog().catch(() => undefined);
+      }
+    },
+  };
+}
 
 function firstMessageTitle(messages: readonly Session['messages'][number][]): string | undefined {
   const firstUser = messages.find((message) => message.role === 'user');
@@ -467,29 +554,36 @@ function createSubmissionClient({
   request,
   connect,
   draftBindings,
+  activeFirstSends,
+  workspaces,
   getSnapshot,
   update,
   agentPresets,
   modelProviders,
+  onSessionCreated,
+  onStaleWorkspaceCreated,
   refreshActive,
 }: {
   signal: AbortSignal;
   request: HostRequest;
   connect: (id: string) => ReturnType<typeof connectConversation>;
   draftBindings: DraftBindings;
+  activeFirstSends: Map<string, Set<symbol>>;
+  workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   update: UpdateSession;
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
+  onSessionCreated: () => void;
+  onStaleWorkspaceCreated: () => void;
   refreshActive: (id: string) => void;
 }): Pick<ConversationClient, 'send' | 'stop'> & {
-  retireAttachment(sessionId: string, attachmentId: string): void;
+  retireAttachment: (sessionId: string, attachmentId: string) => void;
 } {
   const pendingDeliveries = new Map<
     string,
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
-  const activeFirstSends = new Map<string, Set<symbol>>();
 
   const isLocked = (id: string) =>
     draftBindings.has(id) || (activeFirstSends.get(id)?.size ?? 0) > 0;
@@ -562,20 +656,37 @@ function createSubmissionClient({
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
+      onSessionCreated();
+      const workspaceRemoved = !workspaces
+        .getSnapshot()
+        .some((item) => item.id === created.workspaceId);
       update(id, (draft) => ({
         ...draft,
         ...created,
         isDraft: false,
         savingDraft: isLocked(id),
+        ...(workspaceRemoved
+          ? { archivedAt: created.archivedAt ?? new Date().toISOString(), pinnedAt: null }
+          : {}),
       }));
+      if (workspaceRemoved) {
+        onStaleWorkspaceCreated();
+      }
     } catch (error) {
-      // An uncertain transport outcome keeps the original binding available for retry.
+      // An uncertain transport outcome keeps the original binding until the Host catalog confirms
+      // whether the session committed or can be released as a detached draft.
+      const workspaceRemoved = !workspaces
+        .getSnapshot()
+        .some((item) => item.id === binding.workspaceId);
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
         releaseFirstSend(id, lockToken);
         if (error.status === 409) {
           await agentPresets.refresh().catch(() => undefined);
         }
+      } else if (workspaceRemoved) {
+        releaseFirstSend(id, lockToken);
+        onStaleWorkspaceCreated();
       }
       throw error;
     }
@@ -710,6 +821,185 @@ function createSubmissionClient({
       }
       refreshActive(id);
     },
+  };
+}
+
+function reconcileSavedSession(
+  existing: Session,
+  summary: SessionSummary,
+  invalidateModelUsage: (id: string) => void,
+): Session {
+  const modelChanged = existing.runSettings?.model !== summary.runSettings.model;
+  if (modelChanged) {
+    invalidateModelUsage(summary.id);
+  }
+  return {
+    ...existing,
+    ...summary,
+    title: summary.title ?? firstMessageTitle(existing.messages) ?? null,
+    isDraft: false,
+    savingDraft: false,
+    createdOrder: summary.createdOrder ?? existing.createdOrder,
+    pinnedAt: summary.pinnedAt ?? null,
+    archivedAt: summary.archivedAt ?? null,
+    usage:
+      modelChanged && existing.usage ? { ...existing.usage, context: undefined } : existing.usage,
+  };
+}
+
+function createCatalogSync({
+  signal,
+  request,
+  activity,
+  workspaces,
+  draftBindings,
+  isFirstSendActive,
+  isFirstSendLocked,
+  invalidateModelUsage,
+  getSnapshot,
+  publish,
+}: {
+  signal: AbortSignal;
+  request: HostRequest;
+  activity: ReturnType<typeof createConversationActivity>;
+  workspaces: ConnectedWorkspaceClient;
+  draftBindings: DraftBindings;
+  isFirstSendActive: (id: string) => boolean;
+  isFirstSendLocked: (id: string) => boolean;
+  invalidateModelUsage: (id: string) => void;
+  getSnapshot: () => ConversationSnapshot;
+  publish: (snapshot: ConversationSnapshot) => void;
+}) {
+  let mutationEpoch = 0;
+  let applyingCatalog = false;
+  let inFlight: Promise<void> | null = null;
+  let pending = false;
+
+  const unsubscribeWorkspaces = workspaces.subscribe(() => {
+    if (!applyingCatalog) {
+      mutationEpoch += 1;
+    }
+  });
+  signal.addEventListener('abort', unsubscribeWorkspaces, { once: true });
+
+  function applyCatalog(catalog: Awaited<ReturnType<typeof loadConversationCatalog>>) {
+    applyingCatalog = true;
+    try {
+      workspaces.replace(catalog.workspaces);
+    } finally {
+      applyingCatalog = false;
+    }
+
+    const activeWorkspaceIds = new Set(catalog.workspaces.map(({ id }) => id));
+    const saved = new Set(catalog.sessions.map(({ id }) => id));
+
+    for (const [id, binding] of draftBindings) {
+      if (isFirstSendActive(id)) {
+        continue;
+      }
+      if (saved.has(id) || !activeWorkspaceIds.has(binding.workspaceId)) {
+        draftBindings.delete(id);
+      }
+    }
+
+    const current = getSnapshot();
+    const local = new Map(current.sessions.map((session) => [session.id, session]));
+    const retainedLocal = current.sessions
+      .filter(({ id }) => !saved.has(id))
+      .map((session) => {
+        if (!session.isDraft) {
+          return session;
+        }
+        const workspaceId =
+          session.workspaceId !== null && !activeWorkspaceIds.has(session.workspaceId)
+            ? null
+            : session.workspaceId;
+        const savingDraft = isFirstSendLocked(session.id);
+        return workspaceId === session.workspaceId && Boolean(session.savingDraft) === savingDraft
+          ? session
+          : { ...session, workspaceId, savingDraft };
+      });
+
+    publish({
+      ...current,
+      sessions: [
+        ...retainedLocal,
+        ...catalog.sessions.map((summary) => {
+          const existing = local.get(summary.id);
+          if (!existing) {
+            return emptySavedSession(summary);
+          }
+          if (isFirstSendActive(summary.id)) {
+            return existing;
+          }
+          return reconcileSavedSession(existing, summary, invalidateModelUsage);
+        }),
+      ],
+    });
+  }
+
+  async function runRefreshLoop() {
+    while (pending && !signal.aborted) {
+      pending = false;
+      const startedEpoch = mutationEpoch;
+      const catalog = await loadConversationCatalog(request, signal);
+      signal.throwIfAborted();
+      if (startedEpoch !== mutationEpoch) {
+        pending = true;
+        continue;
+      }
+      applyCatalog(catalog);
+    }
+  }
+
+  function refreshCatalog(): Promise<void> {
+    if (signal.aborted) {
+      return Promise.resolve();
+    }
+    pending = true;
+    if (inFlight) {
+      return inFlight;
+    }
+    inFlight = runRefreshLoop().finally(() => {
+      pending = false;
+      inFlight = null;
+    });
+    return inFlight;
+  }
+
+  async function refreshOnActivity() {
+    if (signal.aborted) {
+      return;
+    }
+
+    const observed = activity.getSnapshot();
+    const local = new Map(getSnapshot().sessions.map((session) => [session.id, session]));
+    const activeWorkspaces = new Set(workspaces.getSnapshot().map(({ id }) => id));
+    const needsRefresh = Object.keys(observed).some((id) => {
+      const session = local.get(id);
+      return (
+        !session ||
+        Boolean(session.archivedAt) ||
+        (session.workspaceId !== null && !activeWorkspaces.has(session.workspaceId))
+      );
+    });
+    if (!needsRefresh) {
+      return;
+    }
+
+    try {
+      await refreshCatalog();
+    } catch {
+      // The next activity update or reconnect can retry a failed catalog read.
+    }
+  }
+
+  return {
+    markMutated() {
+      mutationEpoch += 1;
+    },
+    refreshCatalog,
+    refreshOnActivity,
   };
 }
 

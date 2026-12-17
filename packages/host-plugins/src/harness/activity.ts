@@ -117,6 +117,12 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
       lifetime.abort();
       stopObserving();
     },
+    isRunning(sessionId: string) {
+      return running.has(sessionId);
+    },
+    refresh() {
+      publish();
+    },
     mountRoutes(app: Hono) {
       const { conversationActivity, acknowledgeConversation } = productRoutes;
       app.on(conversationActivity.method, conversationActivity.path, (c) => {

@@ -23,14 +23,34 @@ export function createConnectedWorkspaces(
     }
   }
 
+  function replace(workspaces: readonly Workspace[]) {
+    const current = store.getSnapshot();
+    const same =
+      current.length === workspaces.length &&
+      current.every(
+        (item, index) =>
+          item.id === workspaces[index]?.id &&
+          item.name === workspaces[index]?.name &&
+          item.path === workspaces[index]?.path,
+      );
+    if (!same) {
+      store.publish([...workspaces]);
+    }
+  }
+
   return {
     getSnapshot: store.getSnapshot,
     subscribe: store.subscribe,
     merge,
+    replace,
     async addWorkspace(path) {
       const workspace = workspaceSchema.parse(await request(WORKSPACES_PATH, { path }));
       merge([workspace]);
       return workspace.id;
+    },
+    async removeWorkspace(id) {
+      await request(`${WORKSPACES_PATH}/${encodeURIComponent(id)}`, undefined, 'DELETE');
+      store.publish(store.getSnapshot().filter((workspace) => workspace.id !== id));
     },
     async browseWorkspaceFolders(path, signal) {
       return workspaceFoldersSchema.parse(

@@ -1,10 +1,12 @@
 import { agentSkillsCapabilityId, availableAccessModes } from '@workspace/protocol/host';
+import { Button } from '@workspace/ui/components/button';
 import { Dialog } from '@workspace/ui/components/dialog';
 import { PaneTabsList } from '@workspace/ui/components/pane-tabs-list';
 import { ShellButton } from '@workspace/ui/components/shell-button';
 import { Tabs, TabsContent, TabsTrigger } from '@workspace/ui/components/tabs';
+import { toast } from '@workspace/ui/components/toast';
 import { ToolbarSelect } from '@workspace/ui/components/toolbar-select';
-import { ArrowLeft, PanelLeft, PanelRight, SlidersHorizontal } from 'lucide-react';
+import { ArchiveRestore, ArrowLeft, PanelLeft, PanelRight, SlidersHorizontal } from 'lucide-react';
 import {
   type CSSProperties,
   useEffect,
@@ -51,6 +53,35 @@ function useConversationCatalogs(
     }
   }, [agentPresets, draftId]);
   return { catalog, models };
+}
+
+function useFallbackDraft(
+  client: ConversationClient,
+  workspaces: readonly { id: string }[],
+  mobile: boolean,
+  navigate: ReturnType<typeof useNavigate>,
+  enabled: boolean,
+) {
+  useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+    const workspaceId = client.mode === 'demo' ? workspaces[0]?.id : null;
+    const result = client.createSession(workspaceId);
+    if (typeof result === 'string') {
+      if (!mobile) {
+        void navigate(`/chat/${result}`, { replace: true });
+      }
+      return;
+    }
+    void result
+      .then((createdId) => {
+        if (!mobile) {
+          void navigate(`/chat/${createdId}`, { replace: true });
+        }
+      })
+      .catch(() => undefined);
+  }, [client, enabled, mobile, navigate, workspaces]);
 }
 
 function useComposerSeat(floatingComposer: boolean, hasSession: boolean, hasWorkspaces: boolean) {
@@ -105,9 +136,16 @@ export function Conversation({
   const { mobile } = useLayout();
 
   const initialId = client.initialSessionId ?? 'welcome';
-  const [lastSessionId, setLastSessionId] = useState(routeId || initialId);
+  const fallbackSession =
+    snapshot.sessions.find((item) => item.id === initialId && !item.archivedAt) ??
+    snapshot.sessions.find((item) => !item.archivedAt && item.isDraft) ??
+    snapshot.sessions.find((item) => !item.archivedAt);
+  const [lastSessionId, setLastSessionId] = useState(routeId || fallbackSession?.id || initialId);
   // Keep the hidden detail mounted when mobile navigation returns to its list.
-  const id = routeId || (mobile ? lastSessionId : initialId);
+  const retainedMobileId = snapshot.sessions.some((item) => item.id === lastSessionId)
+    ? lastSessionId
+    : fallbackSession?.id;
+  const id = routeId || (mobile ? retainedMobileId : fallbackSession?.id);
   if (routeId && routeId !== lastSessionId) {
     setLastSessionId(routeId);
   }
@@ -130,10 +168,16 @@ export function Conversation({
     session?.isDraft ? session.id : undefined,
   );
   useEffect(() => {
-    if (!routeId && !mobile && client.initialSessionId && persistedId === client.initialSessionId) {
+    if (
+      !routeId &&
+      !mobile &&
+      client.initialSessionId &&
+      persistedId === client.initialSessionId &&
+      !session?.archivedAt
+    ) {
       void navigate(`/chat/${persistedId}`, { replace: true });
     }
-  }, [client.initialSessionId, mobile, navigate, persistedId, routeId]);
+  }, [client.initialSessionId, mobile, navigate, persistedId, routeId, session?.archivedAt]);
 
   const [search, setSearch] = useSearchParams();
   const [mode, setMode] = useState('Standard mode');
@@ -149,8 +193,11 @@ export function Conversation({
   const floatingComposer = active?.composer === 'floating';
   const conversationVisible = !mobile || Boolean(routeId);
   const hasWorkspaces = workspaces.length > 0;
+  const needsFallbackDraft = !routeId && !session && hasWorkspaces;
+  useFallbackDraft(client, workspaces, mobile, navigate, needsFallbackDraft);
+  const canViewConversation = hasWorkspaces || Boolean(session?.archivedAt);
   const usageId =
-    hasWorkspaces && active?.composer && conversationVisible ? observableId : undefined;
+    canViewConversation && active?.composer && conversationVisible ? observableId : undefined;
   useEffect(() => {
     if (usageId) {
       return client.observeUsage?.(usageId);
@@ -160,7 +207,7 @@ export function Conversation({
   const { composerSeatRef, composerHeight } = useComposerSeat(
     floatingComposer,
     session !== undefined,
-    hasWorkspaces,
+    canViewConversation,
   );
 
   useEffect(() => {
@@ -170,6 +217,23 @@ export function Conversation({
   }, [hostLabel, mobile, routeId, session]);
 
   if (!session) {
+    if (needsFallbackDraft) {
+      return null;
+    }
+    if (!hasWorkspaces && !routeId) {
+      return (
+        <EmptyWorkspaceScreen
+          workspaceClient={workspaceClient}
+          mobile={mobile}
+          open={addingWorkspace}
+          onOpenChange={setAddingWorkspace}
+          onAdded={async (workspaceId) => {
+            setAddingWorkspace(false);
+            await navigate(`/chat/${await client.createSession(workspaceId)}`);
+          }}
+        />
+      );
+    }
     return (
       <div className="p-6 text-sm">
         This session is no longer available.{' '}
@@ -247,7 +311,7 @@ export function Conversation({
         session={session}
         entries={entries}
         activeViewId={active?.id}
-        hasWorkspaces={hasWorkspaces}
+        hasWorkspaces={canViewConversation}
         isEmptyConversation={isEmptyConversation}
         clientMode={client.mode}
         mode={mode}
@@ -256,7 +320,7 @@ export function Conversation({
         }}
       />
       <Dialog open={addingWorkspace} onOpenChange={setAddingWorkspace}>
-        {hasWorkspaces ? (
+        {canViewConversation ? (
           <div
             className={
               floatingComposer
@@ -287,87 +351,57 @@ export function Conversation({
               className={`mx-auto w-full max-w-3xl shrink-0 ${composerPlacement} ${composerPadding} ${composerVisibility}`}
             >
               {isEmptyConversation && (
-                <>
-                  {!mobile && (
-                    <h2 className="mb-6 px-2 text-center text-2xl leading-8 font-medium text-balance">
-                      Beluga
-                    </h2>
-                  )}
-                  <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2 px-2">
-                    <WorkspacePicker
-                      workspaces={workspaces}
-                      selected={workspace}
-                      open={workspacePickerOpen}
-                      onOpenChange={setWorkspacePickerOpen}
-                      disabled={session.savingDraft}
-                      onAdd={() => setAddingWorkspace(true)}
-                      onSelect={(id) => void selectWorkspace(id)}
-                    />
-                    {session.isDraft && catalog && (
-                      <ToolbarSelect
-                        label="Agent preset"
-                        disabled={session.savingDraft || !catalog.presets.length}
-                        value={agentPresetId ?? ''}
-                        options={catalog.presets.map((preset) => preset.id)}
-                        getLabel={(id) =>
-                          catalog.presets.find((preset) => preset.id === id)?.name ??
-                          'Choose agent preset'
-                        }
-                        getDescription={(id) =>
-                          catalog.presets.find((preset) => preset.id === id)?.description
-                        }
-                        onChange={(id) => configure(session.workspaceId, id)}
-                      >
-                        <SlidersHorizontal />
-                      </ToolbarSelect>
-                    )}
-                    {client.mode === 'demo' && !mobile && (
-                      <ToolbarSelect
-                        label="Agent mode"
-                        className="max-w-full text-muted-foreground"
-                        value={mode}
-                        options={['Standard mode', 'Plan mode']}
-                        onChange={setMode}
-                      >
-                        <SlidersHorizontal />
-                      </ToolbarSelect>
-                    )}
-                  </div>
-                  {presetError && (
-                    <p className="mb-2 px-2 text-sm text-muted-foreground">{presetError}</p>
-                  )}
-                  {sessionError?.id === session.id && (
-                    <p role="alert" className="mb-2 px-2 text-sm text-destructive">
-                      {sessionError.message}
-                    </p>
-                  )}
-                </>
+                <DraftSetupHeader
+                  mobile={mobile}
+                  clientMode={client.mode}
+                  session={session}
+                  workspaces={workspaces}
+                  workspace={workspace}
+                  workspacePickerOpen={workspacePickerOpen}
+                  onWorkspacePickerOpenChange={setWorkspacePickerOpen}
+                  onAddWorkspace={() => setAddingWorkspace(true)}
+                  onSelectWorkspace={(id) => void selectWorkspace(id)}
+                  catalog={catalog}
+                  agentPresetId={agentPresetId}
+                  onSelectPreset={(id) => configure(session.workspaceId, id)}
+                  mode={mode}
+                  onModeChange={setMode}
+                  presetError={presetError}
+                  sessionError={sessionError?.id === session.id ? sessionError.message : undefined}
+                />
               )}
-              <Composer
-                key={session.id}
-                client={client}
-                session={session}
-                mode={mode}
-                skillsEnabled={activeCapabilities.includes(agentSkillsCapabilityId)}
-                blocked={
-                  Boolean(presetError) ||
-                  needsFolder ||
-                  (Boolean(catalog && session.isDraft) && !chosenPreset)
-                }
-                workspacePicker={
-                  needsFolder
-                    ? {
-                        open: workspacePickerOpen,
-                        onOpen: () => setWorkspacePickerOpen(true),
-                      }
-                    : undefined
-                }
-                accessModes={accessModes}
-                hostLabel={hostLabel}
-                models={models?.models}
-                defaultModel={models?.defaultModel}
-                onModeChange={setMode}
-              />
+              {session.archivedAt ? (
+                <ArchivedConversationBar
+                  canRestore={Boolean(client.updateSession)}
+                  onRestore={() => client.updateSession?.(session.id, { archived: false })}
+                />
+              ) : (
+                <Composer
+                  key={session.id}
+                  client={client}
+                  session={session}
+                  mode={mode}
+                  skillsEnabled={activeCapabilities.includes(agentSkillsCapabilityId)}
+                  blocked={
+                    Boolean(presetError) ||
+                    needsFolder ||
+                    (Boolean(catalog && session.isDraft) && !chosenPreset)
+                  }
+                  workspacePicker={
+                    needsFolder
+                      ? {
+                          open: workspacePickerOpen,
+                          onOpen: () => setWorkspacePickerOpen(true),
+                        }
+                      : undefined
+                  }
+                  accessModes={accessModes}
+                  hostLabel={hostLabel}
+                  models={models?.models}
+                  defaultModel={models?.defaultModel}
+                  onModeChange={setMode}
+                />
+              )}
               <ConversationStatistics session={session} composerSeat={composerSeatRef} />
             </div>
           </div>
@@ -437,6 +471,153 @@ function ConversationPanes({
           )}
         </TabsContent>
       ))}
+    </div>
+  );
+}
+
+function DraftSetupHeader({
+  mobile,
+  clientMode,
+  session,
+  workspaces,
+  workspace,
+  workspacePickerOpen,
+  onWorkspacePickerOpenChange,
+  onAddWorkspace,
+  onSelectWorkspace,
+  catalog,
+  agentPresetId,
+  onSelectPreset,
+  mode,
+  onModeChange,
+  presetError,
+  sessionError,
+}: {
+  mobile: boolean;
+  clientMode: ConversationClient['mode'];
+  session: Session;
+  workspaces: ReturnType<WorkspaceClient['getSnapshot']>;
+  workspace: ReturnType<WorkspaceClient['getSnapshot']>[number] | undefined;
+  workspacePickerOpen: boolean;
+  onWorkspacePickerOpenChange: (open: boolean) => void;
+  onAddWorkspace: () => void;
+  onSelectWorkspace: (id: string) => void;
+  catalog: ReturnType<AgentPresetsClient['getSnapshot']> | undefined;
+  agentPresetId: string | undefined;
+  onSelectPreset: (id: string) => void;
+  mode: string;
+  onModeChange: (mode: string) => void;
+  presetError: string | undefined;
+  sessionError: string | undefined;
+}) {
+  return (
+    <>
+      {!mobile && (
+        <h2 className="mb-6 px-2 text-center text-2xl leading-8 font-medium text-balance">
+          Beluga
+        </h2>
+      )}
+      <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2 px-2">
+        <WorkspacePicker
+          workspaces={workspaces}
+          selected={workspace}
+          open={workspacePickerOpen}
+          onOpenChange={onWorkspacePickerOpenChange}
+          disabled={session.savingDraft}
+          onAdd={onAddWorkspace}
+          onSelect={onSelectWorkspace}
+        />
+        {session.isDraft && catalog && (
+          <ToolbarSelect
+            label="Agent preset"
+            disabled={session.savingDraft || !catalog.presets.length}
+            value={agentPresetId ?? ''}
+            options={catalog.presets.map((preset) => preset.id)}
+            getLabel={(id) =>
+              catalog.presets.find((preset) => preset.id === id)?.name ?? 'Choose agent preset'
+            }
+            getDescription={(id) => catalog.presets.find((preset) => preset.id === id)?.description}
+            onChange={onSelectPreset}
+          >
+            <SlidersHorizontal />
+          </ToolbarSelect>
+        )}
+        {clientMode === 'demo' && !mobile && (
+          <ToolbarSelect
+            label="Agent mode"
+            className="max-w-full text-muted-foreground"
+            value={mode}
+            options={['Standard mode', 'Plan mode']}
+            onChange={onModeChange}
+          >
+            <SlidersHorizontal />
+          </ToolbarSelect>
+        )}
+      </div>
+      {presetError && <p className="mb-2 px-2 text-sm text-muted-foreground">{presetError}</p>}
+      {sessionError && (
+        <p role="alert" className="mb-2 px-2 text-sm text-destructive">
+          {sessionError}
+        </p>
+      )}
+    </>
+  );
+}
+
+function EmptyWorkspaceScreen({
+  workspaceClient,
+  mobile,
+  open,
+  onOpenChange,
+  onAdded,
+}: {
+  workspaceClient: WorkspaceClient;
+  mobile: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onAdded: (workspaceId: string) => Promise<void>;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <div className="flex h-full min-h-0 flex-1 items-center justify-center p-6">
+        <WorkspaceStart />
+      </div>
+      <WorkspaceDialogContent
+        client={workspaceClient}
+        mobile={mobile}
+        open={open}
+        onAdded={onAdded}
+      />
+    </Dialog>
+  );
+}
+
+function ArchivedConversationBar({
+  canRestore,
+  onRestore,
+}: {
+  canRestore: boolean;
+  onRestore: () => Promise<void> | undefined;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-2xl border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+      <span>This conversation is archived. Restore it to continue chatting.</span>
+      {canRestore && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          onClick={() => {
+            void onRestore()?.catch(() => {
+              toast.add({ type: 'error', title: 'Could not restore this conversation.' });
+            });
+          }}
+        >
+          <ArchiveRestore />
+          Restore
+        </Button>
+      )}
     </div>
   );
 }

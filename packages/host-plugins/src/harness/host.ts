@@ -5,11 +5,14 @@ import { createAgentRouter } from '@flue/runtime/routing';
 import {
   CONVERSATION_PATH,
   MESSAGE_REQUEST_MAX_BYTES,
+  WORKSPACES_PATH,
+  WORKSPACE_FOLDERS_PATH,
   accessModeInputSchema,
   availableAccessModes,
   createSessionSchema,
   productRoutes,
   runSettingsSchema,
+  updateSessionSchema,
 } from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -78,6 +81,9 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
 
       const app = new Hono();
       activity.mountRoutes(app);
+      const admitting = new Map<string, number>();
+
+      const isSessionBusy = (id: string) => activity.isRunning(id) || (admitting.get(id) ?? 0) > 0;
 
       app.on(
         productRoutes.listConversations.method,
@@ -89,6 +95,8 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             defaultModel: catalog.defaultModel(),
           }),
       );
+
+      mountLifecycleRoutes(app, catalog, activity, isSessionBusy);
 
       app.on(
         productRoutes.createConversation.method,
@@ -182,6 +190,10 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             return c.json({ error: 'That access mode is unavailable for this preset.' }, 400);
           }
 
+          if (!catalog.find(workspaceId)) {
+            return c.json({ error: 'Workspace not found.' }, 404);
+          }
+
           const created = catalog.createSession(
             workspaceId,
             preset,
@@ -195,47 +207,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
         },
       );
 
-      app.on(
-        productRoutes.setRunSettings.method,
-        productRoutes.setRunSettings.path,
-        bodyLimit({ maxSize: 2048 }),
-        async (c) => {
-          const settings = runSettingsSchema.safeParse(await c.req.json().catch(() => null));
-          if (!settings.success || !(await providers.supportsRunSettings(settings.data))) {
-            return c.json({ error: 'That model or effort is unavailable.' }, 400);
-          }
-          if (!catalog.setRunSettings(c.req.param('id'), settings.data)) {
-            return c.json({ error: 'Unknown session.' }, 404);
-          }
-          return c.json(settings.data);
-        },
-      );
-
-      app.on(
-        productRoutes.setAccessMode.method,
-        productRoutes.setAccessMode.path,
-        bodyLimit({ maxSize: 2048 }),
-        async (c) => {
-          const input = accessModeInputSchema.safeParse(await c.req.json().catch(() => null));
-          if (!input.success) {
-            return c.json({ error: 'Invalid access mode.' }, 400);
-          }
-          const id = c.req.param('id');
-          const preset = catalog.sessionPreset(id);
-          if (!preset) {
-            return c.json({ error: 'Unknown session.' }, 404);
-          }
-          const { mode } = input.data;
-          if (
-            mode !== 'read-only' &&
-            !availableAccessModes(capabilityMetadata, preset.capabilities).includes(mode)
-          ) {
-            return c.json({ error: 'That access mode is unavailable for this preset.' }, 400);
-          }
-          catalog.setAccessMode(id, mode);
-          return c.json({ mode });
-        },
-      );
+      mountSessionSettingsRoutes(app, catalog, providers, capabilityMetadata);
 
       app.on(
         productRoutes.sendMessage.method,
@@ -246,6 +218,12 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           const session = catalog.findSession(id);
           if (!session) {
             return c.json({ error: 'Unknown session' }, 404);
+          }
+          if (session.archivedAt) {
+            return c.json(
+              { error: 'Restore this archived conversation before sending a message.' },
+              409,
+            );
           }
           if (!(await providers.supportsRunSettings(session.runSettings))) {
             return c.json(
@@ -263,10 +241,31 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           if (!parsed.ok) {
             return c.json({ error: parsed.error }, 400);
           }
+          const latest = catalog.findSession(id);
+          if (!latest) {
+            return c.json({ error: 'Unknown session' }, 404);
+          }
+          if (latest.archivedAt) {
+            return c.json(
+              { error: 'Restore this archived conversation before sending a message.' },
+              409,
+            );
+          }
           const { message } = parsed;
-          const response = await presetRouter.fetch(
-            bindSession(c.req.raw, options.origin, id, message),
-          );
+          admitting.set(id, (admitting.get(id) ?? 0) + 1);
+          let response: Response;
+          try {
+            response = await presetRouter.fetch(
+              bindSession(c.req.raw, options.origin, id, message),
+            );
+          } finally {
+            const remaining = (admitting.get(id) ?? 1) - 1;
+            if (remaining <= 0) {
+              admitting.delete(id);
+            } else {
+              admitting.set(id, remaining);
+            }
+          }
           if (response.status === 202) {
             catalog.setFirstTitle(
               id,
@@ -322,7 +321,9 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           id: 'harness',
           order: 100,
           match: (pathname) =>
-            pathname === CONVERSATION_PATH || pathname.startsWith(`${CONVERSATION_PATH}/`),
+            pathname === CONVERSATION_PATH ||
+            pathname.startsWith(`${CONVERSATION_PATH}/`) ||
+            (pathname.startsWith(`${WORKSPACES_PATH}/`) && pathname !== WORKSPACE_FOLDERS_PATH),
           fetch: app.fetch,
         }),
       );
@@ -330,12 +331,115 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       context.provide('harness', {
         async abortConversations() {
           await Promise.all(
-            catalog.list().sessions.map(({ id }) => init(BelugaPresetAgent, { id }).abort()),
+            catalog
+              .list()
+              .sessions.filter(({ archivedAt }) => !archivedAt)
+              .map(({ id }) => init(BelugaPresetAgent, { id }).abort()),
           );
         },
       });
     },
   };
+}
+
+function mountSessionSettingsRoutes(
+  app: Hono,
+  catalog: WorkspaceCatalog,
+  providers: ModelProvidersService,
+  capabilityMetadata: Parameters<typeof availableAccessModes>[0],
+) {
+  app.on(
+    productRoutes.setRunSettings.method,
+    productRoutes.setRunSettings.path,
+    bodyLimit({ maxSize: 2048 }),
+    async (c) => {
+      const settings = runSettingsSchema.safeParse(await c.req.json().catch(() => null));
+      if (!settings.success || !(await providers.supportsRunSettings(settings.data))) {
+        return c.json({ error: 'That model or effort is unavailable.' }, 400);
+      }
+      if (!catalog.setRunSettings(c.req.param('id'), settings.data)) {
+        return c.json({ error: 'Unknown session.' }, 404);
+      }
+      return c.json(settings.data);
+    },
+  );
+
+  app.on(
+    productRoutes.setAccessMode.method,
+    productRoutes.setAccessMode.path,
+    bodyLimit({ maxSize: 2048 }),
+    async (c) => {
+      const input = accessModeInputSchema.safeParse(await c.req.json().catch(() => null));
+      if (!input.success) {
+        return c.json({ error: 'Invalid access mode.' }, 400);
+      }
+      const id = c.req.param('id');
+      const preset = catalog.sessionPreset(id);
+      if (!preset) {
+        return c.json({ error: 'Unknown session.' }, 404);
+      }
+      const { mode } = input.data;
+      if (
+        mode !== 'read-only' &&
+        !availableAccessModes(capabilityMetadata, preset.capabilities).includes(mode)
+      ) {
+        return c.json({ error: 'That access mode is unavailable for this preset.' }, 400);
+      }
+      catalog.setAccessMode(id, mode);
+      return c.json({ mode });
+    },
+  );
+}
+
+function mountLifecycleRoutes(
+  app: Hono,
+  catalog: WorkspaceCatalog,
+  activity: ReturnType<typeof observeConversationActivity>,
+  isSessionBusy: (sessionId: string) => boolean,
+) {
+  app.on(
+    productRoutes.updateConversation.method,
+    productRoutes.updateConversation.path,
+    bodyLimit({ maxSize: 2048 }),
+    async (c) => {
+      const id = c.req.param('id');
+      if (!catalog.findSession(id)) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      const input = updateSessionSchema.safeParse(await c.req.json().catch(() => null));
+      if (!input.success) {
+        return c.json({ error: 'Invalid session update.' }, 400);
+      }
+      if (input.data.archived === true && isSessionBusy(id)) {
+        return c.json(
+          { error: 'Stop the running response before archiving this conversation.' },
+          409,
+        );
+      }
+      const updated = catalog.updateSession(id, input.data);
+      if (!updated) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      activity.refresh();
+      return c.json(updated);
+    },
+  );
+
+  app.on(productRoutes.removeWorkspace.method, productRoutes.removeWorkspace.path, (c) => {
+    const id = c.req.param('id');
+    if (!catalog.find(id)) {
+      return c.json({ error: 'Workspace not found.' }, 404);
+    }
+    if (catalog.workspaceSessionIds(id).some(isSessionBusy)) {
+      return c.json(
+        { error: 'Stop running conversations in this workspace before removing it.' },
+        409,
+      );
+    }
+    catalog.removeWorkspace(id);
+    activity.refresh();
+    return c.body(null, 204);
+  });
 }
 
 async function acceptedSubmissionId(response: Response) {

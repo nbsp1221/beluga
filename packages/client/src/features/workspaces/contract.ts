@@ -10,6 +10,8 @@ export interface Workspace {
 
 export interface WorkspaceClient extends ReadStore<readonly Workspace[]> {
   addWorkspace(this: void, nameOrPath: string): string | Promise<string>;
+  removeWorkspace?(this: void, id: string): Promise<void>;
+  restoreWorkspace?(this: void, id: string): void;
   browseWorkspaceFolders?(
     this: void,
     path: string | undefined,
@@ -19,6 +21,7 @@ export interface WorkspaceClient extends ReadStore<readonly Workspace[]> {
 
 export interface ConnectedWorkspaceClient extends WorkspaceClient {
   merge(this: void, workspaces: readonly Workspace[]): void;
+  replace(this: void, workspaces: readonly Workspace[]): void;
 }
 
 declare module '@workspace/runtime' {

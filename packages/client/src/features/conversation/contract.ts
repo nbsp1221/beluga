@@ -7,6 +7,7 @@ import type {
   RunSettings,
   SkillContext,
   SkillListing,
+  UpdateSessionInput,
   WorkspaceInstructionChanges,
 } from '@workspace/protocol/host';
 import type { ComponentType } from 'react';
@@ -85,6 +86,9 @@ export interface Session {
   savingDraft?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
+  createdOrder?: number;
+  pinnedAt?: string | null;
+  archivedAt?: string | null;
   activeSubmissionId?: string;
   completedSubmissionId?: string;
   usage?: ConversationUsage;
@@ -136,6 +140,9 @@ export interface ConversationClient {
   ): void;
   setRunSettings?(this: void, id: string, settings: RunSettings): Promise<void>;
   setAccessMode?(this: void, id: string, mode: AccessMode): Promise<void>;
+  updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
+  refreshCatalog?(this: void): Promise<void>;
+  pruneWorkspaceSessions?(this: void, workspaceId: string): void;
   observeSession?(this: void, id: string): () => void;
   observeUsage?(this: void, id: string): () => void;
   setDraft(this: void, sessionId: string, text: string): void;

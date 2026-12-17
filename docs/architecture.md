@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-15
+last_reviewed: 2026-12-17
 ---
 
 # 현재 아키텍처
@@ -45,7 +45,7 @@ sidebar는 component와 description을 함께 등록하며 제목은 목적지 l
 
 [Host 조립](../packages/host-server/src/product.ts)은 [HTTP 라우터 플러그인](../packages/host-plugins/src/http/host.ts)과 상태 라우트를 기본으로 두고, 연결 설정이 있을 때 인증·인증 라우트 래퍼(`apiRoutes`), Workspace, Trajectory, 모델 공급자, 에이전트 기능 플러그인, Agent presets와 Flue 하네스를 추가한다. 각 Host 플러그인은 자기 API 라우트를 `httpRoutes` 또는 `apiRoutes`에 등록하고 종료 시 해제한다. Workspace는 인증된 폴더 API와 소비자별 계약을 제공한다. 하네스는 세션 실행과 대화 API, 도구 플러그인은 세션의 경로·프리셋 기능·권한 조회, Trajectory는 세션 존재 조회를 사용한다. 필요한 서비스가 빠지면 시작을 거부한다. `/api/status`는 Host 가용성만 보고한다.
 
-[카탈로그 모듈](../packages/host-plugins/src/workspace/catalog.ts)이 파일 경로, 현재 스키마 초기화, 세션의 모델·Effort와 기본 모델 저장을 소유한다. Host는 플러그인 수명 동안 연결을 유지한다. 기본값 변경은 새 대화에 적용되며 저장된 세션 설정은 세션의 명령으로 바꾼다.
+[카탈로그 모듈](../packages/host-plugins/src/workspace/catalog.ts)이 파일 경로, 현재 스키마 초기화(기존 DB의 `workspaces.archived_at`, `sessions.pinned_at`, `sessions.archived_at` 컬럼 자동 마이그레이션 포함), 세션의 모델·Effort·고정·보관 상태와 기본 모델 저장을 소유한다. Host는 플러그인 수명 동안 연결을 유지한다. 기본값 변경은 새 대화에 적용되며 저장된 세션 설정은 세션의 명령으로 바꾼다.
 
 [모델 공급자 플러그인](../packages/host-plugins/src/model-providers/host.ts)은 공급자 연결 수명과 `/api/providers` 라우트를 소유하고 [공급자 계약](../packages/host-plugins/src/model-providers/contract.ts)을 통해 Flue 공급자 등록과 Trajectory 모델 컨텍스트 조회를 연결한다.
 
@@ -87,7 +87,7 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 [Workspace Host](../packages/host-plugins/src/workspace/host.ts)는 로그인한 사용자에게 Host 홈에서 시작하는 폴더 탐색과 절대 경로 입력을 제공한다. 별도 허용 목록은 두지 않는다. 목록은 하위 폴더만 반환하며 링크는 입력 경로로 검증할 수 있다. Host에서 확인 가능한 기존 디렉터리를 정규 경로로 등록한다. 동일 경로는 같은 ID를 반환하고 이름이 같아도 경로가 다르면 별개다. 카탈로그는 실제 폴더 경로를 필수로 저장한다. 새 대화에서 폴더를 고르기 전 상태는 웹 초안에만 존재한다. 연결된 폴더가 사라지거나 다른 경로로 바뀌면 새 세션 생성을 거절하고 이력은 보존한다.
 
-[하네스 Host](../packages/host-plugins/src/harness/host.ts)는 카탈로그로 세션을 확인하고, Flue SQLite에 대화와 제출 기록·첨부 바이트를 저장한다. 세션 제목은 첫 입력이 수락될 때까지 NULL이며 화면에서 기본 문구를 표시하고, 텍스트 없이 첨부만 보낸 첫 입력은 첫 첨부 파일명(또는 유형 기본 문구)을 제목으로 사용한다. 연결 Host는 플러그인을 시작하기 전에 프로세스 소유권을 획득한다. 이 경계는 Trajectory의 시작 복구와 Flue의 프로세스 전역 공급자 등록을 함께 보호한다. 종료 시 런타임과 공급자를 정리한 뒤 소유권을 반환한다. 워크스페이스 등록은 세션의 소속을 정한다.
+[하네스 Host](../packages/host-plugins/src/harness/host.ts)는 카탈로그로 세션을 확인하고, Flue SQLite에 대화와 제출 기록·첨부 바이트를 저장한다. 세션 제목은 첫 입력이 수락될 때까지 NULL이며 화면에서 기본 문구를 표시하고, 텍스트 없이 첨부만 보낸 첫 입력은 첫 첨부 파일명(또는 유형 기본 문구)을 제목으로 사용한다. 세션·워크스페이스 수명 주기 API(`PATCH /api/conversations/:id`로 이름 변경·고정·보관·복원, `DELETE /api/workspaces/:id`로 디스크 파일을 건드리지 않는 워크스페이스 소프트 제거 및 소속 세션 보관)도 함께 소유한다. Flue의 append-only 계약과 DSH 관례에 맞춰 세션 영구 삭제 대신 보관·복원만 제공하며, `GET /api/conversations` 단일 카탈로그가 활성·보관 세션 요약과 SQLite 생성 순번(`createdOrder`)을 함께 반환한다. 보관된 세션 복원 시 제거된 부모 워크스페이스도 함께 복원해 고아 세션을 방지하며, 같은 폴더를 다시 추가하면 워크스페이스가 복원된다. 실행 중이거나 메시지 접수(admission) 중인 세션의 보관·워크스페이스 제거와 보관된 세션으로의 메시지 전송은 모두 `409`로 거부하고, 워크스페이스 제거 시 클라이언트의 미전송 초안은 삭제하지 않고 폴더 연결만 해제한다. 연결 Host는 플러그인을 시작하기 전에 프로세스 소유권을 획득한다. 이 경계는 Trajectory의 시작 복구와 Flue의 프로세스 전역 공급자 등록을 함께 보호한다. 종료 시 런타임과 공급자를 정리한 뒤 소유권을 반환한다. 워크스페이스 등록은 세션의 소속을 정한다.
 
 사용자 메시지는 텍스트와 함께 최대 5개(파일당 10 MiB, 요청 본문 최대 32 MiB)의 이미지(`image/png`, `image/jpeg`, `image/webp`, `image/gif`)와 PDF(`application/pdf`) 첨부를 지원한다. [첨부 검증 모듈](../packages/host-plugins/src/harness/attachments.ts)이 전송 시 MIME과 디코딩된 바이트의 매직 바이트 시그니처를 검증해 위조·스크립트 실행 가능 형식을 차단한다. Flue의 `AttachmentStore`가 첨부를 영속 저장하고 인증된 `GET /api/conversations/:id/attachments/:attachmentId` 라우트(`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`)로 서빙하며, 모델 입력 관찰(`turn_request`)에서는 원본 base64를 `IMAGE_DATA_OMITTED`로 치환해 Trajectory 저장소가 비대해지지 않게 유지한다. 클라이언트 초안 첨부는 [ConversationClient](../packages/client/src/features/conversation/contract.ts)의 `Session.draftAttachments`가 소유하므로 세션 전환·탭 전환·모바일 목록 왕복 동안 초안 텍스트와 함께 유지되고, 전송 완료·제거·클라이언트 종료 시 미리보기 Object URL을 해제한다. 샘플 모드 선택은 실행 설정과 별개다.
 

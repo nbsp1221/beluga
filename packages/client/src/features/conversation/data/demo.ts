@@ -47,8 +47,13 @@ export function createDemoConversation(
     },
   ],
 ): ConversationClient {
+  let nextOrder = initialSessions.length + 1;
+  const seeded = initialSessions.map((session, index) => ({
+    ...session,
+    createdOrder: session.createdOrder ?? initialSessions.length - index,
+  }));
   const { getSnapshot, publish, subscribe } = createStore<ConversationSnapshot>({
-    sessions: initialSessions,
+    sessions: seeded,
   });
 
   const update = (id: string, change: (session: Session) => Session) => {
@@ -75,7 +80,15 @@ export function createDemoConversation(
       publish({
         ...snapshot,
         sessions: [
-          { id, workspaceId, title: null, isDraft: true, messages: [], draft: '' },
+          {
+            id,
+            workspaceId,
+            title: null,
+            isDraft: true,
+            createdOrder: nextOrder++,
+            messages: [],
+            draft: '',
+          },
           ...snapshot.sessions,
         ],
       });
@@ -83,6 +96,47 @@ export function createDemoConversation(
     },
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
+    },
+    setDraftConfiguration(id, workspaceId) {
+      if (workspaceId && !workspaces.getSnapshot().some((item) => item.id === workspaceId)) {
+        return;
+      }
+      update(id, (session) => (session.isDraft ? { ...session, workspaceId } : session));
+    },
+    updateSession(id, patch) {
+      const now = new Date().toISOString();
+      const target = getSnapshot().sessions.find((session) => session.id === id);
+      if (patch.archived === false && target?.workspaceId) {
+        workspaces.restoreWorkspace?.(target.workspaceId);
+      }
+      update(id, (session) => ({
+        ...session,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.pinned !== undefined ? { pinnedAt: patch.pinned ? now : null } : {}),
+        ...(patch.archived !== undefined
+          ? {
+              archivedAt: patch.archived ? now : null,
+              ...(patch.archived ? { pinnedAt: null } : {}),
+            }
+          : {}),
+      }));
+      return Promise.resolve();
+    },
+    pruneWorkspaceSessions(workspaceId) {
+      const now = new Date().toISOString();
+      const snapshot = getSnapshot();
+      publish({
+        ...snapshot,
+        sessions: snapshot.sessions.map((session) => {
+          if (session.workspaceId !== workspaceId) {
+            return session;
+          }
+          if (session.isDraft) {
+            return { ...session, workspaceId: null };
+          }
+          return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
+        }),
+      });
     },
     addDraftAttachments(id, files) {
       const session = getSnapshot().sessions.find((item) => item.id === id);

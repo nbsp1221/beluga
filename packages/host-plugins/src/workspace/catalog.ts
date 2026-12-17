@@ -4,6 +4,7 @@ import type { AgentPreset, SessionSummary } from '@workspace/protocol/host';
 import {
   type AccessMode,
   type RunSettings,
+  type UpdateSessionInput,
   accessModeSchema,
   defaultModelSchema,
   runSettingsSchema,
@@ -14,7 +15,8 @@ import { createAgentPresetCatalog } from './preset-catalog.js';
 
 const tables = `
   CREATE TABLE IF NOT EXISTS workspaces (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+    archived_at TEXT
   );
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT,
@@ -22,6 +24,8 @@ const tables = `
     preset_id TEXT NOT NULL, preset_version INTEGER NOT NULL,
     model_id TEXT NOT NULL, effort TEXT NOT NULL, access_mode TEXT NOT NULL,
     model_revision INTEGER NOT NULL DEFAULT 0,
+    pinned_at TEXT,
+    archived_at TEXT,
     FOREIGN KEY (preset_id, preset_version) REFERENCES agent_preset_revisions(id, version)
   );
   CREATE TABLE IF NOT EXISTS model_preferences (
@@ -52,20 +56,61 @@ export function openWorkspaceCatalog(catalogPath: string) {
   }
 }
 
+function ensureColumns(db: DatabaseSync) {
+  const hasColumn = (table: 'sessions' | 'workspaces', name: string) =>
+    db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .some((row) => row.name === name);
+
+  if (!hasColumn('workspaces', 'archived_at')) {
+    db.exec('ALTER TABLE workspaces ADD COLUMN archived_at TEXT');
+  }
+  if (!hasColumn('sessions', 'pinned_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN pinned_at TEXT');
+  }
+  if (!hasColumn('sessions', 'archived_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN archived_at TEXT');
+  }
+}
+
 export function createWorkspaceCatalog(db: DatabaseSync) {
   const presets = createAgentPresetCatalog(db);
   db.exec(tables);
+  ensureColumns(db);
 
   const readPreferences = db.prepare('SELECT value FROM model_preferences WHERE id = 1');
   const writePreferences = db.prepare(
     'INSERT INTO model_preferences VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value',
   );
 
-  const selectWorkspaces = db.prepare('SELECT * FROM workspaces ORDER BY rowid');
-  const selectSessions = db.prepare('SELECT * FROM sessions ORDER BY rowid DESC');
-  const selectWorkspaceByPath = db.prepare('SELECT * FROM workspaces WHERE path = ?');
-  const insertWorkspace = db.prepare('INSERT OR IGNORE INTO workspaces VALUES (?, ?, ?)');
-  const selectWorkspaceById = db.prepare('SELECT * FROM workspaces WHERE id = ?');
+  const selectWorkspaces = db.prepare(
+    'SELECT id, name, path FROM workspaces WHERE archived_at IS NULL ORDER BY rowid',
+  );
+  const selectAllSessions = db.prepare(
+    'SELECT rowid AS created_order, * FROM sessions ORDER BY (archived_at IS NOT NULL), (pinned_at IS NULL), pinned_at DESC, rowid DESC',
+  );
+  const selectWorkspaceByPath = db.prepare(
+    'SELECT id, name, path, archived_at FROM workspaces WHERE path = ?',
+  );
+  const upsertWorkspace = db.prepare(`
+    INSERT INTO workspaces (id, name, path, archived_at) VALUES (?, ?, ?, NULL)
+    ON CONFLICT(path) DO UPDATE SET archived_at = NULL
+  `);
+  const selectWorkspaceById = db.prepare(
+    'SELECT id, name, path FROM workspaces WHERE id = ? AND archived_at IS NULL',
+  );
+  const restoreWorkspaceById = db.prepare('UPDATE workspaces SET archived_at = NULL WHERE id = ?');
+  const archiveWorkspaceById = db.prepare('UPDATE workspaces SET archived_at = ? WHERE id = ?');
+  const selectWorkspaceSessionIds = db.prepare(
+    'SELECT id FROM sessions WHERE workspace_id = ? AND archived_at IS NULL',
+  );
+  const archiveWorkspaceSessions = db.prepare(
+    'UPDATE sessions SET archived_at = coalesce(archived_at, ?), pinned_at = NULL WHERE workspace_id = ?',
+  );
+  const clearWorkspaceUnread = db.prepare(
+    'UPDATE session_activity SET unread_completion = NULL WHERE session_id IN (SELECT id FROM sessions WHERE workspace_id = ?)',
+  );
 
   const insertSession = db.prepare(
     'INSERT INTO sessions (id, workspace_id, preset_id, preset_version, model_id, effort, access_mode) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
@@ -76,8 +121,16 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
   const selectContextModel = db.prepare(
     'SELECT model_id, model_revision FROM sessions WHERE id = ?',
   );
-  const selectSession = db.prepare('SELECT * FROM sessions WHERE id = ?');
+  const selectSession = db.prepare('SELECT rowid AS created_order, * FROM sessions WHERE id = ?');
   const updateAccessMode = db.prepare('UPDATE sessions SET access_mode = ? WHERE id = ?');
+  const updateSessionTitle = db.prepare('UPDATE sessions SET title = ? WHERE id = ?');
+  const updateSessionPinned = db.prepare('UPDATE sessions SET pinned_at = ? WHERE id = ?');
+  const updateSessionArchived = db.prepare(
+    'UPDATE sessions SET archived_at = ?, pinned_at = CASE WHEN ? IS NOT NULL THEN NULL ELSE pinned_at END WHERE id = ?',
+  );
+  const clearSessionUnread = db.prepare(
+    'UPDATE session_activity SET unread_completion = NULL WHERE session_id = ?',
+  );
   const selectSessionWorkspacePath = db.prepare(`SELECT w.path FROM sessions AS s
     JOIN workspaces AS w ON w.id = s.workspace_id
     WHERE s.id = ?`);
@@ -85,13 +138,18 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
     'UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL',
   );
   const selectActivity = db.prepare(`
-    WITH recent AS (
-      SELECT * FROM session_activity
+    WITH active_activity AS (
+      SELECT a.* FROM session_activity AS a
+      JOIN sessions AS s ON s.id = a.session_id
+      WHERE s.archived_at IS NULL
+    ),
+    recent AS (
+      SELECT * FROM active_activity
       WHERE unread_completion IS NULL
         AND session_id NOT IN (SELECT value FROM json_each(?))
       ORDER BY last_activity_at DESC, session_id DESC LIMIT ?
     )
-    SELECT * FROM session_activity WHERE unread_completion IS NOT NULL
+    SELECT * FROM active_activity WHERE unread_completion IS NOT NULL
     UNION ALL SELECT * FROM recent
   `);
   const recordActivity = db.prepare(`INSERT INTO session_activity VALUES (?, ?, ?)
@@ -121,6 +179,9 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       agentPresetCapabilities: preset.capabilities,
       accessMode: accessModeSchema.parse(row.access_mode),
       runSettings: runSettingsSchema.parse({ model: row.model_id, effort: row.effort }),
+      createdOrder: Number(row.created_order),
+      pinnedAt: typeof row.pinned_at === 'string' ? row.pinned_at : null,
+      archivedAt: typeof row.archived_at === 'string' ? row.archived_at : null,
     };
   }
 
@@ -158,18 +219,71 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
     },
     list: () => ({
       workspaces: selectWorkspaces.all().map((row) => workspaceSchema.parse(row)),
-      sessions: selectSessions.all().map(summary),
+      sessions: selectAllSessions.all().map(summary),
     }),
     add(this: void, folder: string) {
-      const inserted = insertWorkspace.run(
-        crypto.randomUUID(),
-        path.basename(folder) || folder,
-        folder,
-      );
+      const existing = selectWorkspaceByPath.get(folder);
+      const created = !existing || existing.archived_at !== null;
+      upsertWorkspace.run(crypto.randomUUID(), path.basename(folder) || folder, folder);
+      const saved = selectWorkspaceByPath.get(folder);
       return {
-        workspace: workspaceSchema.parse(selectWorkspaceByPath.get(folder)),
-        created: inserted.changes > 0,
+        workspace: workspaceSchema.parse(
+          saved ? { id: saved.id, name: saved.name, path: saved.path } : saved,
+        ),
+        created,
       };
+    },
+    workspaceSessionIds(workspaceId: string) {
+      return selectWorkspaceSessionIds.all(workspaceId).map((row) => String(row.id));
+    },
+    removeWorkspace(id: string) {
+      const existing = selectWorkspaceById.get(id);
+      if (!existing) {
+        return false;
+      }
+      const now = new Date().toISOString();
+      db.exec('BEGIN');
+      try {
+        archiveWorkspaceById.run(now, id);
+        archiveWorkspaceSessions.run(now, id);
+        clearWorkspaceUnread.run(id);
+        db.exec('COMMIT');
+        return true;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    updateSession(id: string, patch: UpdateSessionInput): SessionSummary | undefined {
+      const existing = selectSession.get(id);
+      if (!existing) {
+        return undefined;
+      }
+      const now = new Date().toISOString();
+      db.exec('BEGIN');
+      try {
+        if (patch.title !== undefined) {
+          updateSessionTitle.run(patch.title, id);
+        }
+        if (patch.pinned !== undefined) {
+          updateSessionPinned.run(patch.pinned ? now : null, id);
+        }
+        if (patch.archived !== undefined) {
+          const archivedAt = patch.archived ? now : null;
+          updateSessionArchived.run(archivedAt, archivedAt, id);
+          if (patch.archived) {
+            clearSessionUnread.run(id);
+          } else {
+            restoreWorkspaceById.run(String(existing.workspace_id));
+          }
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      const updated = selectSession.get(id);
+      return updated ? summary(updated) : undefined;
     },
     find(id: string) {
       const row = selectWorkspaceById.get(id);
@@ -185,6 +299,9 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       settings: RunSettings,
       accessMode: AccessMode = 'read-only',
     ): SessionSummary {
+      if (!selectWorkspaceById.get(workspaceId)) {
+        throw new Error('Workspace is not active.');
+      }
       insertSession.run(
         id,
         workspaceId,
