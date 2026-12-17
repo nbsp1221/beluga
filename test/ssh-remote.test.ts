@@ -383,10 +383,16 @@ test('discoverSshHosts supports Include paths containing hashes and adjacent quo
     );
     await writeFile(join(sshDir, 'my work.conf'), 'Host lab\n  HostName lab.example.com\n', 'utf8');
     await writeFile(
+      join(sshDir, 'stable.conf'),
+      'Host stable\n  HostName stable.example.com\n',
+      'utf8',
+    );
+    await writeFile(
       join(sshDir, 'config'),
       `
 Include work#1.conf # trailing comment after whitespace
 Include "my work".conf
+Include "missing\\"quote.conf" stable.conf
 `,
       'utf8',
     );
@@ -395,6 +401,7 @@ Include "my work".conf
     expect(hosts).toEqual([
       { alias: 'office', hostname: 'office.example.com' },
       { alias: 'lab', hostname: 'lab.example.com' },
+      { alias: 'stable', hostname: 'stable.example.com' },
     ]);
   } finally {
     await rm(root, { recursive: true, force: true });

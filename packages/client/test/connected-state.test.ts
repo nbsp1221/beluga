@@ -2356,3 +2356,87 @@ test('trajectory observer recovers after clearing a cached search, cancelling lo
 
   stop();
 });
+
+test('successful earlier-page pagination preserves reconnecting when the latest-page poll is failing', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  const pendingEarlier = deferred<Response>();
+  let latestCalls = 0;
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (url.searchParams.get('before') === '2') {
+      return pendingEarlier.promise;
+    }
+    latestCalls += 1;
+    if (latestCalls === 1) {
+      return Promise.resolve(
+        Response.json(
+          {
+            before: 2,
+            requests: [
+              {
+                turn: 2,
+                precedingModelRequests: 1,
+                request: {
+                  id: 'sub-2',
+                  status: 'completed',
+                  records: [{ id: 'u-2', kind: 'user', text: 'Latest' }],
+                },
+              },
+            ],
+          },
+          { headers: { ETag: '"v1"' } },
+        ),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 503 }));
+  });
+
+  const trajectory = createConnectedTrajectory(controller.signal, fetchHost, queryClient);
+  const stop = trajectory.observe('s-1', '');
+  onTestFinished(() => stop());
+
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+
+  // Start earlier-page load, then fail a concurrent latest-page poll with 503.
+  trajectory.loadEarlier('s-1');
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  // Completing the earlier-page request appends records while keeping phase=reconnecting.
+  pendingEarlier.resolve(
+    Response.json({
+      before: null,
+      requests: [
+        {
+          turn: 1,
+          precedingModelRequests: 0,
+          request: {
+            id: 'sub-1',
+            status: 'completed',
+            records: [{ id: 'u-1', kind: 'user', text: 'Earlier' }],
+          },
+        },
+      ],
+    }),
+  );
+
+  await vi.waitFor(() =>
+    expect(trajectory.getSnapshot('s-1')?.requests.map((r) => r.request.id)).toEqual([
+      'sub-1',
+      'sub-2',
+    ]),
+  );
+  expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting');
+});

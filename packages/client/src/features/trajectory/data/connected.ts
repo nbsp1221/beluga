@@ -75,48 +75,6 @@ export function createConnectedTrajectory(
         update({ phase: 'loading', before: null, requests: [] });
       }
 
-      async function loadEarlier() {
-        const { before, requests } = snapshot();
-        if (!before || loadingEarlier || stopped()) {
-          return;
-        }
-        const firstId = requests[0]?.request.id;
-
-        const samePage = (current: TrajectorySnapshot) =>
-          current.before === before && current.requests[0]?.request.id === firstId;
-
-        loadingEarlier = true;
-        update({ ...snapshot(), loadingEarlier: true });
-        try {
-          const response = await fetchHost(endpoint(before), { signal: stopSignal });
-          if (!response.ok) {
-            throw new Error('Earlier Trajectory records unavailable');
-          }
-          const page = trajectoryPageSchema.parse(await response.json());
-          const current = snapshot();
-          if (!stopped() && samePage(current)) {
-            update({
-              ...current,
-              phase: 'live',
-              before: page.before,
-              requests: [...page.requests, ...current.requests],
-            });
-          }
-        } catch {
-          const current = snapshot();
-          if (!stopped() && samePage(current)) {
-            update({ ...current, phase: 'reconnecting' });
-          }
-        } finally {
-          loadingEarlier = false;
-          if (!stopped()) {
-            update({ ...snapshot(), loadingEarlier: false });
-          }
-        }
-      }
-
-      earlier.set(id, loadEarlier);
-
       const queryKey = ['trajectory', id, query] as const;
       const observer = new QueryObserver<TrajectoryPage>(queryClient, {
         queryKey,
@@ -146,6 +104,49 @@ export function createConnectedTrajectory(
           return page;
         },
       });
+
+      async function loadEarlier() {
+        const { before, requests } = snapshot();
+        if (!before || loadingEarlier || stopped()) {
+          return;
+        }
+        const firstId = requests[0]?.request.id;
+
+        const samePage = (current: TrajectorySnapshot) =>
+          current.before === before && current.requests[0]?.request.id === firstId;
+
+        loadingEarlier = true;
+        update({ ...snapshot(), loadingEarlier: true });
+        try {
+          const response = await fetchHost(endpoint(before), { signal: stopSignal });
+          if (!response.ok) {
+            throw new Error('Earlier Trajectory records unavailable');
+          }
+          const page = trajectoryPageSchema.parse(await response.json());
+          const current = snapshot();
+          if (!stopped() && samePage(current)) {
+            const latestFailed = observer.getCurrentResult().status === 'error';
+            update({
+              ...current,
+              phase: latestFailed ? 'reconnecting' : 'live',
+              before: page.before,
+              requests: [...page.requests, ...current.requests],
+            });
+          }
+        } catch {
+          const current = snapshot();
+          if (!stopped() && samePage(current)) {
+            update({ ...current, phase: 'reconnecting' });
+          }
+        } finally {
+          loadingEarlier = false;
+          if (!stopped()) {
+            update({ ...snapshot(), loadingEarlier: false });
+          }
+        }
+      }
+
+      earlier.set(id, loadEarlier);
 
       const unsubscribe = observer.subscribe((result) => {
         if (stopped() || result.fetchStatus === 'fetching') {

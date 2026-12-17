@@ -296,6 +296,12 @@ function tokenizeValues(input: string): string[] {
 
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i];
+    if (ch === '\\' && input[i + 1] === '"') {
+      current += '"';
+      inToken = true;
+      i += 1;
+      continue;
+    }
     if (inQuotes) {
       if (ch === '"') {
         inQuotes = false;
