@@ -12,6 +12,7 @@ import {
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { Network } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
+import { createStore } from 'zustand/vanilla';
 import {
   ConnectionError,
   Connections,
@@ -52,31 +53,25 @@ interface HostSnapshot {
 
 export async function createDesktopProduct(publish: (target: DesktopTarget) => void) {
   const hosts = new Map<string, ManagedHost>();
-  const listeners = new Set<() => void>();
   let activeId = 'local';
-  let snapshot: HostSnapshot = { activeId: 'local', hosts: [] };
+  const hostStore = createStore<HostSnapshot>(() => ({ activeId: 'local', hosts: [] }));
   let disposed = false;
 
   const isDisposed = () => disposed;
 
   const rebuildSnapshot = () => {
-    snapshot = {
-      activeId,
-      hosts: [...hosts.values()].map(toHostView),
-    };
-    for (const listener of listeners) {
-      listener();
-    }
+    hostStore.setState(
+      {
+        activeId,
+        hosts: [...hosts.values()].map(toHostView),
+      },
+      true,
+    );
   };
 
-  const subscribe = (listener: () => void) => {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  };
+  const subscribe = (listener: () => void) => hostStore.subscribe(() => listener());
 
-  const getSnapshot = () => snapshot;
+  const getSnapshot = () => hostStore.getState();
 
   const syncActiveActivity = () => {
     for (const host of hosts.values()) {

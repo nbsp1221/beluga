@@ -1,43 +1,61 @@
+import { QueryClient, isCancelledError } from '@tanstack/query-core';
 import { PROVIDERS_PATH, providerSettingsSchema } from '@workspace/protocol/host';
 import type { HostRequest } from '../../../transport/host-http.js';
 import type { ModelCatalog, ModelProvidersClient } from '../contract.js';
-import { createStore } from '../../../state/store.js';
+
+const queryKey = ['model-providers'] as const;
+
+function toCatalog(settings: ReturnType<typeof providerSettingsSchema.parse>): ModelCatalog {
+  return {
+    models: settings.providers.flatMap((provider) => provider.models),
+    defaultModel: settings.defaultModel,
+    settings,
+  };
+}
 
 export function createConnectedModelProviders(
   request: HostRequest,
   initial: ModelCatalog,
+  queryClient: QueryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  }),
 ): ModelProvidersClient {
-  const store = createStore(initial);
-  let readGeneration = 0;
+  queryClient.setQueryData(queryKey, initial);
 
-  const publish = (settings: ReturnType<typeof providerSettingsSchema.parse>) => {
-    store.publish({
-      models: settings.providers.flatMap((provider) => provider.models),
-      defaultModel: settings.defaultModel,
-      settings,
+  const getSnapshot = () => queryClient.getQueryData<ModelCatalog>(queryKey) ?? initial;
+
+  const subscribe = (listener: () => void) => {
+    let previous = getSnapshot();
+    return queryClient.getQueryCache().subscribe(() => {
+      const next = getSnapshot();
+      if (next !== previous) {
+        previous = next;
+        listener();
+      }
     });
   };
 
   const apply = async (response: Promise<unknown>) => {
     const settings = providerSettingsSchema.parse(await response);
-    // Reads started before this write completed no longer own the catalog.
-    readGeneration += 1;
-    publish(settings);
+    // Cancel any read started before this mutation completed so it cannot overwrite the catalog.
+    await queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData(queryKey, toCatalog(settings));
     return settings;
   };
 
   return {
-    getSnapshot: store.getSnapshot,
-    subscribe: store.subscribe,
+    getSnapshot,
+    subscribe,
     async refresh() {
-      const generation = ++readGeneration;
       try {
-        const settings = providerSettingsSchema.parse(await request(PROVIDERS_PATH));
-        if (generation === readGeneration) {
-          publish(settings);
-        }
+        await queryClient.fetchQuery({
+          queryKey,
+          staleTime: 0,
+          queryFn: async () =>
+            toCatalog(providerSettingsSchema.parse(await request(PROVIDERS_PATH))),
+        });
       } catch (error) {
-        if (generation === readGeneration) {
+        if (!isCancelledError(error)) {
           throw error;
         }
       }

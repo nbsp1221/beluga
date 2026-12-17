@@ -37,7 +37,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import type { WorkspaceClient } from '../../workspaces/contract.js';
 import { getEmptySnapshot, subscribeToEmptyStore } from '../../../state/store.js';
@@ -51,6 +51,51 @@ import { workspaceLabel } from './workspace-label.js';
 
 const listRowSpacing = 'gap-2 px-2';
 
+function sameSidebarSessions(prev: readonly Session[], next: readonly Session[]) {
+  if (prev === next) {
+    return true;
+  }
+  if (prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i += 1) {
+    const left = prev[i];
+    const right = next[i];
+    if (
+      left.id !== right.id ||
+      left.title !== right.title ||
+      left.workspaceId !== right.workspaceId ||
+      left.isDraft !== right.isDraft ||
+      left.createdOrder !== right.createdOrder ||
+      left.pinnedAt !== right.pinnedAt ||
+      left.archivedAt !== right.archivedAt ||
+      left.activeSubmissionId !== right.activeSubmissionId ||
+      left.completedSubmissionId !== right.completedSubmissionId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function useSidebarSessions(client: ConversationClient): readonly Session[] {
+  const [sessions, setSessions] = useState(() => client.getSnapshot().sessions);
+  const currentRef = useRef(sessions);
+  useEffect(() => {
+    const sync = () => {
+      const next = client.getSnapshot().sessions;
+      if (!sameSidebarSessions(currentRef.current, next)) {
+        currentRef.current = next;
+        setSessions(next);
+      }
+    };
+
+    sync();
+    return client.subscribe(sync);
+  }, [client]);
+  return sessions;
+}
+
 export function ConversationSidebar({
   client,
   workspaceClient,
@@ -60,7 +105,7 @@ export function ConversationSidebar({
   workspaceClient: WorkspaceClient;
   views?: ViewRegistry;
 }) {
-  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const sidebarSessions = useSidebarSessions(client);
   const activity = useSyncExternalStore(
     client.activity?.subscribe ?? subscribeToEmptyStore,
     client.activity?.getSnapshot ?? getEmptySnapshot,
@@ -70,11 +115,11 @@ export function ConversationSidebar({
   const navigate = useNavigate();
   const routeSessionId = useLocation().pathname.split('/')[2];
   const fallbackSession = resolveFallbackSession(
-    snapshot.sessions,
+    sidebarSessions,
     client.initialSessionId ?? 'welcome',
   );
   const sessionId = routeSessionId || fallbackSession?.id || client.initialSessionId || 'welcome';
-  const currentSession = snapshot.sessions.find((session) => session.id === sessionId);
+  const currentSession = sidebarSessions.find((session) => session.id === sessionId);
 
   const sessionActivity = (session: Session) => getSessionActivity(session, activity, sessionId);
 
@@ -149,12 +194,12 @@ export function ConversationSidebar({
   };
 
   const sessionsByWorkspace = useMemo(
-    () => groupActiveSessions(snapshot.sessions, searchTerm, sortByName),
-    [snapshot.sessions, searchTerm, sortByName],
+    () => groupActiveSessions(sidebarSessions, searchTerm, sortByName),
+    [sidebarSessions, searchTerm, sortByName],
   );
   const archivedSessions = useMemo(
-    () => filterArchivedSessions(snapshot.sessions, searchTerm),
-    [snapshot.sessions, searchTerm],
+    () => filterArchivedSessions(sidebarSessions, searchTerm),
+    [sidebarSessions, searchTerm],
   );
 
   const toggleShowArchived = () => {
@@ -307,7 +352,7 @@ export function ConversationSidebar({
               </section>
               {client.activity && (
                 <SessionActivity
-                  sessions={snapshot.sessions}
+                  sessions={sidebarSessions}
                   workspaces={workspaces}
                   currentId={mobile ? undefined : sessionId}
                   activity={activity}

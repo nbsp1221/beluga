@@ -1,3 +1,4 @@
+import { QueryClient, isCancelledError } from '@tanstack/query-core';
 import {
   AGENT_PRESETS_PATH,
   type AgentPresets,
@@ -7,33 +8,58 @@ import {
 } from '@workspace/protocol/host';
 import type { HostRequest } from '../../../transport/host-http.js';
 import type { AgentPresetsClient } from '../contract.js';
-import { createStore } from '../../../state/store.js';
+
+const queryKey = ['agent-presets'] as const;
 
 export function createConnectedAgentPresets(
   request: HostRequest,
   initial: AgentPresets,
+  queryClient: QueryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  }),
 ): AgentPresetsClient {
-  const store = createStore(initial);
-  let presetRefreshGeneration = 0;
+  queryClient.setQueryData(queryKey, initial);
+
+  const getSnapshot = () => queryClient.getQueryData<AgentPresets>(queryKey) ?? initial;
+
+  const subscribe = (listener: () => void) => {
+    let previous = getSnapshot();
+    return queryClient.getQueryCache().subscribe(() => {
+      const next = getSnapshot();
+      if (next !== previous) {
+        previous = next;
+        listener();
+      }
+    });
+  };
 
   const refresh = async () => {
-    const version = ++presetRefreshGeneration;
-    const agentPresets = agentPresetsSchema.parse(await request(AGENT_PRESETS_PATH));
-    if (version === presetRefreshGeneration) {
-      store.publish(agentPresets);
+    try {
+      await queryClient.fetchQuery({
+        queryKey,
+        staleTime: 0,
+        queryFn: async () => agentPresetsSchema.parse(await request(AGENT_PRESETS_PATH)),
+      });
+    } catch (error) {
+      if (!isCancelledError(error)) {
+        throw error;
+      }
     }
   };
 
   return {
-    getSnapshot: store.getSnapshot,
-    subscribe: store.subscribe,
+    getSnapshot,
+    subscribe,
     refresh,
     async setDefault(presetId) {
       const saved = defaultAgentPresetSchema.parse(
         await request(`${AGENT_PRESETS_PATH}/default`, { presetId }, 'PUT'),
       );
-      presetRefreshGeneration++;
-      store.publish({ ...store.getSnapshot(), defaultPresetId: saved.presetId });
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<AgentPresets>(queryKey, (current = initial) => ({
+        ...current,
+        defaultPresetId: saved.presetId,
+      }));
     },
     async save(definition, previous) {
       const saved = agentPresetSchema.parse(
@@ -45,15 +71,14 @@ export function createConnectedAgentPresets(
             )
           : request(AGENT_PRESETS_PATH, definition)),
       );
-      // Ignore any catalog refresh started before the mutation returned.
-      presetRefreshGeneration++;
-      const previousList = store.getSnapshot();
-      store.publish({
-        ...previousList,
+      // Cancel any catalog refresh started before the mutation returned.
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<AgentPresets>(queryKey, (current = initial) => ({
+        ...current,
         presets: previous
-          ? previousList.presets.map((preset) => (preset.id === saved.id ? saved : preset))
-          : [...previousList.presets, saved],
-      });
+          ? current.presets.map((preset) => (preset.id === saved.id ? saved : preset))
+          : [...current.presets, saved],
+      }));
       return saved;
     },
   };

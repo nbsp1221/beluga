@@ -1,4 +1,5 @@
 import type { Plugin } from '@workspace/runtime';
+import { QueryClient } from '@tanstack/query-core';
 import { protectedFetch } from '../auth/session.js';
 import './contract.js';
 import { createHostRequest } from './host-http.js';
@@ -8,6 +9,18 @@ export interface HostTransportOptions {
   prefix?: string;
   workspaceStorageKey?: string;
   hostLabel?: string;
+}
+
+export function createHostQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        refetchOnWindowFocus: false,
+        staleTime: 0,
+      },
+    },
+  });
 }
 
 export function createHostTransport({
@@ -21,11 +34,16 @@ export function createHostTransport({
     provides: ['hostTransport'],
     setup(context) {
       const lifetime = new AbortController();
-      context.onDispose(() => lifetime.abort());
+      const queryClient = createHostQueryClient();
+      context.onDispose(() => {
+        lifetime.abort();
+        queryClient.clear();
+      });
       context.provide('hostTransport', {
         signal: lifetime.signal,
         fetchHost,
         request: createHostRequest(lifetime.signal, fetchHost),
+        queryClient,
         prefix,
         workspaceStorageKey,
         hostLabel,

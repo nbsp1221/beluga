@@ -16,7 +16,7 @@ export function createConnectedData(): Plugin {
     requires: ['hostTransport'],
     provides: ['conversation', 'workspaces', 'agentPresets', 'modelProviders'],
     async setup(context) {
-      const { signal, fetchHost, request, prefix, workspaceStorageKey } =
+      const { signal, fetchHost, request, queryClient, prefix, workspaceStorageKey } =
         context.get('hostTransport');
 
       const [catalog, presets] = await Promise.all([
@@ -25,11 +25,15 @@ export function createConnectedData(): Plugin {
       ]);
 
       const workspaces = createConnectedWorkspaces(request, catalog.workspaces);
-      const agentPresets = createConnectedAgentPresets(request, presets);
-      const modelProviders = createConnectedModelProviders(request, {
-        models: catalog.models,
-        defaultModel: catalog.defaultModel,
-      });
+      const agentPresets = createConnectedAgentPresets(request, presets, queryClient);
+      const modelProviders = createConnectedModelProviders(
+        request,
+        {
+          models: catalog.models,
+          defaultModel: catalog.defaultModel,
+        },
+        queryClient,
+      );
 
       context.provide('workspaces', workspaces);
       context.provide('agentPresets', agentPresets);
@@ -40,6 +44,7 @@ export function createConnectedData(): Plugin {
           signal,
           request,
           fetchHost,
+          queryClient,
           prefix,
           workspaceStorageKey,
           sessions: catalog.sessions,

@@ -1,13 +1,12 @@
 import { FlueApiError, FlueExecutionError } from '@flue/sdk';
+import { QueryClient } from '@tanstack/query-core';
 import {
   AGENT_SKILLS_PATH,
   CONVERSATION_PATH,
   type SessionSummary,
   accessModeInputSchema,
   availableAccessModes,
-  conversationCatalogSchema,
   conversationFailureMessage,
-  conversationUsageSchema,
   isSkillLoadFailure,
   runSettingsSchema,
   sessionSummarySchema,
@@ -29,27 +28,26 @@ import {
   revokeDraftAttachment,
   validateSubmissionPayloadSize,
 } from './attachments.js';
+import {
+  type DraftBindings,
+  type UpdateSession,
+  createCatalogSync,
+  emptySavedSession,
+  firstMessageTitle,
+  loadConversationCatalog,
+  observeConversationUsage,
+} from './catalog-sync.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
-export async function loadConversationCatalog(request: HostRequest, signal?: AbortSignal) {
-  return conversationCatalogSchema.parse(
-    await request(CONVERSATION_PATH, undefined, 'GET', signal),
-  );
-}
-
-function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
-  return {
-    ...session,
-    messages: [],
-    draft: '',
-    draftAttachments: [],
-  };
-}
+export { loadConversationCatalog };
 
 export function createConnectedConversation({
   signal,
   request,
   fetchHost,
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  }),
   prefix,
   workspaceStorageKey = 'beluga:last-workspace',
   sessions,
@@ -60,6 +58,7 @@ export function createConnectedConversation({
   signal: AbortSignal;
   request: HostRequest;
   fetchHost: typeof fetch;
+  queryClient?: QueryClient;
   prefix?: string;
   workspaceStorageKey?: string;
   sessions: readonly SessionSummary[];
@@ -108,12 +107,13 @@ export function createConnectedConversation({
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
   const activeFirstSends = new Map<string, Set<symbol>>();
-  const usageEpochs = new Map<string, number>();
-
-  const usageEpoch = (id: string) => usageEpochs.get(id) ?? 0;
+  const usageEtags = new Map<string, string | null>();
 
   const invalidateModelUsage = (id: string) => {
-    usageEpochs.set(id, usageEpoch(id) + 1);
+    usageEtags.delete(id);
+    const key = ['conversation-usage', id] as const;
+    void queryClient.cancelQueries({ queryKey: key });
+    void queryClient.invalidateQueries({ queryKey: key });
   };
 
   const isFirstSendActive = (id: string) => (activeFirstSends.get(id)?.size ?? 0) > 0;
@@ -122,8 +122,10 @@ export function createConnectedConversation({
   const catalogSync = createCatalogSync({
     signal,
     request,
+    queryClient,
     activity,
     workspaces,
+    modelProviders,
     draftBindings,
     isFirstSendActive,
     isFirstSendLocked,
@@ -331,65 +333,13 @@ export function createConnectedConversation({
         id,
         signal,
         fetchHost,
-        usageEpoch,
+        queryClient,
+        usageEtags,
         update,
       });
     },
     send: submission.send,
     stop: submission.stop,
-  };
-}
-
-type UpdateSession = (id: string, change: (session: Session) => Session) => void;
-
-function observeConversationUsage({
-  id,
-  signal,
-  fetchHost,
-  usageEpoch,
-  update,
-}: {
-  id: string;
-  signal: AbortSignal;
-  fetchHost: typeof fetch;
-  usageEpoch: (id: string) => number;
-  update: UpdateSession;
-}) {
-  const controller = new AbortController();
-  const stopSignal = AbortSignal.any([signal, controller.signal]);
-  const path = `${CONVERSATION_PATH}/${encodeURIComponent(id)}/usage`;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let etag: string | null = null;
-  let previousEpoch: number | undefined;
-
-  async function refresh() {
-    const epoch = usageEpoch(id);
-    try {
-      const response = await fetchHost(path, {
-        signal: stopSignal,
-        ...(etag && epoch === previousEpoch ? { headers: { 'If-None-Match': etag } } : {}),
-      });
-      if (response.ok) {
-        const usage = conversationUsageSchema.parse(await response.json());
-        if (!stopSignal.aborted && epoch === usageEpoch(id)) {
-          etag = response.headers.get('ETag');
-          previousEpoch = epoch;
-          update(id, (session) => ({ ...session, usage }));
-        }
-      }
-    } catch {
-      // Keep the last known counts while the connection recovers.
-    } finally {
-      if (!stopSignal.aborted) {
-        timer = setTimeout(() => void refresh(), 1500);
-      }
-    }
-  }
-
-  void refresh();
-  return () => {
-    controller.abort();
-    clearTimeout(timer);
   };
 }
 
@@ -457,25 +407,6 @@ function createSessionLifecycleActions({
   };
 }
 
-function firstMessageTitle(messages: readonly Session['messages'][number][]): string | undefined {
-  const firstUser = messages.find((message) => message.role === 'user');
-  if (!firstUser) {
-    return undefined;
-  }
-  const text = firstUser.text.trim();
-  if (text) {
-    return text.slice(0, 60);
-  }
-  const firstAttachment = firstUser.attachments?.at(0);
-  if (firstAttachment?.filename) {
-    return firstAttachment.filename.slice(0, 60);
-  }
-  if (firstAttachment) {
-    return firstAttachment.mediaType === 'application/pdf' ? 'Attached PDF' : 'Attached image';
-  }
-  return undefined;
-}
-
 function createDraftAttachmentActions(
   signal: AbortSignal,
   getSnapshot: () => ConversationSnapshot,
@@ -527,18 +458,6 @@ function createDraftAttachmentActions(
     },
   };
 }
-
-type DraftBindings = Map<
-  string,
-  {
-    id: string;
-    workspaceId: string;
-    agentPresetId: string;
-    agentPresetVersion: number;
-    runSettings?: Session['runSettings'];
-    accessMode?: Session['accessMode'];
-  }
->;
 
 function isDefinitiveSubmissionRejection(error: unknown): boolean {
   return (
@@ -821,185 +740,6 @@ function createSubmissionClient({
       }
       refreshActive(id);
     },
-  };
-}
-
-function reconcileSavedSession(
-  existing: Session,
-  summary: SessionSummary,
-  invalidateModelUsage: (id: string) => void,
-): Session {
-  const modelChanged = existing.runSettings?.model !== summary.runSettings.model;
-  if (modelChanged) {
-    invalidateModelUsage(summary.id);
-  }
-  return {
-    ...existing,
-    ...summary,
-    title: summary.title ?? firstMessageTitle(existing.messages) ?? null,
-    isDraft: false,
-    savingDraft: false,
-    createdOrder: summary.createdOrder ?? existing.createdOrder,
-    pinnedAt: summary.pinnedAt ?? null,
-    archivedAt: summary.archivedAt ?? null,
-    usage:
-      modelChanged && existing.usage ? { ...existing.usage, context: undefined } : existing.usage,
-  };
-}
-
-function createCatalogSync({
-  signal,
-  request,
-  activity,
-  workspaces,
-  draftBindings,
-  isFirstSendActive,
-  isFirstSendLocked,
-  invalidateModelUsage,
-  getSnapshot,
-  publish,
-}: {
-  signal: AbortSignal;
-  request: HostRequest;
-  activity: ReturnType<typeof createConversationActivity>;
-  workspaces: ConnectedWorkspaceClient;
-  draftBindings: DraftBindings;
-  isFirstSendActive: (id: string) => boolean;
-  isFirstSendLocked: (id: string) => boolean;
-  invalidateModelUsage: (id: string) => void;
-  getSnapshot: () => ConversationSnapshot;
-  publish: (snapshot: ConversationSnapshot) => void;
-}) {
-  let mutationEpoch = 0;
-  let applyingCatalog = false;
-  let inFlight: Promise<void> | null = null;
-  let pending = false;
-
-  const unsubscribeWorkspaces = workspaces.subscribe(() => {
-    if (!applyingCatalog) {
-      mutationEpoch += 1;
-    }
-  });
-  signal.addEventListener('abort', unsubscribeWorkspaces, { once: true });
-
-  function applyCatalog(catalog: Awaited<ReturnType<typeof loadConversationCatalog>>) {
-    applyingCatalog = true;
-    try {
-      workspaces.replace(catalog.workspaces);
-    } finally {
-      applyingCatalog = false;
-    }
-
-    const activeWorkspaceIds = new Set(catalog.workspaces.map(({ id }) => id));
-    const saved = new Set(catalog.sessions.map(({ id }) => id));
-
-    for (const [id, binding] of draftBindings) {
-      if (isFirstSendActive(id)) {
-        continue;
-      }
-      if (saved.has(id) || !activeWorkspaceIds.has(binding.workspaceId)) {
-        draftBindings.delete(id);
-      }
-    }
-
-    const current = getSnapshot();
-    const local = new Map(current.sessions.map((session) => [session.id, session]));
-    const retainedLocal = current.sessions
-      .filter(({ id }) => !saved.has(id))
-      .map((session) => {
-        if (!session.isDraft) {
-          return session;
-        }
-        const workspaceId =
-          session.workspaceId !== null && !activeWorkspaceIds.has(session.workspaceId)
-            ? null
-            : session.workspaceId;
-        const savingDraft = isFirstSendLocked(session.id);
-        return workspaceId === session.workspaceId && Boolean(session.savingDraft) === savingDraft
-          ? session
-          : { ...session, workspaceId, savingDraft };
-      });
-
-    publish({
-      ...current,
-      sessions: [
-        ...retainedLocal,
-        ...catalog.sessions.map((summary) => {
-          const existing = local.get(summary.id);
-          if (!existing) {
-            return emptySavedSession(summary);
-          }
-          if (isFirstSendActive(summary.id)) {
-            return existing;
-          }
-          return reconcileSavedSession(existing, summary, invalidateModelUsage);
-        }),
-      ],
-    });
-  }
-
-  async function runRefreshLoop() {
-    while (pending && !signal.aborted) {
-      pending = false;
-      const startedEpoch = mutationEpoch;
-      const catalog = await loadConversationCatalog(request, signal);
-      signal.throwIfAborted();
-      if (startedEpoch !== mutationEpoch) {
-        pending = true;
-        continue;
-      }
-      applyCatalog(catalog);
-    }
-  }
-
-  function refreshCatalog(): Promise<void> {
-    if (signal.aborted) {
-      return Promise.resolve();
-    }
-    pending = true;
-    if (inFlight) {
-      return inFlight;
-    }
-    inFlight = runRefreshLoop().finally(() => {
-      pending = false;
-      inFlight = null;
-    });
-    return inFlight;
-  }
-
-  async function refreshOnActivity() {
-    if (signal.aborted) {
-      return;
-    }
-
-    const observed = activity.getSnapshot();
-    const local = new Map(getSnapshot().sessions.map((session) => [session.id, session]));
-    const activeWorkspaces = new Set(workspaces.getSnapshot().map(({ id }) => id));
-    const needsRefresh = Object.keys(observed).some((id) => {
-      const session = local.get(id);
-      return (
-        !session ||
-        Boolean(session.archivedAt) ||
-        (session.workspaceId !== null && !activeWorkspaces.has(session.workspaceId))
-      );
-    });
-    if (!needsRefresh) {
-      return;
-    }
-
-    try {
-      await refreshCatalog();
-    } catch {
-      // The next activity update or reconnect can retry a failed catalog read.
-    }
-  }
-
-  return {
-    markMutated() {
-      mutationEpoch += 1;
-    },
-    refreshCatalog,
-    refreshOnActivity,
   };
 }
 
