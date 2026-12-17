@@ -5,11 +5,14 @@ import { createAgentRouter } from '@flue/runtime/routing';
 import {
   CONVERSATION_PATH,
   MESSAGE_REQUEST_MAX_BYTES,
+  WORKSPACES_PATH,
+  WORKSPACE_FOLDERS_PATH,
   accessModeInputSchema,
   availableAccessModes,
   createSessionSchema,
   productRoutes,
   runSettingsSchema,
+  updateSessionSchema,
 } from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -84,11 +87,13 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
         productRoutes.listConversations.path,
         async (c) =>
           c.json({
-            ...catalog.list(),
+            ...catalog.list({ includeArchived: c.req.query('includeArchived') === '1' }),
             models: await providers.availableModels(),
             defaultModel: catalog.defaultModel(),
           }),
       );
+
+      mountLifecycleRoutes(app, catalog, activity, trajectory);
 
       app.on(
         productRoutes.createConversation.method,
@@ -247,6 +252,12 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           if (!session) {
             return c.json({ error: 'Unknown session' }, 404);
           }
+          if (session.archivedAt) {
+            return c.json(
+              { error: 'Restore this archived conversation before sending a message.' },
+              409,
+            );
+          }
           if (!(await providers.supportsRunSettings(session.runSettings))) {
             return c.json(
               {
@@ -322,7 +333,9 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           id: 'harness',
           order: 100,
           match: (pathname) =>
-            pathname === CONVERSATION_PATH || pathname.startsWith(`${CONVERSATION_PATH}/`),
+            pathname === CONVERSATION_PATH ||
+            pathname.startsWith(`${CONVERSATION_PATH}/`) ||
+            (pathname.startsWith(`${WORKSPACES_PATH}/`) && pathname !== WORKSPACE_FOLDERS_PATH),
           fetch: app.fetch,
         }),
       );
@@ -336,6 +349,74 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       });
     },
   };
+}
+
+function mountLifecycleRoutes(
+  app: Hono,
+  catalog: WorkspaceCatalog,
+  activity: ReturnType<typeof observeConversationActivity>,
+  trajectory: { deleteSession(sessionId: string): void },
+) {
+  app.on(
+    productRoutes.updateConversation.method,
+    productRoutes.updateConversation.path,
+    bodyLimit({ maxSize: 2048 }),
+    async (c) => {
+      const id = c.req.param('id');
+      if (!catalog.findSession(id)) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      const input = updateSessionSchema.safeParse(await c.req.json().catch(() => null));
+      if (!input.success) {
+        return c.json({ error: 'Invalid session update.' }, 400);
+      }
+      if (input.data.archived === true && activity.isRunning(id)) {
+        return c.json(
+          { error: 'Stop the running response before archiving this conversation.' },
+          409,
+        );
+      }
+      const updated = catalog.updateSession(id, input.data);
+      if (!updated) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      activity.refresh();
+      return c.json(updated);
+    },
+  );
+
+  app.on(productRoutes.deleteConversation.method, productRoutes.deleteConversation.path, (c) => {
+    const id = c.req.param('id');
+    if (activity.isRunning(id)) {
+      return c.json({ error: 'Stop the running response before deleting this conversation.' }, 409);
+    }
+    const result = catalog.deleteArchivedSession(id);
+    if (result === 'not_found') {
+      return c.json({ error: 'Unknown session' }, 404);
+    }
+    if (result === 'not_archived') {
+      return c.json({ error: 'Archive the conversation before deleting it permanently.' }, 409);
+    }
+    trajectory.deleteSession(id);
+    activity.refresh();
+    return c.body(null, 204);
+  });
+
+  app.on(productRoutes.removeWorkspace.method, productRoutes.removeWorkspace.path, (c) => {
+    const id = c.req.param('id');
+    if (!catalog.find(id)) {
+      return c.json({ error: 'Workspace not found.' }, 404);
+    }
+    if (activity.hasRunningSession(catalog.workspaceSessionIds(id))) {
+      return c.json(
+        { error: 'Stop running conversations in this workspace before removing it.' },
+        409,
+      );
+    }
+    catalog.removeWorkspace(id);
+    activity.refresh();
+    return c.body(null, 204);
+  });
 }
 
 async function acceptedSubmissionId(response: Response) {

@@ -6,6 +6,7 @@ import {
 } from '@workspace/ui/components/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@workspace/ui/components/sheet';
 import { ShellButton } from '@workspace/ui/components/shell-button';
+import { Toaster } from '@workspace/ui/components/toast';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@workspace/ui/components/tooltip';
 import { sidebarLinkClassName } from '@workspace/ui/lib/sidebar-link';
 import { Clock3, Plug, X } from 'lucide-react';
@@ -184,161 +185,163 @@ export function Workbench({
   );
 
   return (
-    <LayoutContext
-      value={{
-        mobile,
-        viewportHeight,
-        collapsed: layout.drawer ? false : collapsed,
-        drawer: layout.drawer,
-        toggleSidebar,
-        closeDrawer: () => setDrawerOpen(false),
-        panels,
-        activePanel: panel?.id ?? null,
-        togglePanel,
-        openSettings,
-      }}
-    >
-      <a
-        href="#main-content"
-        className="sr-only fixed top-2 left-2 z-50 rounded-lg bg-popover p-3 focus:not-sr-only"
+    <Toaster limit={3}>
+      <LayoutContext
+        value={{
+          mobile,
+          viewportHeight,
+          collapsed: layout.drawer ? false : collapsed,
+          drawer: layout.drawer,
+          toggleSidebar,
+          closeDrawer: () => setDrawerOpen(false),
+          panels,
+          activePanel: panel?.id ?? null,
+          togglePanel,
+          openSettings,
+        }}
       >
-        Skip to content
-      </a>
-      <div
-        style={{ height: viewportHeight }}
-        className="flex h-dvh min-w-0 flex-col overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:flex-row"
-      >
-        <WorkbenchNavigation
-          entries={entries}
-          settings={settings}
-          mobile={mobile}
-          hidden={mobileDetail}
-          settingsOpen={settingsOpen}
-          onSettingsOpenChange={setSettingsOpen}
-          settingsRequest={settingsRequest}
-        />
-        <div ref={frameRef} className="min-h-0 min-w-0 flex-1">
-          <ResizablePanelGroup
-            orientation="horizontal"
-            onLayoutChanged={(sizes, { isUserInteraction }) => {
-              if (!isUserInteraction || !sidebarVisible || !frameRef.current) {
-                return;
-              }
-              const sidebarPercent = sizes[sidebarPanelId] ?? 0;
-              if (sidebarPercent === 0) {
-                restoreSidebarFocusRef.current = true;
-                setCollapsedPreference(true);
-              } else {
-                const panelAreaWidth = frameRef.current.clientWidth - sidebarDividerWidthPx;
-                preferredSidebarWidthRef.current =
-                  (sidebarPercent / 100) * panelAreaWidth + sidebarDividerWidthPx;
-              }
-            }}
-          >
-            <ResizablePanel
-              id={sidebarPanelId}
-              panelRef={(panel) => {
-                sidebarPanelRef.current = panel;
-              }}
-              defaultSize={SIDEBAR_DEFAULT - sidebarDividerWidthPx}
-              collapsible
-              minSize={SIDEBAR_MIN - sidebarDividerWidthPx}
-              maxSize={SIDEBAR_MAX - sidebarDividerWidthPx}
-              groupResizeBehavior="preserve-pixel-size"
-              onResize={({ inPixels }) => {
-                if (inPixels > 0) {
-                  setSidebarWidth(inPixels + sidebarDividerWidthPx);
+        <a
+          href="#main-content"
+          className="sr-only fixed top-2 left-2 z-50 rounded-lg bg-popover p-3 focus:not-sr-only"
+        >
+          Skip to content
+        </a>
+        <div
+          style={{ height: viewportHeight }}
+          className="flex h-dvh min-w-0 flex-col overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:flex-row"
+        >
+          <WorkbenchNavigation
+            entries={entries}
+            settings={settings}
+            mobile={mobile}
+            hidden={mobileDetail}
+            settingsOpen={settingsOpen}
+            onSettingsOpenChange={setSettingsOpen}
+            settingsRequest={settingsRequest}
+          />
+          <div ref={frameRef} className="min-h-0 min-w-0 flex-1">
+            <ResizablePanelGroup
+              orientation="horizontal"
+              onLayoutChanged={(sizes, { isUserInteraction }) => {
+                if (!isUserInteraction || !sidebarVisible || !frameRef.current) {
+                  return;
+                }
+                const sidebarPercent = sizes[sidebarPanelId] ?? 0;
+                if (sidebarPercent === 0) {
+                  restoreSidebarFocusRef.current = true;
+                  setCollapsedPreference(true);
+                } else {
+                  const panelAreaWidth = frameRef.current.clientWidth - sidebarDividerWidthPx;
+                  preferredSidebarWidthRef.current =
+                    (sidebarPercent / 100) * panelAreaWidth + sidebarDividerWidthPx;
                 }
               }}
             >
-              <div className="h-full overflow-hidden bg-sidebar">
-                {Sidebar && sidebarVisible && (
-                  <aside className="h-full" aria-label={`${active.label} sidebar`}>
-                    <Sidebar />
-                  </aside>
-                )}
-              </div>
-            </ResizablePanel>
-            {sidebarVisible && <ResizableHandle aria-label="Sidebar width" disableDoubleClick />}
-            <ResizablePanel id="workspace-content" minSize={0}>
-              <div
-                className="grid h-full min-w-0"
-                style={{
-                  gridTemplateColumns: `minmax(0, 1fr) ${layout.panel}px`,
+              <ResizablePanel
+                id={sidebarPanelId}
+                panelRef={(panel) => {
+                  sidebarPanelRef.current = panel;
+                }}
+                defaultSize={SIDEBAR_DEFAULT - sidebarDividerWidthPx}
+                collapsible
+                minSize={SIDEBAR_MIN - sidebarDividerWidthPx}
+                maxSize={SIDEBAR_MAX - sidebarDividerWidthPx}
+                groupResizeBehavior="preserve-pixel-size"
+                onResize={({ inPixels }) => {
+                  if (inPixels > 0) {
+                    setSidebarWidth(inPixels + sidebarDividerWidthPx);
+                  }
                 }}
               >
-                <main
-                  id="main-content"
-                  ref={mainRef}
-                  tabIndex={-1}
-                  className="min-h-0 min-w-0 overflow-hidden focus-visible:outline-none"
+                <div className="h-full overflow-hidden bg-sidebar">
+                  {Sidebar && sidebarVisible && (
+                    <aside className="h-full" aria-label={`${active.label} sidebar`}>
+                      <Sidebar />
+                    </aside>
+                  )}
+                </div>
+              </ResizablePanel>
+              {sidebarVisible && <ResizableHandle aria-label="Sidebar width" disableDoubleClick />}
+              <ResizablePanel id="workspace-content" minSize={0}>
+                <div
+                  className="grid h-full min-w-0"
+                  style={{
+                    gridTemplateColumns: `minmax(0, 1fr) ${layout.panel}px`,
+                  }}
                 >
-                  {mobileList && Sidebar && <Sidebar />}
-                  <div className="h-full" hidden={mobileList}>
-                    <Routes>
-                      {entries.map((entry) => (
+                  <main
+                    id="main-content"
+                    ref={mainRef}
+                    tabIndex={-1}
+                    className="min-h-0 min-w-0 overflow-hidden focus-visible:outline-none"
+                  >
+                    {mobileList && Sidebar && <Sidebar />}
+                    <div className="h-full" hidden={mobileList}>
+                      <Routes>
+                        {entries.map((entry) => (
+                          <Route
+                            key={entry.id}
+                            path={`${entry.path}/*`}
+                            element={<entry.component />}
+                          />
+                        ))}
                         <Route
-                          key={entry.id}
-                          path={`${entry.path}/*`}
-                          element={<entry.component />}
+                          path="*"
+                          element={
+                            entries[0] ? (
+                              <Navigate to={entries[0].path} replace />
+                            ) : (
+                              <p>No views registered.</p>
+                            )
+                          }
                         />
-                      ))}
-                      <Route
-                        path="*"
-                        element={
-                          entries[0] ? (
-                            <Navigate to={entries[0].path} replace />
-                          ) : (
-                            <p>No views registered.</p>
-                          )
-                        }
-                      />
-                    </Routes>
-                  </div>
-                </main>
-                {panel && !layout.panelOverlay && (
-                  <aside className="min-h-0 min-w-0 border-l" aria-label={panel.label}>
-                    {panelBody}
-                  </aside>
-                )}
-              </div>
-            </ResizablePanel>
-          </ResizablePanelGroup>
+                      </Routes>
+                    </div>
+                  </main>
+                  {panel && !layout.panelOverlay && (
+                    <aside className="min-h-0 min-w-0 border-l" aria-label={panel.label}>
+                      {panelBody}
+                    </aside>
+                  )}
+                </div>
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          </div>
         </div>
-      </div>
-      {Sidebar && (
-        <Sheet open={!mobile && layout.drawer && drawerOpen} onOpenChange={setDrawerOpen}>
+        {Sidebar && (
+          <Sheet open={!mobile && layout.drawer && drawerOpen} onOpenChange={setDrawerOpen}>
+            <SheetContent
+              side="left"
+              showCloseButton={false}
+              finalFocus={() => sidebarReturnFocusRef.current}
+              className="bg-sidebar data-[side=left]:w-72"
+            >
+              <SheetTitle className="sr-only">{active.label}</SheetTitle>
+              <SheetDescription className="sr-only">{active.sidebar?.description}</SheetDescription>
+              <Sidebar />
+            </SheetContent>
+          </Sheet>
+        )}
+        <Sheet
+          open={Boolean(panel) && layout.panelOverlay}
+          onOpenChange={(open) => {
+            if (!open) {
+              setActivePanel(null);
+            }
+          }}
+        >
           <SheetContent
-            side="left"
             showCloseButton={false}
-            finalFocus={() => sidebarReturnFocusRef.current}
-            className="bg-sidebar data-[side=left]:w-72"
+            finalFocus={() => panelReturnFocusRef.current}
+            className="data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
           >
-            <SheetTitle className="sr-only">{active.label}</SheetTitle>
-            <SheetDescription className="sr-only">{active.sidebar?.description}</SheetDescription>
-            <Sidebar />
+            <SheetTitle className="sr-only">{panel?.label ?? 'Context panel'}</SheetTitle>
+            <SheetDescription className="sr-only">{panel?.description}</SheetDescription>
+            {panelBody}
           </SheetContent>
         </Sheet>
-      )}
-      <Sheet
-        open={Boolean(panel) && layout.panelOverlay}
-        onOpenChange={(open) => {
-          if (!open) {
-            setActivePanel(null);
-          }
-        }}
-      >
-        <SheetContent
-          showCloseButton={false}
-          finalFocus={() => panelReturnFocusRef.current}
-          className="data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
-        >
-          <SheetTitle className="sr-only">{panel?.label ?? 'Context panel'}</SheetTitle>
-          <SheetDescription className="sr-only">{panel?.description}</SheetDescription>
-          {panelBody}
-        </SheetContent>
-      </Sheet>
-    </LayoutContext>
+      </LayoutContext>
+    </Toaster>
   );
 }
 

@@ -1,10 +1,12 @@
 import { agentSkillsCapabilityId, availableAccessModes } from '@workspace/protocol/host';
+import { Button } from '@workspace/ui/components/button';
 import { Dialog } from '@workspace/ui/components/dialog';
 import { PaneTabsList } from '@workspace/ui/components/pane-tabs-list';
 import { ShellButton } from '@workspace/ui/components/shell-button';
 import { Tabs, TabsContent, TabsTrigger } from '@workspace/ui/components/tabs';
+import { toast } from '@workspace/ui/components/toast';
 import { ToolbarSelect } from '@workspace/ui/components/toolbar-select';
-import { ArrowLeft, PanelLeft, PanelRight, SlidersHorizontal } from 'lucide-react';
+import { ArchiveRestore, ArrowLeft, PanelLeft, PanelRight, SlidersHorizontal } from 'lucide-react';
 import {
   type CSSProperties,
   useEffect,
@@ -343,31 +345,38 @@ export function Conversation({
                   )}
                 </>
               )}
-              <Composer
-                key={session.id}
-                client={client}
-                session={session}
-                mode={mode}
-                skillsEnabled={activeCapabilities.includes(agentSkillsCapabilityId)}
-                blocked={
-                  Boolean(presetError) ||
-                  needsFolder ||
-                  (Boolean(catalog && session.isDraft) && !chosenPreset)
-                }
-                workspacePicker={
-                  needsFolder
-                    ? {
-                        open: workspacePickerOpen,
-                        onOpen: () => setWorkspacePickerOpen(true),
-                      }
-                    : undefined
-                }
-                accessModes={accessModes}
-                hostLabel={hostLabel}
-                models={models?.models}
-                defaultModel={models?.defaultModel}
-                onModeChange={setMode}
-              />
+              {session.archivedAt ? (
+                <ArchivedConversationBar
+                  canRestore={Boolean(client.updateSession)}
+                  onRestore={() => client.updateSession?.(session.id, { archived: false })}
+                />
+              ) : (
+                <Composer
+                  key={session.id}
+                  client={client}
+                  session={session}
+                  mode={mode}
+                  skillsEnabled={activeCapabilities.includes(agentSkillsCapabilityId)}
+                  blocked={
+                    Boolean(presetError) ||
+                    needsFolder ||
+                    (Boolean(catalog && session.isDraft) && !chosenPreset)
+                  }
+                  workspacePicker={
+                    needsFolder
+                      ? {
+                          open: workspacePickerOpen,
+                          onOpen: () => setWorkspacePickerOpen(true),
+                        }
+                      : undefined
+                  }
+                  accessModes={accessModes}
+                  hostLabel={hostLabel}
+                  models={models?.models}
+                  defaultModel={models?.defaultModel}
+                  onModeChange={setMode}
+                />
+              )}
               <ConversationStatistics session={session} composerSeat={composerSeatRef} />
             </div>
           </div>
@@ -437,6 +446,36 @@ function ConversationPanes({
           )}
         </TabsContent>
       ))}
+    </div>
+  );
+}
+
+function ArchivedConversationBar({
+  canRestore,
+  onRestore,
+}: {
+  canRestore: boolean;
+  onRestore: () => Promise<void> | undefined;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-2xl border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+      <span>This conversation is archived. Restore it to continue chatting.</span>
+      {canRestore && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          onClick={() => {
+            void onRestore()?.catch(() => {
+              toast.add({ type: 'error', title: 'Could not restore this conversation.' });
+            });
+          }}
+        >
+          <ArchiveRestore />
+          Restore
+        </Button>
+      )}
     </div>
   );
 }

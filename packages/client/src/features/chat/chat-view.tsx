@@ -7,7 +7,6 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from '@workspace/ui/components/message-scroller';
-import { Toaster } from '@workspace/ui/components/toast';
 import { Trace } from '@workspace/ui/components/trace';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ConversationClient, Session } from '../conversation/contract.js';
@@ -98,68 +97,66 @@ export function ChatView({
 
   return (
     <MessageScrollerProvider key={session.id} defaultScrollPosition="end" autoScroll>
-      <Toaster limit={1}>
-        <MessageScroller>
-          <MessageScrollerViewport>
-            <MessageScrollerContent
-              aria-label="Messages"
-              aria-live="polite"
-              className="mx-auto w-full max-w-3xl px-4 py-6"
-            >
-              {session.messages.map((message) => {
-                return (
-                  <MessageScrollerItem key={message.id} messageId={message.id}>
-                    <Message align={message.role === 'user' ? 'end' : 'start'}>
-                      <MessageContent className="gap-0 md:gap-1.5">
-                        {message.role === 'context' ? (
-                          <Trace>
-                            <ContextLine
-                              changes={message.changes}
-                              text={message.text}
-                              skill={message.skill}
-                            />
-                          </Trace>
-                        ) : message.role === 'user' ? (
-                          <>
-                            <span className="sr-only">You: </span>
-                            {message.attachments?.length ? (
-                              <MessageAttachments attachments={message.attachments} />
-                            ) : null}
-                            {message.text && (
-                              <Bubble variant="muted" align="end">
-                                <BubbleContent>
-                                  <p className="text-sm leading-6 break-words whitespace-pre-wrap">
-                                    {message.text}
-                                  </p>
-                                </BubbleContent>
-                              </Bubble>
-                            )}
-                            <MessageActions
-                              role="user"
-                              text={message.text}
-                              timestamp={message.sentAt}
-                              today={today}
-                            />
-                          </>
-                        ) : (
-                          <AssistantResponse
-                            parts={message.parts}
-                            activity={message.activity}
-                            active={active}
-                            completedAt={message.completedAt}
-                            today={today}
-                            latest={message === latestMessage}
+      <MessageScroller>
+        <MessageScrollerViewport>
+          <MessageScrollerContent
+            aria-label="Messages"
+            aria-live="polite"
+            className="mx-auto w-full max-w-3xl px-4 py-6"
+          >
+            {session.messages.map((message) => {
+              return (
+                <MessageScrollerItem key={message.id} messageId={message.id}>
+                  <Message align={message.role === 'user' ? 'end' : 'start'}>
+                    <MessageContent className="gap-0 md:gap-1.5">
+                      {message.role === 'context' ? (
+                        <Trace>
+                          <ContextLine
+                            changes={message.changes}
+                            text={message.text}
+                            skill={message.skill}
                           />
-                        )}
-                      </MessageContent>
-                    </Message>
-                  </MessageScrollerItem>
-                );
-              })}
-            </MessageScrollerContent>
-          </MessageScrollerViewport>
-        </MessageScroller>
-      </Toaster>
+                        </Trace>
+                      ) : message.role === 'user' ? (
+                        <>
+                          <span className="sr-only">You: </span>
+                          {message.attachments?.length ? (
+                            <MessageAttachments attachments={message.attachments} />
+                          ) : null}
+                          {message.text && (
+                            <Bubble variant="muted" align="end">
+                              <BubbleContent>
+                                <p className="text-sm leading-6 break-words whitespace-pre-wrap">
+                                  {message.text}
+                                </p>
+                              </BubbleContent>
+                            </Bubble>
+                          )}
+                          <MessageActions
+                            role="user"
+                            text={message.text}
+                            timestamp={message.sentAt}
+                            today={today}
+                          />
+                        </>
+                      ) : (
+                        <AssistantResponse
+                          parts={message.parts}
+                          activity={message.activity}
+                          active={active}
+                          completedAt={message.completedAt}
+                          today={today}
+                          latest={message === latestMessage}
+                        />
+                      )}
+                    </MessageContent>
+                  </Message>
+                </MessageScrollerItem>
+              );
+            })}
+          </MessageScrollerContent>
+        </MessageScrollerViewport>
+      </MessageScroller>
     </MessageScrollerProvider>
   );
 }

@@ -9,7 +9,7 @@ import { Separator } from '@workspace/ui/components/separator';
 import { ChevronDown } from 'lucide-react';
 import type { Workspace } from '../../workspaces/contract.js';
 import type { Session } from '../contract.js';
-import { SessionRow } from './session-row.js';
+import { SessionRow, type SessionRowActions } from './session-row.js';
 import { workspaceLabel } from './workspace-label.js';
 
 type ActivityRow = {
@@ -24,12 +24,14 @@ export function SessionActivity({
   workspaces,
   currentId,
   activity,
+  actions,
   onOpen,
 }: {
   sessions: readonly Session[];
   workspaces: readonly Workspace[];
   currentId: string | undefined;
   activity: ConversationActivity | undefined;
+  actions?: SessionRowActions;
   onOpen: () => void;
 }) {
   const groups: Record<'Done' | 'Working' | 'Idle', ActivityRow[]> = {
@@ -39,7 +41,7 @@ export function SessionActivity({
   };
   for (const session of sessions) {
     const state = activity?.[session.id];
-    if (!session.isDraft && state) {
+    if (!session.isDraft && !session.archivedAt && state) {
       const { running, lastActivityAt, unreadCompletion } = state;
       const unread = Boolean(unreadCompletion);
       const group = running ? 'Working' : unread ? 'Done' : 'Idle';
@@ -96,6 +98,7 @@ export function SessionActivity({
                         running={running}
                         unread={unread}
                         workspace={workspace && workspaceLabel(workspace, workspaces)}
+                        actions={actions}
                         onClick={onOpen}
                       />
                     );

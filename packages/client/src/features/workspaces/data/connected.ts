@@ -32,6 +32,10 @@ export function createConnectedWorkspaces(
       merge([workspace]);
       return workspace.id;
     },
+    async removeWorkspace(id) {
+      await request(`${WORKSPACES_PATH}/${encodeURIComponent(id)}`, undefined, 'DELETE');
+      store.publish(store.getSnapshot().filter((workspace) => workspace.id !== id));
+    },
     async browseWorkspaceFolders(path, signal) {
       return workspaceFoldersSchema.parse(
         await request(

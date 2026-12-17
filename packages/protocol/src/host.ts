@@ -116,6 +116,8 @@ export const productRoutes = {
   acknowledgeConversation: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/read` },
   createConversation: { method: 'POST', path: CONVERSATION_PATH },
   readConversation: { method: 'GET', path: `${CONVERSATION_PATH}/:id` },
+  updateConversation: { method: 'PATCH', path: `${CONVERSATION_PATH}/:id` },
+  deleteConversation: { method: 'DELETE', path: `${CONVERSATION_PATH}/:id` },
   readAttachment: {
     method: 'GET',
     path: `${CONVERSATION_PATH}/:id/attachments/:attachmentId`,
@@ -138,6 +140,7 @@ export const productRoutes = {
   setDefaultModel: { method: 'PUT', path: `${PROVIDERS_PATH}/default-model` },
   browseFolders: { method: 'GET', path: WORKSPACE_FOLDERS_PATH },
   addWorkspace: { method: 'POST', path: WORKSPACES_PATH },
+  removeWorkspace: { method: 'DELETE', path: `${WORKSPACES_PATH}/:id` },
 } as const;
 
 export const conversationActivitySchema = z.record(
@@ -469,6 +472,22 @@ export const createSessionSchema = z.strictObject({
   runSettings: runSettingsSchema.optional(),
   accessMode: accessModeSchema.optional(),
 });
+export const sessionTitleSchema = z.string().trim().min(1).max(200);
+
+export const updateSessionSchema = z
+  .strictObject({
+    title: sessionTitleSchema.optional(),
+    pinned: z.boolean().optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine(
+    (value) =>
+      value.title !== undefined || value.pinned !== undefined || value.archived !== undefined,
+    { message: 'Provide at least one session field to update.' },
+  );
+
+export type UpdateSessionInput = z.infer<typeof updateSessionSchema>;
+
 export const sessionSummarySchema = z.object({
   id: z.string(),
   title: z.string().nullable(),
@@ -479,6 +498,8 @@ export const sessionSummarySchema = z.object({
   agentPresetCapabilities: z.array(z.string()),
   runSettings: runSettingsSchema,
   accessMode: accessModeSchema,
+  pinnedAt: z.iso.datetime().nullable().optional(),
+  archivedAt: z.iso.datetime().nullable().optional(),
 });
 export const conversationCatalogSchema = z.object({
   workspaces: z.array(workspaceSchema),

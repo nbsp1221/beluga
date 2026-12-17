@@ -70,6 +70,13 @@ export function createTrajectoryHost(databasePath: string): Plugin {
             reportFailure('input', error);
           }
         },
+        deleteSession(sessionId) {
+          try {
+            store.deleteSession(sessionId);
+          } catch (error) {
+            reportFailure('activity', error);
+          }
+        },
       });
     },
   };

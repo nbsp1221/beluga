@@ -10,6 +10,7 @@ export interface Workspace {
 
 export interface WorkspaceClient extends ReadStore<readonly Workspace[]> {
   addWorkspace(this: void, nameOrPath: string): string | Promise<string>;
+  removeWorkspace?(this: void, id: string): Promise<void>;
   browseWorkspaceFolders?(
     this: void,
     path: string | undefined,

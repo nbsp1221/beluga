@@ -618,6 +618,17 @@ test('remote 401 marks an SSH connection disconnected and forwards Accept for ac
   });
 });
 
+test('proxies session lifecycle PATCH/DELETE and workspace DELETE routes to remote Host', async (context) => {
+  const request = desktopFixture(context);
+  const connected = await request('', 'POST', { address: https, code: 'fixture' });
+  expect(connected.status).toBe(201);
+  const id = await readConnectionId(connected);
+
+  expect((await request(`/${id}${conversation}`, 'PATCH', { title: 'Renamed' })).status).toBe(200);
+  expect((await request(`/${id}${conversation}`, 'DELETE')).status).toBe(200);
+  expect((await request(`/${id}/api/workspaces/ws-1`, 'DELETE')).status).toBe(200);
+});
+
 function parseNdjsonEvents(body: string): Array<{ type: string; bootstrapId?: string }> {
   return body
     .trim()

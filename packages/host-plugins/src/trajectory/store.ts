@@ -121,6 +121,61 @@ function initializeTrajectory(db: DatabaseSync) {
   `);
 }
 
+function prepareUsageQueries(db: DatabaseSync) {
+  return {
+    summarizeUsage: db.prepare(`
+      WITH records AS (
+        SELECT json_extract(value, '$.kind') AS kind,
+               json_extract(value, '$.durationMs') AS duration,
+               json_extract(value, '$.usage.input') AS input,
+               json_extract(value, '$.usage.output') AS output,
+               json_extract(value, '$.usage.cacheRead') AS cache_read,
+               json_extract(value, '$.usage.cacheWrite') AS cache_write,
+               json_extract(value, '$.usage.totalTokens') AS tokens,
+               round((unixepoch(json_extract(value, '$.firstOutputAt'), 'subsec') -
+                      unixepoch(json_extract(value, '$.timestamp'), 'subsec')) * 1000) AS first_output
+        FROM trajectory_record
+        WHERE session_id = ? AND json_extract(value, '$.kind') IN ('assistant', 'tool')
+      ), measured AS (
+        SELECT *, kind = 'assistant' AND first_output >= 0 AND duration >= first_output AS timed
+        FROM records
+      )
+      SELECT
+        (SELECT count(*) FROM trajectory_turn WHERE session_id = ?) AS turns,
+        count(*) FILTER (WHERE kind = 'assistant') AS steps,
+        sum(duration) FILTER (WHERE kind = 'assistant') AS modelMs,
+        sum(duration) FILTER (WHERE kind = 'tool') AS toolMs,
+        avg(first_output) FILTER (WHERE timed) AS averageFirstOutputMs,
+        1000.0 * sum(output) FILTER (WHERE timed AND duration > first_output AND output > 0)
+          / sum(duration - first_output) FILTER (WHERE timed AND duration > first_output AND output > 0)
+          AS outputTokensPerSecond,
+        coalesce(sum(tokens) FILTER (WHERE kind = 'assistant'), 0) AS tokens,
+        coalesce(sum(input) FILTER (WHERE kind = 'assistant'), 0) AS input,
+        coalesce(sum(output) FILTER (WHERE kind = 'assistant'), 0) AS output,
+        coalesce(sum(cache_read) FILTER (WHERE kind = 'assistant'), 0) AS cacheRead,
+        coalesce(sum(cache_write) FILTER (WHERE kind = 'assistant'), 0) AS cacheWrite
+      FROM measured
+    `),
+    selectCompaction: db.prepare(`
+      SELECT sequence, json_extract(value, '$.status') AS status
+      FROM trajectory_record WHERE session_id = ?
+        AND json_extract(value, '$.kind') = 'compaction'
+        AND json_extract(value, '$.status') = ?
+      ORDER BY sequence DESC LIMIT 1
+    `),
+    selectContextSample: db.prepare(`
+      SELECT submission_id, record_id,
+             json_extract(value, '$.contextSample.inputTokens') AS input_tokens,
+             json_extract(value, '$.contextSample.contextWindow') AS context_window
+      FROM trajectory_record WHERE session_id = ? AND sequence > ?
+        AND json_extract(value, '$.contextSample.model') = ?
+        AND json_extract(value, '$.contextSample.revision') = ?
+        AND json_extract(value, '$.contextSample.inputTokens') IS NOT NULL
+      ORDER BY sequence DESC LIMIT 1
+    `),
+  };
+}
+
 export function createTrajectoryStore(db: DatabaseSync) {
   const generation = crypto.randomUUID();
   const revisions = new Map<string, number>();
@@ -133,6 +188,7 @@ export function createTrajectoryStore(db: DatabaseSync) {
   const insertTurnIfMissing = db.prepare(
     "INSERT OR IGNORE INTO trajectory_turn (session_id, submission_id, status) VALUES (?, ?, 'in-progress')",
   );
+  const deleteSessionTurns = db.prepare('DELETE FROM trajectory_turn WHERE session_id = ?');
   const updateTurnSettlement = db.prepare(
     'UPDATE trajectory_turn SET status = ?, settled_at = ?, error = ? WHERE session_id = ? AND submission_id = ?',
   );
@@ -154,56 +210,7 @@ export function createTrajectoryStore(db: DatabaseSync) {
   `);
 
   const { selectPage, selectTurnRecords } = preparePageQueries(db);
-  const summarizeUsage = db.prepare(`
-    WITH records AS (
-      SELECT json_extract(value, '$.kind') AS kind,
-             json_extract(value, '$.durationMs') AS duration,
-             json_extract(value, '$.usage.input') AS input,
-             json_extract(value, '$.usage.output') AS output,
-             json_extract(value, '$.usage.cacheRead') AS cache_read,
-             json_extract(value, '$.usage.cacheWrite') AS cache_write,
-             json_extract(value, '$.usage.totalTokens') AS tokens,
-             round((unixepoch(json_extract(value, '$.firstOutputAt'), 'subsec') -
-                    unixepoch(json_extract(value, '$.timestamp'), 'subsec')) * 1000) AS first_output
-      FROM trajectory_record
-      WHERE session_id = ? AND json_extract(value, '$.kind') IN ('assistant', 'tool')
-    ), measured AS (
-      SELECT *, kind = 'assistant' AND first_output >= 0 AND duration >= first_output AS timed
-      FROM records
-    )
-    SELECT
-      (SELECT count(*) FROM trajectory_turn WHERE session_id = ?) AS turns,
-      count(*) FILTER (WHERE kind = 'assistant') AS steps,
-      sum(duration) FILTER (WHERE kind = 'assistant') AS modelMs,
-      sum(duration) FILTER (WHERE kind = 'tool') AS toolMs,
-      avg(first_output) FILTER (WHERE timed) AS averageFirstOutputMs,
-      1000.0 * sum(output) FILTER (WHERE timed AND duration > first_output AND output > 0)
-        / sum(duration - first_output) FILTER (WHERE timed AND duration > first_output AND output > 0)
-        AS outputTokensPerSecond,
-      coalesce(sum(tokens) FILTER (WHERE kind = 'assistant'), 0) AS tokens,
-      coalesce(sum(input) FILTER (WHERE kind = 'assistant'), 0) AS input,
-      coalesce(sum(output) FILTER (WHERE kind = 'assistant'), 0) AS output,
-      coalesce(sum(cache_read) FILTER (WHERE kind = 'assistant'), 0) AS cacheRead,
-      coalesce(sum(cache_write) FILTER (WHERE kind = 'assistant'), 0) AS cacheWrite
-    FROM measured
-  `);
-  const selectCompaction = db.prepare(`
-    SELECT sequence, json_extract(value, '$.status') AS status
-    FROM trajectory_record WHERE session_id = ?
-      AND json_extract(value, '$.kind') = 'compaction'
-      AND json_extract(value, '$.status') = ?
-    ORDER BY sequence DESC LIMIT 1
-  `);
-  const selectContextSample = db.prepare(`
-    SELECT submission_id, record_id,
-           json_extract(value, '$.contextSample.inputTokens') AS input_tokens,
-           json_extract(value, '$.contextSample.contextWindow') AS context_window
-    FROM trajectory_record WHERE session_id = ? AND sequence > ?
-      AND json_extract(value, '$.contextSample.model') = ?
-      AND json_extract(value, '$.contextSample.revision') = ?
-      AND json_extract(value, '$.contextSample.inputTokens') IS NOT NULL
-    ORDER BY sequence DESC LIMIT 1
-  `);
+  const { summarizeUsage, selectCompaction, selectContextSample } = prepareUsageQueries(db);
 
   // Store identical request inputs once and reference them by hash.
   const storeContent = db.prepare(
@@ -431,6 +438,10 @@ export function createTrajectoryStore(db: DatabaseSync) {
           };
         }),
       };
+    },
+    deleteSession(sessionId: string) {
+      deleteSessionTurns.run(sessionId);
+      revisions.delete(sessionId);
     },
   };
 }

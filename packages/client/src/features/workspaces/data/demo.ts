@@ -21,5 +21,9 @@ export function createDemoWorkspaces(): WorkspaceClient {
       store.publish([...workspaces, { id, name: label }]);
       return id;
     },
+    removeWorkspace(id) {
+      store.publish(store.getSnapshot().filter((workspace) => workspace.id !== id));
+      return Promise.resolve();
+    },
   };
 }

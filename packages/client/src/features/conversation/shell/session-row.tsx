@@ -16,10 +16,13 @@ import {
 } from '@workspace/ui/components/dropdown-menu';
 import { ShellButton } from '@workspace/ui/components/shell-button';
 import { Spinner } from '@workspace/ui/components/spinner';
+import { toast } from '@workspace/ui/components/toast';
+import { copyText } from '@workspace/ui/lib/clipboard';
 import { sidebarLinkClassName } from '@workspace/ui/lib/sidebar-link';
 import { cn } from '@workspace/ui/lib/utils';
 import {
   Archive,
+  ArchiveRestore,
   ChevronRight,
   Copy,
   Download,
@@ -32,11 +35,21 @@ import {
   List,
   Pencil,
   Pin,
+  PinOff,
   SquareArrowOutUpRight,
+  Trash2,
 } from 'lucide-react';
 import { useRef } from 'react';
 import { Link } from 'react-router';
 import { type Session, sessionTitle } from '../contract.js';
+
+export interface SessionRowActions {
+  onRename?(session: Session): void;
+  onTogglePin?(session: Session): void;
+  onArchive?(session: Session): void;
+  onRestore?(session: Session): void;
+  onDelete?(session: Session): void;
+}
 
 export function SessionRow({
   session,
@@ -45,6 +58,7 @@ export function SessionRow({
   unread,
   workspace,
   nested,
+  actions,
   onClick,
 }: {
   session: Session;
@@ -53,10 +67,13 @@ export function SessionRow({
   unread: boolean;
   workspace?: string;
   nested?: boolean;
+  actions?: SessionRowActions;
   onClick: () => void;
 }) {
   const linkRef = useRef<HTMLAnchorElement>(null);
   const title = sessionTitle(session);
+  const pinned = Boolean(session.pinnedAt);
+  const archived = Boolean(session.archivedAt);
   const status = running ? 'Running' : unread ? 'Unread response' : undefined;
   const linkClassName = cn(
     'flex min-h-12 items-center gap-2 rounded-lg border border-transparent px-2 py-1 text-sm focus-visible:outline-sidebar-ring aria-[current=page]:font-medium md:min-h-8',
@@ -73,6 +90,9 @@ export function SessionRow({
       }
     >
       <span className="min-w-0 flex-1 truncate">{title}</span>
+      {pinned && !archived && (
+        <Pin aria-label="Pinned" className="size-3 shrink-0 text-muted-foreground" />
+      )}
       {workspace && (
         <span className="max-w-1/3 shrink-0 truncate text-xs text-muted-foreground">
           {workspace}
@@ -113,30 +133,98 @@ export function SessionRow({
               <Ellipsis />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" aria-label="Session actions" className="w-52">
-              <SessionMenuItems unread={unread} />
+              <SessionMenuItems
+                session={session}
+                unread={unread}
+                running={running}
+                actions={actions}
+              />
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent aria-label="Session actions" className="w-52" finalFocus={linkRef}>
-        <SessionMenuItems unread={unread} />
+        <SessionMenuItems session={session} unread={unread} running={running} actions={actions} />
       </ContextMenuContent>
     </ContextMenu>
   );
 }
 
 // Base UI exposes the same item and submenu primitives in both menu roots.
-function SessionMenuItems({ unread }: { unread: boolean }) {
+function SessionMenuItems({
+  session,
+  unread,
+  running,
+  actions,
+}: {
+  session: Session;
+  unread: boolean;
+  running: boolean;
+  actions?: SessionRowActions;
+}) {
+  const pinned = Boolean(session.pinnedAt);
+  const archived = Boolean(session.archivedAt);
+
+  async function copySessionId() {
+    try {
+      await copyText(session.id);
+      toast.add({ title: 'Session ID copied' });
+    } catch {
+      toast.add({ type: 'error', title: 'Could not copy session ID' });
+    }
+  }
+
+  if (archived) {
+    return (
+      <>
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            className="touch-target"
+            disabled={!actions?.onRestore}
+            onClick={() => actions?.onRestore?.(session)}
+          >
+            <ArchiveRestore />
+            Restore
+          </DropdownMenuItem>
+          <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
+            <Hash />
+            Copy session ID
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            variant="destructive"
+            className="touch-target"
+            disabled={!actions?.onDelete || running}
+            onClick={() => actions?.onDelete?.(session)}
+          >
+            <Trash2 />
+            Delete permanently
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+      </>
+    );
+  }
+
   return (
     <>
       <DropdownMenuGroup>
-        <DropdownMenuItem className="touch-target" disabled>
+        <DropdownMenuItem
+          className="touch-target"
+          disabled={!actions?.onRename}
+          onClick={() => actions?.onRename?.(session)}
+        >
           <Pencil />
           Rename
         </DropdownMenuItem>
-        <DropdownMenuItem className="touch-target" disabled>
-          <Pin />
-          Pin
+        <DropdownMenuItem
+          className="touch-target"
+          disabled={!actions?.onTogglePin}
+          onClick={() => actions?.onTogglePin?.(session)}
+        >
+          {pinned ? <PinOff /> : <Pin />}
+          {pinned ? 'Unpin' : 'Pin'}
         </DropdownMenuItem>
         <DropdownMenuItem className="touch-target" disabled>
           {unread ? <Eye /> : <EyeOff />}
@@ -172,7 +260,7 @@ function SessionMenuItems({ unread }: { unread: boolean }) {
                 <Link2 />
                 Chat link
               </DropdownMenuItem>
-              <DropdownMenuItem className="touch-target" disabled>
+              <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
                 <Hash />
                 Session ID
               </DropdownMenuItem>
@@ -186,7 +274,11 @@ function SessionMenuItems({ unread }: { unread: boolean }) {
       </DropdownMenuGroup>
       <DropdownMenuSeparator />
       <DropdownMenuGroup>
-        <DropdownMenuItem className="touch-target" disabled>
+        <DropdownMenuItem
+          className="touch-target"
+          disabled={!actions?.onArchive || running}
+          onClick={() => actions?.onArchive?.(session)}
+        >
           <Archive />
           Archive
         </DropdownMenuItem>

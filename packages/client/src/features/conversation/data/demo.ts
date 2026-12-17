@@ -84,6 +84,45 @@ export function createDemoConversation(
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
+    updateSession(id, patch) {
+      const now = new Date().toISOString();
+      update(id, (session) => ({
+        ...session,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.pinned !== undefined ? { pinnedAt: patch.pinned ? now : null } : {}),
+        ...(patch.archived !== undefined
+          ? {
+              archivedAt: patch.archived ? now : null,
+              ...(patch.archived ? { pinnedAt: null } : {}),
+            }
+          : {}),
+      }));
+      return Promise.resolve();
+    },
+    deleteSession(id) {
+      const snapshot = getSnapshot();
+      publish({
+        ...snapshot,
+        sessions: snapshot.sessions.filter((session) => session.id !== id),
+      });
+      return Promise.resolve();
+    },
+    pruneWorkspaceSessions(workspaceId) {
+      const now = new Date().toISOString();
+      const snapshot = getSnapshot();
+      publish({
+        ...snapshot,
+        sessions: snapshot.sessions.flatMap((session) => {
+          if (session.workspaceId !== workspaceId) {
+            return [session];
+          }
+          if (session.isDraft) {
+            return [];
+          }
+          return [{ ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null }];
+        }),
+      });
+    },
     addDraftAttachments(id, files) {
       const session = getSnapshot().sessions.find((item) => item.id === id);
       if (!session) {
