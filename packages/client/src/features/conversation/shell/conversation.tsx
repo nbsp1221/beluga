@@ -113,7 +113,10 @@ export function Conversation({
     snapshot.sessions.find((item) => !item.archivedAt);
   const [lastSessionId, setLastSessionId] = useState(routeId || fallbackSession?.id || initialId);
   // Keep the hidden detail mounted when mobile navigation returns to its list.
-  const id = routeId || (mobile ? lastSessionId : fallbackSession?.id);
+  const retainedMobileId = snapshot.sessions.some((item) => item.id === lastSessionId)
+    ? lastSessionId
+    : fallbackSession?.id;
+  const id = routeId || (mobile ? retainedMobileId : fallbackSession?.id);
   if (routeId && routeId !== lastSessionId) {
     setLastSessionId(routeId);
   }
@@ -161,6 +164,13 @@ export function Conversation({
   const floatingComposer = active?.composer === 'floating';
   const conversationVisible = !mobile || Boolean(routeId);
   const hasWorkspaces = workspaces.length > 0;
+  const needsFallbackDraft = !routeId && !session && hasWorkspaces;
+  useEffect(() => {
+    if (!needsFallbackDraft) {
+      return;
+    }
+    void Promise.resolve(client.createSession(workspaces[0]?.id)).catch(() => undefined);
+  }, [client, needsFallbackDraft, workspaces]);
   const canViewConversation = hasWorkspaces || Boolean(session?.archivedAt);
   const usageId =
     canViewConversation && active?.composer && conversationVisible ? observableId : undefined;
@@ -183,6 +193,9 @@ export function Conversation({
   }, [hostLabel, mobile, routeId, session]);
 
   if (!session) {
+    if (needsFallbackDraft) {
+      return null;
+    }
     if (!hasWorkspaces && !routeId) {
       return (
         <EmptyWorkspaceScreen

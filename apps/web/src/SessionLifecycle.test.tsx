@@ -459,3 +459,110 @@ test('Show archived refreshes catalog to discover conversations archived by anot
   ).toBeVisible();
   expect(catalogRequests).toBe(2);
 });
+
+test('peer archive and peer workspace removal keep /chat and Return to Chats off the unavailable-session screen', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let workspacesPayload = [{ id: 'ws-1', name: 'project', path: '/srv/project' }];
+  let peerArchivedAt: string | null = null;
+  let persistedId: string | null = null;
+
+  const fetchHost: typeof fetch = (input, init) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      'http://localhost',
+    );
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.pathname === '/api/conversations' && method === 'GET') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: workspacesPayload,
+          sessions: persistedId
+            ? [
+                {
+                  id: persistedId,
+                  title: 'Only persisted chat',
+                  workspaceId: 'ws-1',
+                  agentPresetId: 'standard',
+                  agentPresetName: 'Standard',
+                  agentPresetVersion: 1,
+                  agentPresetCapabilities: [],
+                  runSettings: { model: 'demo/m', effort: 'default' },
+                  accessMode: 'read-only',
+                  createdOrder: 1,
+                  pinnedAt: null,
+                  archivedAt: peerArchivedAt,
+                },
+              ]
+            : [],
+          models: [{ id: 'demo/m', name: 'Demo', providerName: 'Demo', efforts: ['default'] }],
+          defaultModel: 'demo/m',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          presets: [
+            {
+              id: 'standard',
+              version: 1,
+              name: 'Standard',
+              description: '',
+              instructions: 'Help.',
+              capabilities: [],
+            },
+          ],
+          capabilities: [],
+          defaultPresetId: 'standard',
+        }),
+      );
+    }
+    if (url.pathname === '/api/providers') {
+      return Promise.resolve(Response.json({ providers: [], defaultModel: 'demo/m' }));
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { headers: { 'Content-Type': 'text/event-stream' } }),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  // Promote the initial draft into the only persisted session, then simulate peer archiving it
+  // so zero drafts and zero active sessions remain in client state.
+  const conversation = product.get('conversation');
+  persistedId = conversation.initialSessionId ?? null;
+  peerArchivedAt = '2026-12-17T03:00:00.000Z';
+  await conversation.refreshCatalog?.();
+  expect(
+    conversation
+      .getSnapshot()
+      .sessions.every((session) => !session.isDraft && Boolean(session.archivedAt)),
+  ).toBe(true);
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/missing-session']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // Scenario 1: Peer archived the only session while workspace remains -> Return to Chats creates a fresh editable draft.
+  await user.click(await screen.findByRole('link', { name: 'Return to Chats' }));
+  expect(await screen.findByRole('textbox', { name: 'Message' })).toBeVisible();
+  expect(screen.queryByText(/This session is no longer available/i)).not.toBeInTheDocument();
+
+  // Scenario 2: Peer removes the last workspace -> workspaces sync to empty and /chat shows Add workspace.
+  workspacesPayload = [];
+  await conversation.refreshCatalog?.();
+  expect(await screen.findByRole('button', { name: 'Add workspace' })).toBeVisible();
+  expect(screen.queryByText(/This session is no longer available/i)).not.toBeInTheDocument();
+});

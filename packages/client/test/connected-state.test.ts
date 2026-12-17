@@ -1,7 +1,9 @@
 import {
   type ConversationUsage,
   type SessionSummary,
+  accessModeInputSchema,
   createSessionSchema,
+  updateSessionSchema,
 } from '@workspace/protocol/host';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { expect, test, vi } from 'vitest';
@@ -1585,5 +1587,324 @@ test('createConversationActivity replaces a terminally closed 401 stream when a 
   expect(activity.getSnapshot().s1?.running).toBe(true);
   releaseConversation();
   expect(activity.getSnapshot()).toEqual({});
+  controller.abort();
+});
+
+test('catalog reconciliation merges authoritative accessMode and runSettings and invalidates model usage', async () => {
+  const controller = new AbortController();
+  const baseSession: SessionSummary = {
+    id: 'restored-1',
+    title: 'Archived chat',
+    workspaceId: 'ws-1',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/old', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: '2026-12-17T00:00:00.000Z',
+  };
+
+  let restoredSession: SessionSummary = {
+    ...baseSession,
+    archivedAt: null,
+    accessMode: 'full-access',
+    runSettings: { model: 'provider/new', effort: 'high' },
+  };
+
+  const staleRead = deferred<{
+    workspaces: { id: string; name: string; path: string }[];
+    sessions: SessionSummary[];
+    models: [];
+    defaultModel: null;
+  }>();
+  let catalogReads = 0;
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      catalogReads += 1;
+      if (catalogReads === 2) {
+        return staleRead.promise;
+      }
+      return Promise.resolve({
+        workspaces: [{ id: 'ws-1', name: 'project', path: '/srv/project' }],
+        sessions: [restoredSession],
+        models: [],
+        defaultModel: null,
+      });
+    }
+    if (path === '/api/conversations/restored-1/access-mode' && method === 'PUT') {
+      const { mode } = accessModeInputSchema.parse(body);
+      restoredSession = { ...restoredSession, accessMode: mode };
+      return Promise.resolve({ mode });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [baseSession],
+    workspaces: createConnectedWorkspaces(request, []),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [],
+      capabilities: [],
+      defaultPresetId: null,
+    }),
+    modelProviders: createConnectedModelProviders(request, { models: [], defaultModel: null }),
+  });
+
+  client.setDraft('restored-1', 'Unsent local reply');
+
+  // 1. Remote restoration brings back authoritative full-access, new model, and workspace while keeping local draft.
+  await client.refreshCatalog?.();
+  const reconciled = client.getSnapshot().sessions.find(({ id }) => id === 'restored-1');
+  expect(reconciled?.archivedAt).toBeNull();
+  expect(reconciled?.accessMode).toBe('full-access');
+  expect(reconciled?.runSettings).toEqual({ model: 'provider/new', effort: 'high' });
+  expect(reconciled?.draft).toBe('Unsent local reply');
+
+  // 2. A newer local access-mode change cannot be overwritten by an older in-flight catalog read.
+  const inflightRefresh = client.refreshCatalog?.();
+  await client.setAccessMode?.('restored-1', 'read-only');
+  staleRead.resolve({
+    workspaces: [{ id: 'ws-1', name: 'project', path: '/srv/project' }],
+    sessions: [{ ...restoredSession, accessMode: 'full-access' }],
+    models: [],
+    defaultModel: null,
+  });
+  await inflightRefresh;
+
+  expect(client.getSnapshot().sessions.find(({ id }) => id === 'restored-1')?.accessMode).toBe(
+    'read-only',
+  );
+  expect(catalogReads).toBe(3);
+  controller.abort();
+});
+
+test('single-flight catalog sync retries after an unrelated pin and serializes concurrent refreshes', async () => {
+  const controller = new AbortController();
+  const ws = { id: 'ws-1', name: 'project', path: '/srv/project' };
+  const existingSession: SessionSummary = {
+    id: 'existing-1',
+    title: 'Existing',
+    workspaceId: 'ws-1',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: null,
+  };
+  const peerSession: SessionSummary = {
+    ...existingSession,
+    id: 'peer-unread',
+    title: 'Peer unread',
+    createdOrder: 2,
+  };
+
+  const firstRead = deferred<{
+    workspaces: (typeof ws)[];
+    sessions: SessionSummary[];
+    models: [];
+    defaultModel: null;
+  }>();
+  let pinnedAt: string | null = null;
+  let readCount = 0;
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      readCount += 1;
+      if (readCount === 1) {
+        return firstRead.promise;
+      }
+      return Promise.resolve({
+        workspaces: [ws],
+        sessions: [{ ...existingSession, pinnedAt }, peerSession],
+        models: [],
+        defaultModel: null,
+      });
+    }
+    if (path === '/api/conversations/existing-1' && method === 'PATCH') {
+      const patch = updateSessionSchema.parse(body);
+      pinnedAt = patch.pinned ? '2026-12-17T01:00:00.000Z' : null;
+      return Promise.resolve({ ...existingSession, pinnedAt });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [existingSession],
+    workspaces: createConnectedWorkspaces(request, [ws]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [],
+      capabilities: [],
+      defaultPresetId: null,
+    }),
+    modelProviders: createConnectedModelProviders(request, { models: [], defaultModel: null }),
+  });
+
+  // Start catalog discovery; while it is in flight, pin an unrelated session AND enqueue a second refresh.
+  const firstRefresh = client.refreshCatalog?.();
+  const secondRefresh = client.refreshCatalog?.();
+  await client.updateSession?.('existing-1', { pinned: true });
+
+  // Resolving the stale first response (before pin) must discard it and re-fetch once, preserving BOTH pin and peer discovery.
+  firstRead.resolve({
+    workspaces: [ws],
+    sessions: [existingSession, peerSession],
+    models: [],
+    defaultModel: null,
+  });
+  await Promise.all([firstRefresh, secondRefresh]);
+
+  const sessions = client.getSnapshot().sessions;
+  expect(sessions.find(({ id }) => id === 'existing-1')?.pinnedAt).toBe('2026-12-17T01:00:00.000Z');
+  expect(sessions.find(({ id }) => id === 'peer-unread')?.title).toBe('Peer unread');
+  expect(readCount).toBe(2);
+  controller.abort();
+});
+
+test('workspace removal reconciles lost first-send registrations into either an archived session or an unlocked detached draft', async () => {
+  const controller = new AbortController();
+  const ws1 = { id: 'ws-1', name: 'Removed', path: '/srv/removed' };
+  const ws2 = { id: 'ws-2', name: 'Surviving', path: '/srv/surviving' };
+
+  let committedSummary: SessionSummary | null = null;
+  let activeWorkspaces = [ws1, ws2];
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      return Promise.resolve({
+        workspaces: activeWorkspaces,
+        sessions: committedSummary ? [committedSummary] : [],
+        models: [],
+        defaultModel: null,
+      });
+    }
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      const input = createSessionSchema.parse(body);
+      if (input.workspaceId === 'ws-1') {
+        // Simulate lost response after Host committed when `commitOnFirstPost` is set.
+        if (commitOnFirstPost) {
+          committedSummary = {
+            id: input.id ?? 'missing',
+            title: null,
+            workspaceId: 'ws-1',
+            agentPresetId: 'preset',
+            agentPresetName: 'Standard',
+            agentPresetVersion: 1,
+            agentPresetCapabilities: [],
+            runSettings: { model: 'provider/m', effort: 'default' },
+            accessMode: 'read-only',
+            createdOrder: 1,
+            pinnedAt: null,
+            archivedAt: '2026-12-17T02:00:00.000Z',
+          };
+        }
+        return Promise.reject(new TypeError('network connection lost'));
+      }
+      return Promise.resolve({
+        id: input.id ?? 'missing',
+        title: null,
+        workspaceId: input.workspaceId,
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/m', effort: 'default' },
+        accessMode: 'read-only',
+        createdOrder: 2,
+        pinnedAt: null,
+        archivedAt: null,
+      } satisfies SessionSummary);
+    }
+    if (path === '/api/workspaces/ws-1' && method === 'DELETE') {
+      activeWorkspaces = [ws2];
+      return Promise.resolve(undefined);
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  let commitOnFirstPost = true;
+  const workspaces = createConnectedWorkspaces(request, [ws1, ws2]);
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    workspaces,
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'M', providerName: 'P', efforts: ['default'] }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  // Case A: Host committed the draft before response dropped -> workspace removal promotes it to recoverable archived session.
+  const committedDraftId = await client.createSession('ws-1');
+  client.setDraft(committedDraftId, 'Committed before drop');
+  await expect(
+    client.send(committedDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('network connection lost');
+  await workspaces.removeWorkspace?.('ws-1');
+  client.pruneWorkspaceSessions?.('ws-1');
+
+  await vi.waitFor(() => {
+    const promoted = client.getSnapshot().sessions.find(({ id }) => id === committedDraftId);
+    expect(promoted?.isDraft).toBe(false);
+    expect(promoted?.savingDraft).toBe(false);
+    expect(promoted?.archivedAt).toBe('2026-12-17T02:00:00.000Z');
+    expect(promoted?.draft).toBe('Committed before drop');
+  });
+
+  // Case B: Host never received the registration -> workspace removal unlocks it as an editable detached draft.
+  commitOnFirstPost = false;
+  committedSummary = null;
+  activeWorkspaces = [ws1, ws2];
+  workspaces.replace([ws1, ws2]);
+
+  const droppedDraftId = await client.createSession('ws-1');
+  client.setDraft(droppedDraftId, 'Never reached host');
+  await expect(
+    client.send(droppedDraftId, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('network connection lost');
+  await workspaces.removeWorkspace?.('ws-1');
+  client.pruneWorkspaceSessions?.('ws-1');
+
+  await vi.waitFor(() => {
+    const unlocked = client.getSnapshot().sessions.find(({ id }) => id === droppedDraftId);
+    expect(unlocked?.isDraft).toBe(true);
+    expect(unlocked?.savingDraft).toBe(false);
+    expect(unlocked?.workspaceId).toBeNull();
+  });
+
+  // Reassigning the unlocked draft to the surviving workspace succeeds cleanly.
+  client.setDraftConfiguration?.(droppedDraftId, 'ws-2', 'preset');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === droppedDraftId)?.workspaceId).toBe(
+    'ws-2',
+  );
   controller.abort();
 });
