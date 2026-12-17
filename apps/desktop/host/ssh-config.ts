@@ -142,20 +142,15 @@ async function parseConfigFile(
     let currentBlock: ConfigBlock | undefined;
 
     for (const rawLine of text.split(/\r?\n/)) {
-      const line = stripComment(rawLine).trim();
-      if (!line) {
+      const directive = parseDirective(rawLine);
+      if (!directive) {
         continue;
       }
-      const match = /^([^\s=]+)(?:\s*=\s*|\s+)(.+)$/.exec(line);
-      if (!match) {
-        continue;
-      }
-      const keyword = match[1].toLowerCase();
-      const value = match[2].trim();
+      const { keyword, tokens } = directive;
 
       if (keyword === 'include') {
         if (depth < maxIncludeDepth && activeConditions !== undefined) {
-          const included = await resolveIncludePatterns(value, state.homeDir, state.sshDir);
+          const included = await resolveIncludePatterns(tokens, state.homeDir, state.sshDir);
           for (const targetFile of included) {
             if (state.filesRead >= maxIncludeFiles) {
               break;
@@ -169,7 +164,6 @@ async function parseConfigFile(
       }
 
       if (keyword === 'match') {
-        const tokens = splitTokens(value);
         activeConditions =
           tokens.length === 1 && tokens[0].toLowerCase() === 'all'
             ? enclosingConditions
@@ -179,11 +173,10 @@ async function parseConfigFile(
       }
 
       if (keyword === 'host') {
-        const patterns = splitTokens(value);
-        const condition = compileCondition(patterns);
+        const condition = compileCondition(tokens);
         activeConditions = [...enclosingConditions, condition];
         currentBlock = undefined;
-        for (const pattern of patterns) {
+        for (const pattern of tokens) {
           if (/[*?!]/.test(pattern)) {
             continue;
           }
@@ -199,15 +192,15 @@ async function parseConfigFile(
         continue;
       }
 
-      const unquoted = unquote(value);
+      const value = tokens.join(' ');
       if (keyword === 'hostname') {
         currentBlock ??= registerBlock(state, activeConditions);
-        currentBlock.hostname ??= unquoted;
+        currentBlock.hostname ??= value;
       } else if (keyword === 'user') {
         currentBlock ??= registerBlock(state, activeConditions);
-        currentBlock.user ??= unquoted;
+        currentBlock.user ??= value;
       } else if (keyword === 'port') {
-        const port = Number(unquoted);
+        const port = Number(value);
         if (Number.isInteger(port) && port >= 1 && port <= 65535) {
           currentBlock ??= registerBlock(state, activeConditions);
           currentBlock.port ??= port;
@@ -279,43 +272,64 @@ function matchesAllConditions(alias: string, conditions: readonly CompiledCondit
   return true;
 }
 
-function stripComment(line: string) {
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-    } else if (ch === '#' && !inQuotes) {
-      return line.slice(0, i);
-    }
+function parseDirective(rawLine: string): { keyword: string; tokens: string[] } | undefined {
+  const trimmed = rawLine.trimStart();
+  if (!trimmed || trimmed.startsWith('#')) {
+    return undefined;
   }
-  return line;
+  const match = /^([^\s=]+)(?:\s*=\s*|\s+)(.*)$/.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const tokens = tokenizeValues(match[2]);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+  return { keyword: match[1].toLowerCase(), tokens };
 }
 
-function splitTokens(value: string) {
+function tokenizeValues(input: string): string[] {
   const tokens: string[] = [];
-  const regex = /"([^"]*)"|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(value)) !== null) {
-    const token = (match[1] || match[2] || '').trim();
-    if (token) {
-      tokens.push(token);
+  let current = '';
+  let inToken = false;
+  let inQuotes = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        inQuotes = false;
+      } else {
+        current += ch;
+      }
+      continue;
     }
+    if (ch === '"') {
+      inQuotes = true;
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+    } else if (ch === '#' && !inToken) {
+      // Only treat '#' as an inline comment at a token boundary (after whitespace).
+      break;
+    } else {
+      current += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) {
+    tokens.push(current);
   }
   return tokens;
 }
 
-function unquote(value: string) {
-  const trimmed = value.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-async function resolveIncludePatterns(value: string, homeDir: string, sshDir: string) {
+async function resolveIncludePatterns(tokens: readonly string[], homeDir: string, sshDir: string) {
   const results: string[] = [];
-  for (const token of splitTokens(value)) {
+  for (const token of tokens) {
     const expanded = expandPath(token, homeDir, sshDir);
     if (!/[*?]/.test(expanded)) {
       results.push(expanded);

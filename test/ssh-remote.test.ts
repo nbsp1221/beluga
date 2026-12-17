@@ -370,3 +370,33 @@ Host staging
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('discoverSshHosts supports Include paths containing hashes and adjacent quoted segments', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-include-tokens-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(
+      join(sshDir, 'work#1.conf'),
+      'Host office\n  HostName office.example.com\n',
+      'utf8',
+    );
+    await writeFile(join(sshDir, 'my work.conf'), 'Host lab\n  HostName lab.example.com\n', 'utf8');
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Include work#1.conf # trailing comment after whitespace
+Include "my work".conf
+`,
+      'utf8',
+    );
+
+    const { hosts } = await discoverSshHosts({ homeDir: root });
+    expect(hosts).toEqual([
+      { alias: 'office', hostname: 'office.example.com' },
+      { alias: 'lab', hostname: 'lab.example.com' },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

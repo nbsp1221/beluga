@@ -97,6 +97,7 @@ export function createConnectedTrajectory(
           if (!stopped() && samePage(current)) {
             update({
               ...current,
+              phase: 'live',
               before: page.before,
               requests: [...page.requests, ...current.requests],
             });
@@ -123,7 +124,7 @@ export function createConnectedTrajectory(
         retry: false,
         refetchOnWindowFocus: false,
         refetchIntervalInBackground: false,
-        notifyOnChangeProps: ['data', 'status', 'error'],
+        notifyOnChangeProps: ['data', 'status', 'error', 'fetchStatus'],
         refetchInterval: (q) =>
           q.state.data?.requests.some(({ request }) => request.status === 'in-progress')
             ? 750
@@ -147,19 +148,26 @@ export function createConnectedTrajectory(
       });
 
       const unsubscribe = observer.subscribe((result) => {
-        if (stopped()) {
+        if (stopped() || result.fetchStatus === 'fetching') {
           return;
         }
+        const current = snapshot();
         if (result.status === 'error') {
-          update({ ...snapshot(), phase: hasLoaded ? 'reconnecting' : 'unavailable' });
+          const nextPhase = hasLoaded ? 'reconnecting' : 'unavailable';
+          if (current.phase !== nextPhase) {
+            update({ ...current, phase: nextPhase });
+          }
           return;
         }
         if (result.status !== 'success') {
           return;
         }
         const page = result.data;
-        const current = snapshot();
-        if (current.phase === 'live' && page === lastPublishedPage) {
+        if (
+          current.phase === 'live' &&
+          Boolean(current.loadingEarlier) === loadingEarlier &&
+          page === lastPublishedPage
+        ) {
           return;
         }
         hasLoaded = true;
@@ -182,11 +190,19 @@ export function createConnectedTrajectory(
       });
 
       return () => {
+        const ownsSession = earlier.get(id) === loadEarlier;
+        const wasLoadingEarlier = loadingEarlier;
         unsubscribe();
         observer.destroy();
         controller.abort();
-        if (earlier.get(id) === loadEarlier) {
+        if (ownsSession) {
           earlier.delete(id);
+          if (wasLoadingEarlier) {
+            const current = snapshot();
+            if (current.loadingEarlier) {
+              update({ ...current, loadingEarlier: false });
+            }
+          }
         }
       };
     },

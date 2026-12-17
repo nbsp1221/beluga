@@ -2227,3 +2227,132 @@ test('conversation usage observer publishes a single session snapshot across an 
   await Promise.resolve();
   expect(sessionSnapshots).toHaveLength(countAfterFirst);
 });
+
+test('trajectory observer recovers after clearing a cached search, cancelling loadEarlier, and retrying failed pagination', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  const basePage = {
+    before: 2,
+    requests: [
+      {
+        turn: 2,
+        precedingModelRequests: 1,
+        request: {
+          id: 'sub-2',
+          status: 'completed',
+          records: [{ id: 'u-2', kind: 'user', text: 'Latest turn' }],
+        },
+      },
+    ],
+  };
+  const filteredPage = { before: null, requests: [] };
+  const earlierPage = {
+    before: null,
+    requests: [
+      {
+        turn: 1,
+        precedingModelRequests: 0,
+        request: {
+          id: 'sub-1',
+          status: 'completed',
+          records: [{ id: 'u-1', kind: 'user', text: 'Earlier turn' }],
+        },
+      },
+    ],
+  };
+
+  let earlierMode: 'hang' | 'fail' | 'succeed' = 'hang';
+  let latestCalls = 0;
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    const q = url.searchParams.get('q') ?? '';
+    const before = url.searchParams.get('before');
+    if (before === '2') {
+      if (earlierMode === 'hang') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (earlierMode === 'fail') {
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return Promise.resolve(Response.json(earlierPage));
+    }
+    if (q === 'needle') {
+      return Promise.resolve(Response.json(filteredPage));
+    }
+    latestCalls += 1;
+    if (init?.headers && new Headers(init.headers).get('If-None-Match') === '"v1"') {
+      return Promise.resolve(new Response(null, { status: 304 }));
+    }
+    return Promise.resolve(Response.json(basePage, { headers: { ETag: '"v1"' } }));
+  });
+
+  const trajectory = createConnectedTrajectory(controller.signal, fetchHost, queryClient);
+
+  // 1. Load unfiltered history, search, then clear search back to the cached query.
+  let stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests).toHaveLength(1);
+
+  stop();
+  stop = trajectory.observe('s-1', 'needle');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests).toHaveLength(0);
+
+  stop();
+  stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests.map((r) => r.request.id)).toEqual(['sub-2']);
+
+  // 2. Cancel an in-flight loadEarlier and reopen the unchanged history -> loadingEarlier clears.
+  trajectory.loadEarlier('s-1');
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(true);
+  stop();
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(false);
+
+  const callsBeforeReopen = latestCalls;
+  stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(latestCalls).toBeGreaterThan(callsBeforeReopen));
+  await vi.waitFor(() => expect(queryClient.isFetching()).toBe(0));
+  expect(trajectory.getSnapshot('s-1')?.phase).toBe('live');
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(false);
+
+  // 3. Failed loadEarlier sets reconnecting; unchanged 304 latest poll and retry both restore live.
+  earlierMode = 'fail';
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  const callsBeforePoll = latestCalls;
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(latestCalls).toBeGreaterThan(callsBeforePoll));
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+
+  // Fail once more, then retry successfully -> immediately live with both pages.
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  earlierMode = 'succeed';
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => {
+    const snap = trajectory.getSnapshot('s-1');
+    expect(snap?.phase).toBe('live');
+    expect(snap?.requests.map((r) => r.request.id)).toEqual(['sub-1', 'sub-2']);
+  });
+
+  stop();
+});

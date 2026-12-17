@@ -1,4 +1,3 @@
-import type { VirtualItem } from '@tanstack/react-virtual';
 import type { TrajectoryRecord, TrajectoryRequest } from '@workspace/protocol/host';
 import { Button } from '@workspace/ui/components/button';
 import {
@@ -26,7 +25,6 @@ import {
   type ComponentProps,
   type Ref,
   type RefObject,
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -50,15 +48,12 @@ import {
 import { trajectoryRoles } from './roles.js';
 import { type TimeRange, type TimelineSpan, timelineSpans } from './timeline-spans.js';
 import { TrajectoryTimeline } from './timeline.js';
-import { useLedgerVirtualizer } from './use-ledger-virtualizer.js';
+import { useTrajectoryLedgerController } from './use-ledger-virtualizer.js';
 
 const empty: TrajectorySnapshot['requests'] = [];
 const durationStorageKey = 'beluga.trajectory.duration';
 const defaultInspectorWidth = '38%';
 const inspectorWidthStepPx = 24;
-const compactViewportQuery = '(max-width: 767.98px)';
-const desktopRowEstimatePx = 32.5;
-const compactRowEstimatePx = 52.5;
 const rowControlHover = 'hover:bg-transparent dark:hover:bg-transparent';
 // Paint the translucent border over the base surface, outside the row's hover color.
 const turnDivider =
@@ -133,11 +128,13 @@ export function TrajectoryView({
   }>();
   const [tab, setTab] = useState('Summary');
   const { surface, narrow } = useTrajectoryWidth();
-  const viewportRef = useRef<HTMLDivElement>(null);
   const inspectorHeadingRef = useRef<HTMLSpanElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const lastTriggerRef = useRef<HTMLElement | null>(null);
   const pendingRevealRef = useRef<string | null>(null);
+  const ledgerActionsRef = useRef<{ pauseFollow: () => void; scrollToTop: () => void } | null>(
+    null,
+  );
   const panelRef = useRef<InspectorPanelHandle>(null);
 
   const visible = useMemo(() => requests.map(({ request }) => request), [requests]);
@@ -185,14 +182,6 @@ export function TrajectoryView({
       }),
     [requests, term, foldedTurns, foldedCalls, matches],
   );
-  const ledger = useTrajectoryLedgerController({
-    rows: ledgerRows,
-    hasEarlier,
-    term,
-    selected,
-    viewportRef,
-    pendingRevealRef,
-  });
 
   useLayoutEffect(() => {
     if (inspectorOpen) {
@@ -209,7 +198,7 @@ export function TrajectoryView({
       lastTriggerRef.current = trigger;
     }
     if (record && reveal && !isSummaryRequest(record)) {
-      ledger.pauseFollow();
+      ledgerActionsRef.current?.pauseFollow();
       pendingRevealRef.current = recordKey(request, record);
       setFoldedTurns((current) => new Set([...current].filter((id) => id !== request.id)));
       if (record.kind === 'tool') {
@@ -303,9 +292,9 @@ export function TrajectoryView({
           toggleCalls: () => setFoldedCalls(new Set(allCallsFolded ? [] : visibleCallGroups)),
           onSearch: (value) => {
             pendingRevealRef.current = null;
-            ledger.pauseFollow();
+            ledgerActionsRef.current?.pauseFollow();
             if (value.trim()) {
-              ledger.scrollToTop();
+              ledgerActionsRef.current?.scrollToTop();
             }
             onSearch(value);
           },
@@ -333,44 +322,31 @@ export function TrajectoryView({
       <div className="relative min-h-0 flex-1">
         <ResizablePanelGroup orientation="horizontal">
           <ResizablePanel id="trajectory-ledger" minSize={narrow ? 0 : '280px'}>
-            <div
-              ref={viewportRef}
+            <TrajectoryLedger
+              phase={phase}
+              loading={phase === 'loading' && requests.length === 0}
+              rows={ledgerRows}
               inert={narrow && inspectorOpen}
-              aria-label="Trajectory records"
-              className="[container-type:inline-size] h-full overflow-auto overscroll-contain pb-[var(--conversation-composer-clearance,0px)]"
-              onClick={(event) => {
-                if (event.target === event.currentTarget) {
-                  close(false);
-                  setRange(undefined);
-                }
+              term={term}
+              selected={selected}
+              pendingRevealRef={pendingRevealRef}
+              actionsRef={ledgerActionsRef}
+              hasEarlier={hasEarlier}
+              loadingEarlier={Boolean(snapshot?.loadingEarlier)}
+              selectedKey={selectedKey}
+              modelRequestSelected={selected?.modelRequest}
+              selectedTurnId={selectedRecord ? undefined : selectedRequest?.id}
+              range={range}
+              spans={spanByKey}
+              select={select}
+              onBackgroundClick={() => {
+                close(false);
+                setRange(undefined);
               }}
-              onScroll={ledger.onScroll}
-            >
-              <TrajectoryLedger
-                phase={phase}
-                loading={phase === 'loading' && requests.length === 0}
-                rows={ledgerRows}
-                virtualItems={ledger.virtualItems}
-                totalSize={ledger.totalSize}
-                scrollMargin={ledger.scrollMargin}
-                measureElement={ledger.measureElement}
-                hasEarlier={hasEarlier}
-                earlierRowRef={ledger.measureEarlierRow}
-                loadingEarlier={Boolean(snapshot?.loadingEarlier)}
-                selectedKey={selectedKey}
-                modelRequestSelected={selected?.modelRequest}
-                selectedTurnId={selectedRecord ? undefined : selectedRequest?.id}
-                range={range}
-                spans={spanByKey}
-                select={select}
-                toggleCalls={(id) => setFoldedCalls((current) => toggle(current, id))}
-                toggleTurn={(id) => setFoldedTurns((current) => toggle(current, id))}
-                onLoadEarlier={() => {
-                  ledger.pauseFollow();
-                  onLoadEarlier();
-                }}
-              />
-            </div>
+              toggleCalls={(id) => setFoldedCalls((current) => toggle(current, id))}
+              toggleTurn={(id) => setFoldedTurns((current) => toggle(current, id))}
+              onLoadEarlier={onLoadEarlier}
+            />
           </ResizablePanel>
           {!narrow && inspector && (
             <>
@@ -391,112 +367,6 @@ export function TrajectoryView({
       </div>
     </section>
   );
-}
-
-function useTrajectoryLedgerController({
-  rows,
-  hasEarlier,
-  term,
-  selected,
-  viewportRef,
-  pendingRevealRef,
-}: {
-  rows: readonly LedgerRow[];
-  hasEarlier: boolean;
-  term: string;
-  selected: unknown;
-  viewportRef: RefObject<HTMLDivElement | null>;
-  pendingRevealRef: RefObject<string | null>;
-}) {
-  const [followEnabled, setFollowEnabled] = useState(true);
-  const [earlierHeight, setEarlierHeight] = useState<number | null>(null);
-  const compactViewport = useCompactViewport();
-  const initialTailAppliedRef = useRef(false);
-
-  const rowEstimate = compactViewport ? compactRowEstimatePx : desktopRowEstimatePx;
-  const scrollMargin = hasEarlier ? (earlierHeight ?? rowEstimate) : 0;
-  const {
-    items: virtualItems,
-    totalSize,
-    measureElement,
-    scrollToIndex,
-    scrollToOffset,
-    scrollToEnd,
-    isAtEnd,
-  } = useLedgerVirtualizer({
-    rows,
-    rowHeight: rowEstimate,
-    scrollMargin,
-    anchorTo: term ? 'start' : 'end',
-    followOnAppend: !term && followEnabled,
-    viewportRef,
-  });
-
-  const measureEarlierRow = useCallback((node: HTMLTableRowElement | null) => {
-    const height = node?.getBoundingClientRect().height;
-    if (height && height > 0) {
-      setEarlierHeight((current) =>
-        current !== null && Math.abs(current - height) < 0.25 ? current : height,
-      );
-    }
-  }, []);
-
-  useLayoutEffect(() => {
-    if (initialTailAppliedRef.current || rows.length === 0) {
-      return;
-    }
-    initialTailAppliedRef.current = true;
-    if (!term && !pendingRevealRef.current && viewportRef.current?.clientHeight) {
-      scrollToEnd({ behavior: 'auto' });
-    }
-  }, [pendingRevealRef, rows.length, scrollToEnd, term, viewportRef]);
-
-  useLayoutEffect(() => {
-    const reveal = pendingRevealRef.current;
-    if (!reveal || !viewportRef.current?.clientHeight) {
-      return;
-    }
-    const targetIndex = rows.findIndex((row) => row.kind === 'record' && row.recordKey === reveal);
-    if (targetIndex >= 0) {
-      scrollToIndex(targetIndex, { align: 'auto', behavior: 'auto' });
-      pendingRevealRef.current = null;
-    }
-  }, [pendingRevealRef, rows, scrollToIndex, selected, viewportRef]);
-
-  return {
-    virtualItems,
-    totalSize,
-    scrollMargin,
-    measureElement,
-    measureEarlierRow,
-    pauseFollow: () => setFollowEnabled(false),
-    scrollToTop: () => scrollToOffset(0),
-    onScroll: () => {
-      if (!term && !followEnabled && isAtEnd(8)) {
-        setFollowEnabled(true);
-      }
-    },
-  };
-}
-
-function useCompactViewport() {
-  const [compact, setCompact] = useState(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia(compactViewportQuery).matches
-      : false,
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return;
-    }
-    const media = window.matchMedia(compactViewportQuery);
-
-    const update = () => setCompact(media.matches);
-
-    media.addEventListener('change', update);
-    return () => media.removeEventListener('change', update);
-  }, []);
-  return compact;
 }
 
 function useTrajectoryWidth() {
@@ -642,12 +512,12 @@ function TrajectoryLedger({
   phase,
   loading,
   rows,
-  virtualItems: rawVirtualItems,
-  totalSize,
-  scrollMargin,
-  measureElement,
+  inert,
+  term,
+  selected,
+  pendingRevealRef,
+  actionsRef,
   hasEarlier,
-  earlierRowRef,
   loadingEarlier,
   selectedKey,
   modelRequestSelected,
@@ -655,6 +525,7 @@ function TrajectoryLedger({
   range,
   spans,
   select,
+  onBackgroundClick,
   toggleCalls,
   toggleTurn,
   onLoadEarlier,
@@ -662,12 +533,12 @@ function TrajectoryLedger({
   phase?: TrajectorySnapshot['phase'];
   loading: boolean;
   rows: readonly LedgerRow[];
-  virtualItems: readonly VirtualItem[];
-  totalSize: number;
-  scrollMargin: number;
-  measureElement: (node: HTMLTableRowElement | null) => void;
+  inert: boolean;
+  term: string;
+  selected: unknown;
+  pendingRevealRef: RefObject<string | null>;
+  actionsRef: RefObject<{ pauseFollow: () => void; scrollToTop: () => void } | null>;
   hasEarlier: boolean;
-  earlierRowRef: Ref<HTMLTableRowElement>;
   loadingEarlier: boolean;
   selectedKey?: string;
   modelRequestSelected?: boolean;
@@ -675,10 +546,29 @@ function TrajectoryLedger({
   range?: TimeRange;
   spans: ReadonlyMap<string, TimelineSpan>;
   select: (selection: Selection, trigger?: HTMLElement, reveal?: boolean) => void;
+  onBackgroundClick: () => void;
   toggleCalls: (id: string) => void;
   toggleTurn: (id: string) => void;
   onLoadEarlier: () => void;
 }) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const {
+    virtualItems: rawVirtualItems,
+    totalSize,
+    scrollMargin,
+    measureElement,
+    measureEarlierRow,
+    pauseFollow,
+    onScroll,
+  } = useTrajectoryLedgerController({
+    rows,
+    hasEarlier,
+    term,
+    selected,
+    viewportRef,
+    pendingRevealRef,
+    actionsRef,
+  });
   const virtualItems = rawVirtualItems.filter((item) => item.index < rows.length);
   const paddingTop =
     virtualItems.length > 0 ? Math.max(0, virtualItems[0].start - scrollMargin) : 0;
@@ -688,7 +578,18 @@ function TrajectoryLedger({
       : 0;
 
   return (
-    <>
+    <div
+      ref={viewportRef}
+      inert={inert}
+      aria-label="Trajectory records"
+      className="[container-type:inline-size] h-full overflow-auto overscroll-contain pb-[var(--conversation-composer-clearance,0px)]"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onBackgroundClick();
+        }
+      }}
+      onScroll={onScroll}
+    >
       {loading && <TrajectoryLoading />}
       {phase === 'unavailable' && (
         <p role="status" className="px-2 py-1 text-xs text-muted-foreground">
@@ -704,13 +605,16 @@ function TrajectoryLedger({
         </colgroup>
         <TableBody>
           {hasEarlier && (
-            <TableRow ref={earlierRowRef}>
+            <TableRow ref={measureEarlierRow}>
               <TableCell colSpan={3} className="px-2 py-1">
                 <Button
                   variant="ghost"
                   size="xs"
                   className="touch-target"
-                  onClick={onLoadEarlier}
+                  onClick={() => {
+                    pauseFollow();
+                    onLoadEarlier();
+                  }}
                   disabled={loadingEarlier}
                 >
                   Load earlier records
@@ -780,7 +684,7 @@ function TrajectoryLedger({
           )}
         </TableBody>
       </Table>
-    </>
+    </div>
   );
 }
 
