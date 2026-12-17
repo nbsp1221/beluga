@@ -29,6 +29,7 @@
   "dependencies": {
     "@flue/sdk": "2.3.1",
     "@tanstack/query-core": "catalog:",
+    "@tanstack/react-virtual": "catalog:",
     "@workspace/protocol": "workspace:*",
     "@workspace/runtime": "workspace:*",
     "@workspace/ui": "workspace:*",

@@ -12,6 +12,9 @@ catalogs:
     '@tanstack/query-core':
       specifier: 5.108.7
       version: 5.108.7
+    '@tanstack/react-virtual':
+      specifier: 3.14.34
+      version: 3.14.34
     '@types/node':
       specifier: 24.19.2
       version: 24.19.2
@@ -356,6 +359,9 @@ importers:
       '@tanstack/query-core':
         specifier: 'catalog:'
         version: 5.108.7
+      '@tanstack/react-virtual':
+        specifier: 'catalog:'
+        version: 3.14.34(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@workspace/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -2924,6 +2930,15 @@ packages:
 
   '@tanstack/query-core@5.108.7':
     resolution: {integrity: sha512-xtKF9iDnfshAv9PCytGLAjt7CmZASPhDLa+7CacrrvvAo4ZEMyIlYxM0hcXHsWjoMzbLuPlqcgungQibpaDsyA==}
+
+  '@tanstack/react-virtual@3.14.34':
+    resolution: {integrity: sha512-RxK8QJ84ZEiJvsH0Mcxkd2QvTDKkUpVxzlYj3cLm9pzjnkdKx79467YytZcNzA7hns6mjMuSHKsoMweQ0SNusA==}
+    peerDependencies:
+      react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
+      react-dom: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
+
+  '@tanstack/virtual-core@3.20.0':
+    resolution: {integrity: sha512-rCoZM0eKlBOwhpZu9Ai/RRyGV4E8z4IrPRYB4wikodOAm70Ty322FEILocX/ZFC8x4AwUBbD7nC4DSDO0gZ93A==}
 
   '@tauri-apps/cli-darwin-arm64@2.12.4':
     resolution: {integrity: sha512-OxqKSckIkoJ6vX2AjifIJpTasFC0Hbdoo7gEiCmAjauABO3U8m2MRsLWe+QTiBwDx1mIrvgA+rvI7tvDnbnHVg==}
@@ -8779,6 +8794,14 @@ snapshots:
       vite: 8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
   '@tanstack/query-core@5.108.7': {}
+
+  '@tanstack/react-virtual@3.14.34(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    dependencies:
+      '@tanstack/virtual-core': 3.20.0
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+
+  '@tanstack/virtual-core@3.20.0': {}
 
   '@tauri-apps/cli-darwin-arm64@2.12.4':
     optional: true

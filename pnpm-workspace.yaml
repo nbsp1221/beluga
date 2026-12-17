@@ -8,6 +8,7 @@ catalogMode: manual
 catalog:
   '@tailwindcss/vite': 4.3.3
   '@tanstack/query-core': 5.108.7
+  '@tanstack/react-virtual': 3.14.34
   '@types/node': 24.19.2
   '@types/react': 19.3.0
   '@types/react-dom': 19.3.0
