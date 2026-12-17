@@ -190,6 +190,26 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
     };
   }
 
+  const readHostPreferences = (): {
+    defaultModel: string | null;
+    defaultAccessMode: AccessMode;
+  } => {
+    const row = readPreferences.get();
+    if (!row) {
+      return { defaultModel: null, defaultAccessMode: 'read-only' };
+    }
+
+    const value: unknown = JSON.parse(String(row.value));
+    const record = value && typeof value === 'object' ? value : {};
+    const defaultModel =
+      'defaultModel' in record ? defaultModelSchema.parse(record.defaultModel) : null;
+    const defaultAccessMode =
+      'defaultAccessMode' in record
+        ? accessModeSchema.parse(record.defaultAccessMode)
+        : 'read-only';
+    return { defaultModel, defaultAccessMode };
+  };
+
   return {
     presets,
     listActivity(runningIds: readonly string[], recentLimit: number) {
@@ -207,20 +227,22 @@ export function createWorkspaceCatalog(db: DatabaseSync) {
       acknowledgeCompletion.run(sessionId, submissionId);
     },
     defaultModel(): string | null {
-      const row = readPreferences.get();
-      if (!row) {
-        return null;
-      }
-
-      const value: unknown = JSON.parse(String(row.value));
-      const model =
-        value && typeof value === 'object' && 'defaultModel' in value
-          ? value.defaultModel
-          : undefined;
-      return defaultModelSchema.parse(model);
+      return readHostPreferences().defaultModel;
     },
     saveDefaultModel(defaultModel: string | null) {
-      writePreferences.run(JSON.stringify({ defaultModel }));
+      withTransaction(db, () => {
+        const current = readHostPreferences();
+        writePreferences.run(JSON.stringify({ ...current, defaultModel }));
+      });
+    },
+    defaultAccessMode(): AccessMode {
+      return readHostPreferences().defaultAccessMode;
+    },
+    saveDefaultAccessMode(defaultAccessMode: AccessMode) {
+      withTransaction(db, () => {
+        const current = readHostPreferences();
+        writePreferences.run(JSON.stringify({ ...current, defaultAccessMode }));
+      });
     },
     list: () => ({
       workspaces: selectWorkspaces.all().map((row) => workspaceSchema.parse(row)),

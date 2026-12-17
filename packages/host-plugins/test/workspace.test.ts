@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from 'vitest';
 import { createWorkspaceCatalog } from '../src/workspace/catalog.js';
+import { createWorkspaceFileSearch } from '../src/workspace/files.js';
 import { browseFolders, resolveFolder } from '../src/workspace/folders.js';
 
 const definition = {
@@ -155,4 +156,59 @@ test('registers canonical folders and rejects new sessions when a folder disappe
   } finally {
     db.close();
   }
+});
+
+test('persists defaultAccessMode independently of defaultModel', () => {
+  using db = new DatabaseSync(':memory:');
+  const catalog = createWorkspaceCatalog(db);
+
+  expect(catalog.defaultAccessMode()).toBe('read-only');
+  expect(catalog.defaultModel()).toBeNull();
+
+  catalog.saveDefaultModel('provider/model-a');
+  catalog.saveDefaultAccessMode('workspace-write');
+
+  const reopened = createWorkspaceCatalog(db);
+  expect(reopened.defaultModel()).toBe('provider/model-a');
+  expect(reopened.defaultAccessMode()).toBe('workspace-write');
+
+  reopened.saveDefaultModel(null);
+  expect(reopened.defaultModel()).toBeNull();
+  expect(reopened.defaultAccessMode()).toBe('workspace-write');
+});
+
+test('indexes workspace files and folders while honoring .gitignore and fuzzy matching', async ({
+  onTestFinished,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-files-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(join(root, 'src', 'components'), { recursive: true });
+  await mkdir(join(root, 'node_modules', 'pkg'), { recursive: true });
+  await mkdir(join(root, 'ignored-dir'), { recursive: true });
+  await writeFile(join(root, '.gitignore'), 'ignored-dir/\n*.log\n');
+  await writeFile(join(root, 'README.md'), '# Sample\n');
+  await writeFile(join(root, 'debug.log'), 'skip me\n');
+  await writeFile(join(root, 'ignored-dir', 'secret.txt'), 'skip me\n');
+  await writeFile(join(root, 'node_modules', 'pkg', 'index.js'), 'skip me\n');
+  await writeFile(join(root, 'src', 'app.ts'), 'export {};\n');
+  await writeFile(join(root, 'src', 'components', 'composer.tsx'), 'export {};\n');
+
+  const search = createWorkspaceFileSearch();
+  const initial = await search.search(root, '', 20);
+  const paths = initial.items.map((item) => item.path);
+
+  expect(paths).toContain('README.md');
+  expect(paths).toContain('src');
+  expect(paths).toContain('src/components/composer.tsx');
+  expect(paths).not.toContain('debug.log');
+  expect(paths).not.toContain('ignored-dir/secret.txt');
+  expect(paths).not.toContain('node_modules/pkg/index.js');
+
+  const matched = await search.search(root, 'composer', 10);
+  expect(matched.items[0]?.path).toBe('src/components/composer.tsx');
+  const dirMatched = await search.search(root, 'comp', 10);
+  expect(
+    dirMatched.items.some((item) => item.path === 'src/components' && item.kind === 'directory'),
+  ).toBe(true);
 });

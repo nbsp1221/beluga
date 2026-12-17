@@ -93,6 +93,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             ...catalog.list(),
             models: await providers.availableModels(),
             defaultModel: catalog.defaultModel(),
+            defaultAccessMode: catalog.defaultAccessMode(),
           }),
       );
 
@@ -107,14 +108,8 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           if (!input.success) {
             return c.json({ error: 'Invalid session configuration.' }, 400);
           }
-          const {
-            id,
-            workspaceId,
-            agentPresetId,
-            agentPresetVersion,
-            runSettings,
-            accessMode = 'read-only',
-          } = input.data;
+          const { id, workspaceId, agentPresetId, agentPresetVersion, runSettings, accessMode } =
+            input.data;
 
           const existing = id && catalog.findSession(id);
           const presetId =
@@ -183,10 +178,12 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           if (preset.capabilities.some((id) => !capabilitiesById.has(id))) {
             return c.json({ error: 'A capability used by this preset is unavailable.' }, 503);
           }
-          if (
-            accessMode !== 'read-only' &&
-            !availableAccessModes(capabilityMetadata, preset.capabilities).includes(accessMode)
-          ) {
+          const allowedModes = availableAccessModes(capabilityMetadata, preset.capabilities);
+          const preferredAccessMode = catalog.defaultAccessMode();
+          const resolvedAccessMode =
+            accessMode ??
+            (allowedModes.includes(preferredAccessMode) ? preferredAccessMode : 'read-only');
+          if (resolvedAccessMode !== 'read-only' && !allowedModes.includes(resolvedAccessMode)) {
             return c.json({ error: 'That access mode is unavailable for this preset.' }, 400);
           }
 
@@ -199,7 +196,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             preset,
             id ?? crypto.randomUUID(),
             selected,
-            accessMode,
+            resolvedAccessMode,
           );
           return sameSession(created)
             ? c.json(created, 201)
@@ -323,7 +320,9 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           match: (pathname) =>
             pathname === CONVERSATION_PATH ||
             pathname.startsWith(`${CONVERSATION_PATH}/`) ||
-            (pathname.startsWith(`${WORKSPACES_PATH}/`) && pathname !== WORKSPACE_FOLDERS_PATH),
+            (pathname.startsWith(`${WORKSPACES_PATH}/`) &&
+              pathname !== WORKSPACE_FOLDERS_PATH &&
+              !pathname.endsWith('/files')),
           fetch: app.fetch,
         }),
       );
@@ -361,6 +360,20 @@ function mountSessionSettingsRoutes(
         return c.json({ error: 'Unknown session.' }, 404);
       }
       return c.json(settings.data);
+    },
+  );
+
+  app.on(
+    productRoutes.setDefaultAccessMode.method,
+    productRoutes.setDefaultAccessMode.path,
+    bodyLimit({ maxSize: 2048 }),
+    async (c) => {
+      const input = accessModeInputSchema.safeParse(await c.req.json().catch(() => null));
+      if (!input.success) {
+        return c.json({ error: 'Invalid access mode.' }, 400);
+      }
+      catalog.saveDefaultAccessMode(input.data.mode);
+      return c.json({ mode: input.data.mode });
     },
   );
 
