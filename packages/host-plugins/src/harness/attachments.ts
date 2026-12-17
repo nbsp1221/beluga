@@ -9,39 +9,25 @@ import {
   type AttachmentMimeType,
   type AttachmentSummary,
 } from '@workspace/protocol/host';
+import { z } from 'zod';
 
 const MAX_BASE64_LENGTH = Math.ceil(ATTACHMENT_MAX_BYTES / 3) * 4;
 const MAX_FILENAME_LENGTH = 255;
 
-function isBase64Char(code: number): boolean {
-  return (
-    (code >= 0x41 && code <= 0x5a) || // A-Z
-    (code >= 0x61 && code <= 0x7a) || // a-z
-    (code >= 0x30 && code <= 0x39) || // 0-9
-    code === 0x2b || // +
-    code === 0x2f // /
-  );
-}
-
-function isValidBase64(value: string): boolean {
-  const len = value.length;
-  if (len === 0 || len % 4 !== 0) {
-    return false;
-  }
-  let end = len;
-  if (value.charCodeAt(end - 1) === 0x3d) {
-    end -= 1;
-    if (value.charCodeAt(end - 1) === 0x3d) {
-      end -= 1;
-    }
-  }
-  for (let i = 0; i < end; i += 1) {
-    if (!isBase64Char(value.charCodeAt(i))) {
-      return false;
-    }
-  }
-  return true;
-}
+const strictBase64Schema = z.base64();
+const rawAttachmentSchema = z.object({
+  type: z.unknown().optional(),
+  mimeType: z.unknown().optional(),
+  data: z.unknown().optional(),
+  filename: z.unknown().optional(),
+});
+const rawUserSubmissionSchema = z.object({
+  kind: z.literal('user'),
+  body: z.string(),
+  attachments: z.unknown().optional(),
+  uid: z.unknown().optional(),
+  idempotencyKey: z.unknown().optional(),
+});
 
 function isImageMimeType(value: string): value is AttachmentImageMimeType {
   return (ATTACHMENT_IMAGE_MIME_TYPES as readonly string[]).includes(value);
@@ -133,13 +119,12 @@ function validateAttachment(
 ):
   | { ok: true; attachment: DeliveredAttachment; summary: AttachmentSummary }
   | { ok: false; error: string } {
-  if (!raw || typeof raw !== 'object') {
+  const parsed = rawAttachmentSchema.safeParse(raw);
+  if (!parsed.success) {
     return { ok: false, error: 'Each attachment must be an object.' };
   }
-  const type = 'type' in raw ? raw.type : undefined;
-  const mimeType = 'mimeType' in raw ? raw.mimeType : undefined;
-  const data = 'data' in raw ? raw.data : undefined;
-  const filename = sanitizeFilename('filename' in raw ? raw.filename : undefined);
+  const { type, mimeType, data } = parsed.data;
+  const filename = sanitizeFilename(parsed.data.filename);
 
   if (type !== 'image' && type !== 'document') {
     return { ok: false, error: 'Unsupported attachment type. Only images and PDFs are supported.' };
@@ -176,7 +161,7 @@ function validateAttachment(
       error: `Attachment exceeds the ${Math.floor(ATTACHMENT_MAX_BYTES / (1024 * 1024))} MiB size limit.`,
     };
   }
-  if (!isValidBase64(data)) {
+  if (!strictBase64Schema.safeParse(data).success) {
     return { ok: false, error: 'Attachment data must be valid base64.' };
   }
 
@@ -211,23 +196,17 @@ function validateAttachment(
 }
 
 export async function parseUserSubmission(request: Request): Promise<ParseUserSubmissionResult> {
-  const value: unknown = await request
-    .clone()
-    .json()
-    .catch(() => null);
-
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    !('kind' in value) ||
-    value.kind !== 'user' ||
-    !('body' in value) ||
-    typeof value.body !== 'string'
-  ) {
+  const parsed = rawUserSubmissionSchema.safeParse(
+    await request
+      .clone()
+      .json()
+      .catch(() => null),
+  );
+  if (!parsed.success) {
     return { ok: false, error: 'Send a text message or attachment.' };
   }
 
-  const rawAttachments = 'attachments' in value ? value.attachments : undefined;
+  const { body, attachments: rawAttachments, uid, idempotencyKey } = parsed.data;
   const attachments: DeliveredAttachment[] = [];
   const attachmentSummaries: AttachmentSummary[] = [];
 
@@ -251,18 +230,18 @@ export async function parseUserSubmission(request: Request): Promise<ParseUserSu
     }
   }
 
-  if (!value.body.trim() && attachments.length === 0) {
+  if (!body.trim() && attachments.length === 0) {
     return { ok: false, error: 'Send a text message or attachment.' };
   }
 
   return {
     ok: true,
     message: {
-      body: value.body,
+      body,
       attachments,
       attachmentSummaries,
-      uid: 'uid' in value ? value.uid : undefined,
-      idempotencyKey: 'idempotencyKey' in value ? value.idempotencyKey : undefined,
+      uid,
+      idempotencyKey,
     },
   };
 }

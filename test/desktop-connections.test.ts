@@ -631,8 +631,15 @@ test('proxies session lifecycle PATCH and workspace DELETE routes to remote Host
 
 function parseNdjsonEvents(body: string): Array<{ type: string; bootstrapId?: string }> {
   return body
-    .trim()
-    .split('\n')
+    .split(/\r?\n\r?\n/)
+    .map((block) =>
+      block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n')
+        .trim(),
+    )
     .filter(Boolean)
     .map((line) => {
       const value: unknown = JSON.parse(line);

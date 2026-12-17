@@ -323,3 +323,87 @@ test('classifySshStderr maps common OpenSSH failure classes to actionable messag
     /Could not reach "devbox"/i,
   );
 });
+
+test('discoverSshHosts tolerates single-quoted Match exec criteria and treats ? as an exact single-char wildcard', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-match-glob-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(
+      join(sshDir, 'lab.conf'),
+      'Host unexpected\n  HostName 198.51.100.99\n',
+      'utf8',
+    );
+    await writeFile(join(sshDir, 'lab1.conf'), 'Host lab-one\n  HostName 198.51.100.11\n', 'utf8');
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Include lab?.conf
+
+Host build
+  HostName build.example.com
+
+Match host other exec 'which nc'
+  User ignored-match-user
+
+Host prod?
+  User prod-special
+
+Host prod prod1
+  HostName prod.example.com
+
+Host staging
+  HostName staging.example.com
+`,
+      'utf8',
+    );
+
+    const { hosts } = await discoverSshHosts({ homeDir: root });
+    expect(hosts).toEqual([
+      { alias: 'lab-one', hostname: '198.51.100.11' },
+      { alias: 'build', hostname: 'build.example.com' },
+      { alias: 'prod', hostname: 'prod.example.com' },
+      { alias: 'prod1', hostname: 'prod.example.com', user: 'prod-special' },
+      { alias: 'staging', hostname: 'staging.example.com' },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('discoverSshHosts supports Include paths containing hashes and adjacent quoted segments', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-ssh-include-tokens-'));
+  try {
+    const sshDir = join(root, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(
+      join(sshDir, 'work#1.conf'),
+      'Host office\n  HostName office.example.com\n',
+      'utf8',
+    );
+    await writeFile(join(sshDir, 'my work.conf'), 'Host lab\n  HostName lab.example.com\n', 'utf8');
+    await writeFile(
+      join(sshDir, 'stable.conf'),
+      'Host stable\n  HostName stable.example.com\n',
+      'utf8',
+    );
+    await writeFile(
+      join(sshDir, 'config'),
+      `
+Include work#1.conf # trailing comment after whitespace
+Include "my work".conf
+Include "missing\\"quote.conf" stable.conf
+`,
+      'utf8',
+    );
+
+    const { hosts } = await discoverSshHosts({ homeDir: root });
+    expect(hosts).toEqual([
+      { alias: 'office', hostname: 'office.example.com' },
+      { alias: 'lab', hostname: 'lab.example.com' },
+      { alias: 'stable', hostname: 'stable.example.com' },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -1,17 +1,15 @@
-export function createStore<T>(snapshot: T) {
-  const listeners = new Set<() => void>();
+import { createStore as createZustandStore } from 'zustand/vanilla';
+
+export function createStore<T>(initial: T) {
+  const store = createZustandStore<T>(() => initial);
 
   return {
-    getSnapshot: () => snapshot,
+    getSnapshot: () => store.getState(),
     subscribe(this: void, listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      return store.subscribe(() => listener());
     },
     publish(this: void, next: T) {
-      snapshot = next;
-      listeners.forEach((listener) => listener());
+      store.setState(next, true);
     },
   };
 }

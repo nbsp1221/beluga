@@ -23,7 +23,6 @@ import { readPreference, writePreference } from '@workspace/ui/lib/browser-stora
 import { ChevronDown, ChevronRight, Ellipsis, X } from 'lucide-react';
 import {
   type ComponentProps,
-  Fragment,
   type Ref,
   type RefObject,
   useEffect,
@@ -35,6 +34,7 @@ import {
 import type { TrajectoryClient, TrajectorySnapshot } from './contract.js';
 import { TrajectoryToolbar, trajectoryRowHeight } from './frame.js';
 import { TrajectoryInspector } from './inspector.js';
+import { type LedgerRow, buildLedgerRows, callGroup } from './ledger-rows.js';
 import { TrajectoryLoading } from './loading.js';
 import {
   isSummaryRequest,
@@ -48,12 +48,12 @@ import {
 import { trajectoryRoles } from './roles.js';
 import { type TimeRange, type TimelineSpan, timelineSpans } from './timeline-spans.js';
 import { TrajectoryTimeline } from './timeline.js';
+import { useTrajectoryLedgerController } from './use-ledger-virtualizer.js';
 
 const empty: TrajectorySnapshot['requests'] = [];
 const durationStorageKey = 'beluga.trajectory.duration';
 const defaultInspectorWidth = '38%';
 const inspectorWidthStepPx = 24;
-const noFolds: ReadonlySet<string> = new Set();
 const rowControlHover = 'hover:bg-transparent dark:hover:bg-transparent';
 // Paint the translucent border over the base surface, outside the row's hover color.
 const turnDivider =
@@ -64,13 +64,6 @@ type Selection = {
   record?: TrajectoryRecord;
   modelRequest?: boolean;
 };
-
-function callGroup(
-  request: TrajectoryRequest,
-  record: Extract<TrajectoryRecord, { kind: 'tool' }>,
-) {
-  return `${request.id}/${record.modelRequestId ?? 'tools'}`;
-}
 
 function matchingSpanKeys(spans: readonly TimelineSpan[], term: string) {
   if (!term) {
@@ -135,13 +128,13 @@ export function TrajectoryView({
   }>();
   const [tab, setTab] = useState('Summary');
   const { surface, narrow } = useTrajectoryWidth();
-  const viewportRef = useRef<HTMLDivElement>(null);
   const inspectorHeadingRef = useRef<HTMLSpanElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const lastTriggerRef = useRef<HTMLElement | null>(null);
   const pendingRevealRef = useRef<string | null>(null);
-  const followTailRef = useRef(true);
-  const prependHeightRef = useRef<number | null>(null);
+  const ledgerActionsRef = useRef<{ pauseFollow: () => void; scrollToTop: () => void } | null>(
+    null,
+  );
   const panelRef = useRef<InspectorPanelHandle>(null);
 
   const visible = useMemo(() => requests.map(({ request }) => request), [requests]);
@@ -177,38 +170,24 @@ export function TrajectoryView({
   const selectedModelNumber =
     selected?.modelRequest && selectedKey ? spanByKey.get(selectedKey)?.requestNumber : undefined;
   const inspectorOpen = Boolean(selectedRequest);
+  const hasEarlier = Boolean(snapshot?.before);
+  const ledgerRows = useMemo(
+    () =>
+      buildLedgerRows({
+        turns: requests,
+        term,
+        foldedTurns,
+        foldedCalls,
+        matches,
+      }),
+    [requests, term, foldedTurns, foldedCalls, matches],
+  );
 
   useLayoutEffect(() => {
     if (inspectorOpen) {
       inspectorHeadingRef.current?.focus({ preventScroll: true });
     }
   }, [inspectorOpen, narrow]);
-  useLayoutEffect(() => {
-    const element = viewportRef.current;
-    if (!element?.clientHeight) {
-      return;
-    }
-
-    // Reveal an explicit selection before applying automatic scroll rules.
-    const reveal = pendingRevealRef.current;
-    if (reveal) {
-      const target = Array.from(element.querySelectorAll<HTMLElement>('[data-record-key]')).find(
-        (node) => node.dataset.recordKey === reveal,
-      );
-      if (target) {
-        target.scrollIntoView({ block: 'nearest' });
-        pendingRevealRef.current = null;
-        return;
-      }
-    }
-
-    if (prependHeightRef.current !== null) {
-      element.scrollTop += element.scrollHeight - prependHeightRef.current;
-      prependHeightRef.current = null;
-    } else if (followTailRef.current && !term) {
-      element.scrollTop = element.scrollHeight;
-    }
-  }, [visible, term, selected, foldedCalls, foldedTurns, narrow]);
 
   function select(
     { request, record, modelRequest }: Selection,
@@ -219,7 +198,7 @@ export function TrajectoryView({
       lastTriggerRef.current = trigger;
     }
     if (record && reveal && !isSummaryRequest(record)) {
-      followTailRef.current = false;
+      ledgerActionsRef.current?.pauseFollow();
       pendingRevealRef.current = recordKey(request, record);
       setFoldedTurns((current) => new Set([...current].filter((id) => id !== request.id)));
       if (record.kind === 'tool') {
@@ -313,9 +292,9 @@ export function TrajectoryView({
           toggleCalls: () => setFoldedCalls(new Set(allCallsFolded ? [] : visibleCallGroups)),
           onSearch: (value) => {
             pendingRevealRef.current = null;
-            followTailRef.current = false;
-            if (viewportRef.current && value.trim()) {
-              viewportRef.current.scrollTop = 0;
+            ledgerActionsRef.current?.pauseFollow();
+            if (value.trim()) {
+              ledgerActionsRef.current?.scrollToTop();
             }
             onSearch(value);
           },
@@ -343,49 +322,31 @@ export function TrajectoryView({
       <div className="relative min-h-0 flex-1">
         <ResizablePanelGroup orientation="horizontal">
           <ResizablePanel id="trajectory-ledger" minSize={narrow ? 0 : '280px'}>
-            <div
-              ref={viewportRef}
+            <TrajectoryLedger
+              phase={phase}
+              loading={phase === 'loading' && requests.length === 0}
+              rows={ledgerRows}
               inert={narrow && inspectorOpen}
-              aria-label="Trajectory records"
-              className="[container-type:inline-size] h-full overflow-auto overscroll-contain pb-[var(--conversation-composer-clearance,0px)]"
-              onClick={(event) => {
-                if (event.target === event.currentTarget) {
-                  close(false);
-                  setRange(undefined);
-                }
+              term={term}
+              selected={selected}
+              pendingRevealRef={pendingRevealRef}
+              actionsRef={ledgerActionsRef}
+              hasEarlier={hasEarlier}
+              loadingEarlier={Boolean(snapshot?.loadingEarlier)}
+              selectedKey={selectedKey}
+              modelRequestSelected={selected?.modelRequest}
+              selectedTurnId={selectedRecord ? undefined : selectedRequest?.id}
+              range={range}
+              spans={spanByKey}
+              select={select}
+              onBackgroundClick={() => {
+                close(false);
+                setRange(undefined);
               }}
-              onScroll={(event) => {
-                const list = event.currentTarget;
-                followTailRef.current =
-                  !term && list.scrollHeight - list.clientHeight - list.scrollTop <= 8;
-              }}
-            >
-              <TrajectoryLedger
-                phase={phase}
-                loading={phase === 'loading' && requests.length === 0}
-                turns={requests}
-                hasEarlier={Boolean(snapshot?.before)}
-                loadingEarlier={Boolean(snapshot?.loadingEarlier)}
-                term={term}
-                visible={visible}
-                foldedTurns={foldedTurns}
-                foldedCalls={foldedCalls}
-                matches={matches}
-                selectedKey={selectedKey}
-                modelRequestSelected={selected?.modelRequest}
-                selectedTurnId={selectedRecord ? undefined : selectedRequest?.id}
-                range={range}
-                spans={spanByKey}
-                select={select}
-                toggleCalls={(id) => setFoldedCalls((current) => toggle(current, id))}
-                toggleTurn={(id) => setFoldedTurns((current) => toggle(current, id))}
-                onLoadEarlier={() => {
-                  prependHeightRef.current = viewportRef.current?.scrollHeight ?? null;
-                  followTailRef.current = false;
-                  onLoadEarlier();
-                }}
-              />
-            </div>
+              toggleCalls={(id) => setFoldedCalls((current) => toggle(current, id))}
+              toggleTurn={(id) => setFoldedTurns((current) => toggle(current, id))}
+              onLoadEarlier={onLoadEarlier}
+            />
           </ResizablePanel>
           {!narrow && inspector && (
             <>
@@ -550,46 +511,85 @@ function TrajectoryDetails({
 function TrajectoryLedger({
   phase,
   loading,
-  turns,
+  rows,
+  inert,
+  term,
+  selected,
+  pendingRevealRef,
+  actionsRef,
   hasEarlier,
   loadingEarlier,
-  term,
-  visible,
-  foldedTurns,
-  foldedCalls,
-  matches,
   selectedKey,
   modelRequestSelected,
   selectedTurnId,
   range,
   spans,
   select,
+  onBackgroundClick,
   toggleCalls,
   toggleTurn,
   onLoadEarlier,
 }: {
   phase?: TrajectorySnapshot['phase'];
   loading: boolean;
-  turns: TrajectorySnapshot['requests'];
+  rows: readonly LedgerRow[];
+  inert: boolean;
+  term: string;
+  selected: unknown;
+  pendingRevealRef: RefObject<string | null>;
+  actionsRef: RefObject<{ pauseFollow: () => void; scrollToTop: () => void } | null>;
   hasEarlier: boolean;
   loadingEarlier: boolean;
-  term: string;
-  visible: readonly TrajectoryRequest[];
-  foldedTurns: ReadonlySet<string>;
-  foldedCalls: ReadonlySet<string>;
-  matches?: ReadonlySet<string>;
   selectedKey?: string;
   modelRequestSelected?: boolean;
   selectedTurnId?: string;
   range?: TimeRange;
   spans: ReadonlyMap<string, TimelineSpan>;
   select: (selection: Selection, trigger?: HTMLElement, reveal?: boolean) => void;
+  onBackgroundClick: () => void;
   toggleCalls: (id: string) => void;
   toggleTurn: (id: string) => void;
   onLoadEarlier: () => void;
 }) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const {
+    virtualItems: rawVirtualItems,
+    totalSize,
+    scrollMargin,
+    measureElement,
+    measureEarlierRow,
+    pauseFollow,
+    onScroll,
+  } = useTrajectoryLedgerController({
+    rows,
+    hasEarlier,
+    term,
+    selected,
+    viewportRef,
+    pendingRevealRef,
+    actionsRef,
+  });
+  const virtualItems = rawVirtualItems.filter((item) => item.index < rows.length);
+  const paddingTop =
+    virtualItems.length > 0 ? Math.max(0, virtualItems[0].start - scrollMargin) : 0;
+  const paddingBottom =
+    virtualItems.length > 0
+      ? Math.max(0, totalSize - (virtualItems[virtualItems.length - 1].end - scrollMargin))
+      : 0;
+
   return (
-    <>
+    <div
+      ref={viewportRef}
+      inert={inert}
+      aria-label="Trajectory records"
+      className="[container-type:inline-size] h-full overflow-auto overscroll-contain pb-[var(--conversation-composer-clearance,0px)]"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onBackgroundClick();
+        }
+      }}
+      onScroll={onScroll}
+    >
       {loading && <TrajectoryLoading />}
       {phase === 'unavailable' && (
         <p role="status" className="px-2 py-1 text-xs text-muted-foreground">
@@ -605,13 +605,16 @@ function TrajectoryLedger({
         </colgroup>
         <TableBody>
           {hasEarlier && (
-            <TableRow>
+            <TableRow ref={measureEarlierRow}>
               <TableCell colSpan={3} className="px-2 py-1">
                 <Button
                   variant="ghost"
                   size="xs"
                   className="touch-target"
-                  onClick={onLoadEarlier}
+                  onClick={() => {
+                    pauseFollow();
+                    onLoadEarlier();
+                  }}
                   disabled={loadingEarlier}
                 >
                   Load earlier records
@@ -619,53 +622,76 @@ function TrajectoryLedger({
               </TableCell>
             </TableRow>
           )}
-          {visible.map((request, index) => {
-            const folded = foldedTurns.has(request.id) && !term;
-            const source = request.records.filter(
-              (record) =>
-                !isSummaryRequest(record) && (!matches || matches.has(recordKey(request, record))),
-            );
-            if (matches && !source.length) {
-              return null;
+          {paddingTop > 0 && (
+            <tr aria-hidden="true" style={{ height: `${paddingTop}px` }}>
+              <td colSpan={3} className="border-0 p-0" />
+            </tr>
+          )}
+          {virtualItems.map((virtualRow) => {
+            const item = rows[virtualRow.index];
+            if (item.kind === 'collapsed-calls') {
+              const label = `${item.count} ${item.allowSingular && item.count === 1 ? 'tool call' : 'tool calls'}`;
+              return (
+                <CollapsedRows
+                  key={item.key}
+                  index={virtualRow.index}
+                  measureRef={measureElement}
+                  label={label}
+                  onExpand={() => toggleCalls(item.groupKey)}
+                />
+              );
             }
-            const initialPrompt = source[0]?.kind === 'system' && source[0].initial;
-            const records = folded ? source.slice(0, initialPrompt ? 2 : 1) : source;
-            const hidden = source.length - records.length;
+            if (item.kind === 'hidden-records') {
+              return (
+                <CollapsedRows
+                  key={item.key}
+                  index={virtualRow.index}
+                  measureRef={measureElement}
+                  label={`${item.count} more records`}
+                  onExpand={() => toggleTurn(item.requestId)}
+                />
+              );
+            }
+            if (item.kind === 'empty-turn') {
+              return (
+                <TableRow key={item.key} ref={measureElement} data-index={virtualRow.index}>
+                  <TableCell className="px-2 py-1">Turn {item.turnNumber}</TableCell>
+                  <TableCell colSpan={2}>{statusLabels[item.request.status]}</TableCell>
+                </TableRow>
+              );
+            }
             return (
-              <TrajectoryRows
-                key={request.id}
-                request={request}
-                number={turns[index].turn}
-                records={records}
-                hidden={hidden}
-                canFoldTurn={!term && source.length > (initialPrompt ? 2 : 1)}
-                canFoldCalls={!term && !folded}
-                foldedCalls={term || folded ? noFolds : foldedCalls}
+              <TrajectoryRecordRow
+                key={item.key}
+                index={virtualRow.index}
+                measureRef={measureElement}
+                item={item}
                 selectedKey={selectedKey}
                 modelRequestSelected={modelRequestSelected}
-                turnSelected={selectedTurnId === request.id}
+                turnSelected={selectedTurnId === item.request.id}
                 range={range}
                 spans={spans}
                 select={select}
                 toggleCalls={toggleCalls}
-                toggleTurn={() => toggleTurn(request.id)}
+                toggleTurn={() => toggleTurn(item.request.id)}
               />
             );
           })}
+          {paddingBottom > 0 && (
+            <tr aria-hidden="true" style={{ height: `${paddingBottom}px` }}>
+              <td colSpan={3} className="border-0 p-0" />
+            </tr>
+          )}
         </TableBody>
       </Table>
-    </>
+    </div>
   );
 }
 
-function TrajectoryRows({
-  request,
-  number,
-  records,
-  hidden,
-  canFoldTurn,
-  canFoldCalls,
-  foldedCalls,
+function TrajectoryRecordRow({
+  index,
+  measureRef,
+  item,
   selectedKey,
   modelRequestSelected,
   turnSelected,
@@ -675,13 +701,9 @@ function TrajectoryRows({
   toggleCalls,
   toggleTurn,
 }: {
-  request: TrajectoryRequest;
-  number: number;
-  records: readonly TrajectoryRecord[];
-  hidden: number;
-  canFoldTurn: boolean;
-  canFoldCalls: boolean;
-  foldedCalls: ReadonlySet<string>;
+  index: number;
+  measureRef: (node: HTMLTableRowElement | null) => void;
+  item: Extract<LedgerRow, { kind: 'record' }>;
   selectedKey?: string;
   modelRequestSelected?: boolean;
   turnSelected: boolean;
@@ -691,210 +713,173 @@ function TrajectoryRows({
   toggleCalls: (id: string) => void;
   toggleTurn: () => void;
 }) {
-  const callCounts = new Map<string, number>();
-  for (const record of records) {
-    if (record.kind !== 'tool') {
-      continue;
-    }
-    const group = callGroup(request, record);
-    callCounts.set(group, (callCounts.get(group) ?? 0) + 1);
-  }
+  const {
+    request,
+    record,
+    recordKey: key,
+    turnNumber: number,
+    turnStart,
+    canFoldTurn,
+    hiddenTurnRecords: hidden,
+    hasCalls,
+    canFoldCalls,
+    callsFolded,
+  } = item;
+  const span = spans.get(key);
+  const outside = span && range && (span.end < range[0] || span.start > range[1]);
 
-  const firstRecord = records.at(0);
-  const firstTurnRow = firstRecord?.kind === 'system' && firstRecord.initial ? 1 : 0;
-  const ungroupedCallsKey = `${request.id}/tools`;
-  const ungroupedCalls = foldedCalls.has(ungroupedCallsKey) && callCounts.get(ungroupedCallsKey);
+  const role = trajectoryRoles[record.kind];
+  const tool = record.kind === 'tool' ? record : undefined;
+  const failed =
+    (record.kind === 'assistant' || record.kind === 'tool' || record.kind === 'compaction') &&
+    record.status === 'failed';
+  const output = tool?.error ?? resultText(tool?.output);
+  const selected = selectedKey === key && !modelRequestSelected;
+  const requestSelected = selectedKey === key && Boolean(modelRequestSelected);
+  const requestNumber = span?.requestNumber;
+  const userAttachmentSummary =
+    record.kind === 'user' && record.attachments?.length
+      ? record.attachments.map((att) => att.filename ?? att.mimeType).join(', ')
+      : undefined;
+  const description =
+    record.kind === 'tool'
+      ? (output ?? payloadText(record.input))
+      : record.text || userAttachmentSummary;
+  const labelTitle = tool ? `${role.label} ${tool.name}` : role.label;
+  const labelDetail = description?.slice(0, 160) || recordTitle(record);
+  const recordLabel = `${labelTitle}${failed ? ', failed' : ''}: ${labelDetail}`;
 
   return (
-    <>
-      {records.map((record, index) => {
-        if (record.kind === 'tool' && foldedCalls.has(callGroup(request, record))) {
-          return null;
+    <TableRow
+      ref={measureRef}
+      data-index={index}
+      tabIndex={0}
+      aria-label={recordLabel}
+      data-record-key={key}
+      data-state={selected ? 'selected' : undefined}
+      data-turn-start={turnStart || undefined}
+      data-timeline-focus={outside ? 'outside' : undefined}
+      className={`${trajectoryRowHeight} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${turnStart ? turnDivider : ''} ${outside && !selected && !requestSelected ? 'opacity-40 focus-within:opacity-100' : ''}`}
+      onClick={(event) => {
+        if (window.getSelection()?.isCollapsed === false) {
+          return;
         }
-        const key = recordKey(request, record);
-        const turnStart = index === firstTurnRow;
-        const span = spans.get(key);
-        const outside = span && range && (span.end < range[0] || span.start > range[1]);
-
-        const role = trajectoryRoles[record.kind];
-        const tool = record.kind === 'tool' ? record : undefined;
-        const failed =
-          (record.kind === 'assistant' || record.kind === 'tool' || record.kind === 'compaction') &&
-          record.status === 'failed';
-        const output = tool?.error ?? resultText(tool?.output);
-        const selected = selectedKey === key && !modelRequestSelected;
-        const requestSelected = selectedKey === key && Boolean(modelRequestSelected);
-        const requestNumber = span?.requestNumber;
-        const userAttachmentSummary =
-          record.kind === 'user' && record.attachments?.length
-            ? record.attachments.map((item) => item.filename ?? item.mimeType).join(', ')
-            : undefined;
-        const description =
-          record.kind === 'tool'
-            ? (output ?? payloadText(record.input))
-            : record.text || userAttachmentSummary;
-        const labelTitle = tool ? `${role.label} ${tool.name}` : role.label;
-        const labelDetail = description?.slice(0, 160) || recordTitle(record);
-        const recordLabel = `${labelTitle}${failed ? ', failed' : ''}: ${labelDetail}`;
-        const hasCalls = record.kind === 'assistant' && callCounts.has(key);
-        const callsFolded = foldedCalls.has(key);
-        const collapsedCalls = callsFolded && callCounts.get(key);
-        return (
-          <Fragment key={key}>
-            <TableRow
-              tabIndex={0}
-              aria-label={recordLabel}
-              data-record-key={key}
-              data-state={selected ? 'selected' : undefined}
-              data-turn-start={turnStart || undefined}
-              data-timeline-focus={outside ? 'outside' : undefined}
-              className={`${trajectoryRowHeight} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${turnStart ? turnDivider : ''} ${outside && !selected && !requestSelected ? 'opacity-40 focus-within:opacity-100' : ''}`}
-              onClick={(event) => {
-                if (window.getSelection()?.isCollapsed === false) {
-                  return;
-                }
-                select({ request, record }, event.currentTarget);
-              }}
-              onKeyDown={(event) => {
-                if (
-                  event.target !== event.currentTarget ||
-                  (event.key !== 'Enter' && event.key !== ' ')
-                ) {
-                  return;
-                }
-                event.preventDefault();
-                select({ request, record }, event.currentTarget);
-              }}
-            >
-              <TableCell
-                className={`relative px-0 py-1 text-center ${selected || failed ? 'before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-0.5' : ''} ${selected ? 'before:bg-ring' : failed ? 'before:bg-destructive' : ''}`}
-              >
-                {turnStart && (
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className={`touch-target max-w-full px-1 text-muted-foreground tabular-nums aria-pressed:bg-accent ${rowControlHover}`}
-                    aria-label={`Turn ${number}`}
-                    aria-pressed={turnSelected}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      select({ request }, event.currentTarget);
-                    }}
-                  >
-                    <span className="@max-[620px]:hidden">Turn {number}</span>
-                    <span className="hidden @max-[620px]:inline">#{number}</span>
-                  </Button>
-                )}
-                {requestNumber !== undefined && (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="touch-target"
-                          aria-label={`Request #${requestNumber}`}
-                          aria-pressed={requestSelected}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            select({ request, record, modelRequest: true }, event.currentTarget);
-                          }}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`size-1.5 rounded-full ${requestSelected ? 'bg-ring' : 'bg-muted-foreground'}`}
-                          />
-                        </Button>
-                      }
-                    />
-                    <TooltipContent side="right">Request #{requestNumber}</TooltipContent>
-                  </Tooltip>
-                )}
-              </TableCell>
-              <TableCell className="px-1 py-1">
-                <div className="flex min-w-0 items-center justify-end @max-[620px]:justify-center">
+        select({ request, record }, event.currentTarget);
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) {
+          return;
+        }
+        event.preventDefault();
+        select({ request, record }, event.currentTarget);
+      }}
+    >
+      <TableCell
+        className={`relative px-0 py-1 text-center ${selected || failed ? 'before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-0.5' : ''} ${selected ? 'before:bg-ring' : failed ? 'before:bg-destructive' : ''}`}
+      >
+        {turnStart && (
+          <Button
+            variant="ghost"
+            size="xs"
+            className={`touch-target max-w-full px-1 text-muted-foreground tabular-nums aria-pressed:bg-accent ${rowControlHover}`}
+            aria-label={`Turn ${number}`}
+            aria-pressed={turnSelected}
+            onClick={(event) => {
+              event.stopPropagation();
+              select({ request }, event.currentTarget);
+            }}
+          >
+            <span className="@max-[620px]:hidden">Turn {number}</span>
+            <span className="hidden @max-[620px]:inline">#{number}</span>
+          </Button>
+        )}
+        {requestNumber !== undefined && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="touch-target"
+                  aria-label={`Request #${requestNumber}`}
+                  aria-pressed={requestSelected}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    select({ request, record, modelRequest: true }, event.currentTarget);
+                  }}
+                >
                   <span
-                    className={`truncate rounded-sm px-1 py-0.5 font-medium uppercase @max-[620px]:hidden ${role.tag}`}
-                  >
-                    {role.label}
-                  </span>
-                  <role.icon
                     aria-hidden="true"
-                    className={`hidden size-4 shrink-0 rounded-sm @max-[620px]:block ${role.tag}`}
+                    className={`size-1.5 rounded-full ${requestSelected ? 'bg-ring' : 'bg-muted-foreground'}`}
                   />
-                </div>
-              </TableCell>
-              <TableCell className="min-w-0 px-2 py-1">
-                <div className="flex min-w-0 items-center gap-2 px-1">
-                  {tool ? (
-                    <>
-                      <span className="shrink-0 font-mono font-medium">{tool.name}</span>
-                      <span className="max-w-2/5 min-w-0 shrink-0 truncate font-mono text-muted-foreground">
-                        {payloadText(tool.input)}
-                      </span>
-                      {output && (
-                        <>
-                          <span aria-hidden="true" className="shrink-0 text-muted-foreground">
-                            →
-                          </span>
-                          <span
-                            className={`min-w-0 truncate font-mono ${failed ? 'text-destructive' : 'text-muted-foreground'}`}
-                          >
-                            {output}
-                          </span>
-                        </>
-                      )}
-                    </>
-                  ) : (
-                    <span className="min-w-0 truncate">
-                      {record.kind !== 'tool' &&
-                        (record.text ||
-                          userAttachmentSummary ||
-                          (record.kind === 'assistant' && record.status !== 'completed'
-                            ? statusLabels[record.status]
-                            : 'Tool call only'))}
-                    </span>
-                  )}
-                  {turnStart && canFoldTurn && (
-                    <FoldButton
-                      label={`Turn ${number} records`}
-                      expanded={hidden === 0}
-                      onToggle={toggleTurn}
-                    />
-                  )}
-                  {hasCalls && canFoldCalls && (
-                    <FoldButton
-                      label="Tool calls"
-                      expanded={!callsFolded}
-                      onToggle={() => toggleCalls(key)}
-                    />
-                  )}
-                </div>
-              </TableCell>
-            </TableRow>
-            {Boolean(collapsedCalls) && (
-              <CollapsedRows
-                label={`${collapsedCalls} ${collapsedCalls === 1 ? 'tool call' : 'tool calls'}`}
-                onExpand={() => toggleCalls(key)}
-              />
-            )}
-          </Fragment>
-        );
-      })}
-      {hidden > 0 && <CollapsedRows label={`${hidden} more records`} onExpand={toggleTurn} />}
-      {Boolean(ungroupedCalls) && (
-        <CollapsedRows
-          label={`${ungroupedCalls} tool calls`}
-          onExpand={() => toggleCalls(ungroupedCallsKey)}
-        />
-      )}
-      {request.records.length === 0 && (
-        <TableRow>
-          <TableCell className="px-2 py-1">Turn {number}</TableCell>
-          <TableCell colSpan={2}>{statusLabels[request.status]}</TableCell>
-        </TableRow>
-      )}
-    </>
+                </Button>
+              }
+            />
+            <TooltipContent side="right">Request #{requestNumber}</TooltipContent>
+          </Tooltip>
+        )}
+      </TableCell>
+      <TableCell className="px-1 py-1">
+        <div className="flex min-w-0 items-center justify-end @max-[620px]:justify-center">
+          <span
+            className={`truncate rounded-sm px-1 py-0.5 font-medium uppercase @max-[620px]:hidden ${role.tag}`}
+          >
+            {role.label}
+          </span>
+          <role.icon
+            aria-hidden="true"
+            className={`hidden size-4 shrink-0 rounded-sm @max-[620px]:block ${role.tag}`}
+          />
+        </div>
+      </TableCell>
+      <TableCell className="min-w-0 px-2 py-1">
+        <div className="flex min-w-0 items-center gap-2 px-1">
+          {tool ? (
+            <>
+              <span className="shrink-0 font-mono font-medium">{tool.name}</span>
+              <span className="max-w-2/5 min-w-0 shrink-0 truncate font-mono text-muted-foreground">
+                {payloadText(tool.input)}
+              </span>
+              {output && (
+                <>
+                  <span aria-hidden="true" className="shrink-0 text-muted-foreground">
+                    →
+                  </span>
+                  <span
+                    className={`min-w-0 truncate font-mono ${failed ? 'text-destructive' : 'text-muted-foreground'}`}
+                  >
+                    {output}
+                  </span>
+                </>
+              )}
+            </>
+          ) : (
+            <span className="min-w-0 truncate">
+              {record.kind !== 'tool' &&
+                (record.text ||
+                  userAttachmentSummary ||
+                  (record.kind === 'assistant' && record.status !== 'completed'
+                    ? statusLabels[record.status]
+                    : 'Tool call only'))}
+            </span>
+          )}
+          {turnStart && canFoldTurn && (
+            <FoldButton
+              label={`Turn ${number} records`}
+              expanded={hidden === 0}
+              onToggle={toggleTurn}
+            />
+          )}
+          {hasCalls && canFoldCalls && (
+            <FoldButton
+              label="Tool calls"
+              expanded={!callsFolded}
+              onToggle={() => toggleCalls(key)}
+            />
+          )}
+        </div>
+      </TableCell>
+    </TableRow>
   );
 }
 
@@ -924,9 +909,19 @@ function FoldButton({
   );
 }
 
-function CollapsedRows({ label, onExpand }: { label: string; onExpand: () => void }) {
+function CollapsedRows({
+  index,
+  measureRef,
+  label,
+  onExpand,
+}: {
+  index: number;
+  measureRef: (node: HTMLTableRowElement | null) => void;
+  label: string;
+  onExpand: () => void;
+}) {
   return (
-    <TableRow>
+    <TableRow ref={measureRef} data-index={index}>
       <TableCell />
       <TableCell />
       <TableCell className="px-2 py-1">

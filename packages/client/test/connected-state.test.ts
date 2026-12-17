@@ -1,3 +1,4 @@
+import { environmentManager } from '@tanstack/query-core';
 import {
   type ConversationUsage,
   type SessionSummary,
@@ -16,7 +17,7 @@ import { createConnectedTrajectory } from '../src/features/trajectory/data/conne
 import { createTrajectoryPlugin } from '../src/features/trajectory/plugin.js';
 import { createConnectedWorkspaces } from '../src/features/workspaces/data/connected.js';
 import { type HostRequest, HostRequestError } from '../src/transport/host-http.js';
-import { createHostTransport } from '../src/transport/plugin.js';
+import { createHostQueryClient, createHostTransport } from '../src/transport/plugin.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -1957,4 +1958,485 @@ test('restoring a session whose workspace is missing preserves archived state if
     '2026-12-17T00:00:00.000Z',
   );
   controller.abort();
+});
+
+test('provider and agent-preset catalogs do not expire back to startup values after five minutes', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  const model = { id: 'a/model', name: 'Model', providerName: 'A', efforts: [] };
+
+  const request: HostRequest = (path, _body, method) => {
+    if (path === '/api/providers/a' && method === 'DELETE') {
+      return Promise.resolve({ providers: [], defaultModel: null });
+    }
+    if (path === '/api/agent-presets/default' && method === 'PUT') {
+      return Promise.resolve({ presetId: 'preset-b' });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const providers = createConnectedModelProviders(
+    request,
+    { models: [model], defaultModel: model.id },
+    queryClient,
+  );
+  const presets = createConnectedAgentPresets(
+    request,
+    {
+      presets: [
+        {
+          id: 'preset-a',
+          name: 'A',
+          description: '',
+          instructions: 'A',
+          capabilities: [],
+          version: 1,
+        },
+        {
+          id: 'preset-b',
+          name: 'B',
+          description: '',
+          instructions: 'B',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset-a',
+    },
+    queryClient,
+  );
+
+  const providerListener = vi.fn();
+  const presetListener = vi.fn();
+  const stopProviders = providers.subscribe(providerListener);
+  const stopPresets = presets.subscribe(presetListener);
+  onTestFinished(() => {
+    stopProviders();
+    stopPresets();
+  });
+
+  await providers.disconnectProvider('a');
+  await presets.setDefault('preset-b');
+  expect(providers.getSnapshot().models).toEqual([]);
+  expect(presets.getSnapshot().defaultPresetId).toBe('preset-b');
+
+  providerListener.mockClear();
+  presetListener.mockClear();
+  await vi.advanceTimersByTimeAsync(6 * 60_000);
+
+  expect(providers.getSnapshot().models).toEqual([]);
+  expect(presets.getSnapshot().defaultPresetId).toBe('preset-b');
+  expect(providerListener).not.toHaveBeenCalled();
+  expect(presetListener).not.toHaveBeenCalled();
+});
+
+test('trajectory observer publishes once across an unchanged 304 poll and still recovers from errors', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  let calls = 0;
+  const fetchHost = vi.fn<typeof fetch>(() => {
+    calls += 1;
+    if (calls === 1) {
+      return Promise.resolve(
+        Response.json(
+          {
+            before: null,
+            requests: [
+              {
+                turn: 1,
+                precedingModelRequests: 0,
+                request: {
+                  id: 'sub-1',
+                  status: 'completed',
+                  records: [{ id: 'u-1', kind: 'user', text: 'Hello' }],
+                },
+              },
+            ],
+          },
+          { headers: { ETag: '"v1"' } },
+        ),
+      );
+    }
+    if (calls === 2) {
+      return Promise.resolve(new Response(null, { status: 304 }));
+    }
+    if (calls === 3) {
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return Promise.resolve(new Response(null, { status: 304 }));
+  });
+
+  const trajectory = createConnectedTrajectory(controller.signal, fetchHost, queryClient);
+  const liveRequests: unknown[] = [];
+  const phases: string[] = [];
+  const unsubscribe = trajectory.subscribe(() => {
+    const snap = trajectory.getSnapshot('s-1');
+    if (!snap) {
+      return;
+    }
+    phases.push(snap.phase);
+    if (snap.phase === 'live') {
+      liveRequests.push(snap.requests);
+    }
+  });
+  const stop = trajectory.observe('s-1', '');
+  onTestFinished(() => {
+    stop();
+    unsubscribe();
+  });
+
+  await vi.waitFor(() => expect(calls).toBe(1));
+  await vi.waitFor(() => expect(liveRequests).toHaveLength(1));
+
+  // Unchanged 304 poll must not publish redundant live request arrays.
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(calls).toBe(2));
+  await Promise.resolve();
+  expect(liveRequests).toHaveLength(1);
+
+  // Error transitions to reconnecting, and a subsequent 304 recovers back to live.
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(phases.at(-1)).toBe('reconnecting'));
+
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(phases.at(-1)).toBe('live'));
+  expect(liveRequests).toHaveLength(2);
+});
+
+test('conversation usage observer publishes a single session snapshot across an unchanged 304 poll', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  let usageCalls = 0;
+  const usage: ConversationUsage = {
+    turns: 1,
+    steps: 1,
+    modelMs: null,
+    toolMs: null,
+    averageFirstOutputMs: null,
+    outputTokensPerSecond: null,
+    tokens: 120,
+    input: 100,
+    output: 20,
+    cacheRead: 50,
+    cacheWrite: 0,
+  };
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (url.pathname === '/api/conversations/s-1/usage') {
+      usageCalls += 1;
+      if (usageCalls === 1) {
+        return Promise.resolve(Response.json(usage, { headers: { ETag: '"u1"' } }));
+      }
+      return Promise.resolve(new Response(null, { status: 304 }));
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const request: HostRequest = () => Promise.resolve({ workspaces: [], sessions: [] });
+
+  const saved: SessionSummary = {
+    id: 's-1',
+    title: 'Saved',
+    workspaceId: 'ws-1',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/m', effort: 'default' },
+    accessMode: 'read-only',
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    queryClient,
+    sessions: [saved],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'WS', path: '/ws' }]),
+    agentPresets: createConnectedAgentPresets(
+      request,
+      { presets: [], capabilities: [], defaultPresetId: null },
+      queryClient,
+    ),
+    modelProviders: createConnectedModelProviders(
+      request,
+      { models: [], defaultModel: null },
+      queryClient,
+    ),
+  });
+
+  const sessionSnapshots: unknown[] = [];
+  const unsubscribe = client.subscribe(() => {
+    sessionSnapshots.push(client.getSnapshot().sessions);
+  });
+  const stop = client.observeUsage?.('s-1');
+  onTestFinished(() => {
+    stop?.();
+    unsubscribe();
+  });
+
+  await vi.waitFor(() => expect(usageCalls).toBe(1));
+  await vi.waitFor(() =>
+    expect(client.getSnapshot().sessions.find(({ id }) => id === 's-1')?.usage).toEqual(usage),
+  );
+  const countAfterFirst = sessionSnapshots.length;
+
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(usageCalls).toBe(2));
+  await Promise.resolve();
+  expect(sessionSnapshots).toHaveLength(countAfterFirst);
+});
+
+test('trajectory observer recovers after clearing a cached search, cancelling loadEarlier, and retrying failed pagination', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  const basePage = {
+    before: 2,
+    requests: [
+      {
+        turn: 2,
+        precedingModelRequests: 1,
+        request: {
+          id: 'sub-2',
+          status: 'completed',
+          records: [{ id: 'u-2', kind: 'user', text: 'Latest turn' }],
+        },
+      },
+    ],
+  };
+  const filteredPage = { before: null, requests: [] };
+  const earlierPage = {
+    before: null,
+    requests: [
+      {
+        turn: 1,
+        precedingModelRequests: 0,
+        request: {
+          id: 'sub-1',
+          status: 'completed',
+          records: [{ id: 'u-1', kind: 'user', text: 'Earlier turn' }],
+        },
+      },
+    ],
+  };
+
+  let earlierMode: 'hang' | 'fail' | 'succeed' = 'hang';
+  let latestCalls = 0;
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    const q = url.searchParams.get('q') ?? '';
+    const before = url.searchParams.get('before');
+    if (before === '2') {
+      if (earlierMode === 'hang') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (earlierMode === 'fail') {
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return Promise.resolve(Response.json(earlierPage));
+    }
+    if (q === 'needle') {
+      return Promise.resolve(Response.json(filteredPage));
+    }
+    latestCalls += 1;
+    if (init?.headers && new Headers(init.headers).get('If-None-Match') === '"v1"') {
+      return Promise.resolve(new Response(null, { status: 304 }));
+    }
+    return Promise.resolve(Response.json(basePage, { headers: { ETag: '"v1"' } }));
+  });
+
+  const trajectory = createConnectedTrajectory(controller.signal, fetchHost, queryClient);
+
+  // 1. Load unfiltered history, search, then clear search back to the cached query.
+  let stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests).toHaveLength(1);
+
+  stop();
+  stop = trajectory.observe('s-1', 'needle');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests).toHaveLength(0);
+
+  stop();
+  stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+  expect(trajectory.getSnapshot('s-1')?.requests.map((r) => r.request.id)).toEqual(['sub-2']);
+
+  // 2. Cancel an in-flight loadEarlier and reopen the unchanged history -> loadingEarlier clears.
+  trajectory.loadEarlier('s-1');
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(true);
+  stop();
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(false);
+
+  const callsBeforeReopen = latestCalls;
+  stop = trajectory.observe('s-1', '');
+  await vi.waitFor(() => expect(latestCalls).toBeGreaterThan(callsBeforeReopen));
+  await vi.waitFor(() => expect(queryClient.isFetching()).toBe(0));
+  expect(trajectory.getSnapshot('s-1')?.phase).toBe('live');
+  expect(trajectory.getSnapshot('s-1')?.loadingEarlier).toBe(false);
+
+  // 3. Failed loadEarlier sets reconnecting; unchanged 304 latest poll and retry both restore live.
+  earlierMode = 'fail';
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  const callsBeforePoll = latestCalls;
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(latestCalls).toBeGreaterThan(callsBeforePoll));
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+
+  // Fail once more, then retry successfully -> immediately live with both pages.
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  earlierMode = 'succeed';
+  trajectory.loadEarlier('s-1');
+  await vi.waitFor(() => {
+    const snap = trajectory.getSnapshot('s-1');
+    expect(snap?.phase).toBe('live');
+    expect(snap?.requests.map((r) => r.request.id)).toEqual(['sub-1', 'sub-2']);
+  });
+
+  stop();
+});
+
+test('successful earlier-page pagination preserves reconnecting when the latest-page poll is failing', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  environmentManager.setIsServer(() => false);
+  const controller = new AbortController();
+  const queryClient = createHostQueryClient();
+  onTestFinished(() => {
+    controller.abort();
+    queryClient.clear();
+    environmentManager.setIsServer(() => true);
+    vi.useRealTimers();
+  });
+
+  const pendingEarlier = deferred<Response>();
+  let latestCalls = 0;
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (url.searchParams.get('before') === '2') {
+      return pendingEarlier.promise;
+    }
+    latestCalls += 1;
+    if (latestCalls === 1) {
+      return Promise.resolve(
+        Response.json(
+          {
+            before: 2,
+            requests: [
+              {
+                turn: 2,
+                precedingModelRequests: 1,
+                request: {
+                  id: 'sub-2',
+                  status: 'completed',
+                  records: [{ id: 'u-2', kind: 'user', text: 'Latest' }],
+                },
+              },
+            ],
+          },
+          { headers: { ETag: '"v1"' } },
+        ),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 503 }));
+  });
+
+  const trajectory = createConnectedTrajectory(controller.signal, fetchHost, queryClient);
+  const stop = trajectory.observe('s-1', '');
+  onTestFinished(() => stop());
+
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('live'));
+
+  // Start earlier-page load, then fail a concurrent latest-page poll with 503.
+  trajectory.loadEarlier('s-1');
+  await vi.advanceTimersByTimeAsync(1_500);
+  await vi.waitFor(() => expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting'));
+
+  // Completing the earlier-page request appends records while keeping phase=reconnecting.
+  pendingEarlier.resolve(
+    Response.json({
+      before: null,
+      requests: [
+        {
+          turn: 1,
+          precedingModelRequests: 0,
+          request: {
+            id: 'sub-1',
+            status: 'completed',
+            records: [{ id: 'u-1', kind: 'user', text: 'Earlier' }],
+          },
+        },
+      ],
+    }),
+  );
+
+  await vi.waitFor(() =>
+    expect(trajectory.getSnapshot('s-1')?.requests.map((r) => r.request.id)).toEqual([
+      'sub-1',
+      'sub-2',
+    ]),
+  );
+  expect(trajectory.getSnapshot('s-1')?.phase).toBe('reconnecting');
 });

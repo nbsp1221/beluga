@@ -3,6 +3,7 @@ import { readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { FlueError } from '@flue/runtime';
 import { skillLoadFailureType, skillNameSchema } from '@workspace/protocol/host';
+import { LRUCache } from 'lru-cache';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 import { FileReadError, read } from '../filesystem/read.js';
@@ -166,7 +167,7 @@ async function inspectSkill(
 }
 
 export function createSkillDiscovery(globals: readonly string[]) {
-  const headers = new Map<string, CachedHeader>();
+  const headers = new LRUCache<string, CachedHeader>({ max: maxCachedHeaders });
 
   async function header(path: string, name: string, signal?: AbortSignal) {
     const details = await stat(path, { bigint: true });
@@ -177,12 +178,6 @@ export function createSkillDiscovery(globals: readonly string[]) {
     }
     // Cache the parsed file by its identity. Validate the directory name on lookup.
     const parsed = parseSkill(await readSkill(path, true, signal));
-    if (!headers.has(path) && headers.size >= maxCachedHeaders) {
-      const oldest = headers.keys().next();
-      if (!oldest.done) {
-        headers.delete(oldest.value);
-      }
-    }
     headers.set(path, { revision, parsed });
     return parsed?.metadata.name === name ? parsed.metadata : undefined;
   }

@@ -71,7 +71,11 @@ export function createTrajectoryPlugin(connected: boolean): Plugin {
       if (connected) {
         const { createConnectedTrajectory } = await import('./data/connected.js');
         const transport = context.get('hostTransport');
-        client = createConnectedTrajectory(transport.signal, transport.fetchHost);
+        client = createConnectedTrajectory(
+          transport.signal,
+          transport.fetchHost,
+          transport.queryClient,
+        );
         context.provide('trajectoryClient', client);
       }
       context.onDispose(

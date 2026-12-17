@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { useInstruction } from '@flue/runtime';
+import { LRUCache } from 'lru-cache';
 import * as v from 'valibot';
 import type { WebFetchResult, WebService } from '../../../web/contract.js';
 import type { AgentCapability, AgentCapabilityPlugin } from '../../host.js';
@@ -402,79 +403,64 @@ function matchesSnapshotUrl(entry: CachedSnapshot, url: string, canonicalUrl: st
 }
 
 function createSnapshotCache(maxEntries: number, ttlMs: number) {
-  const entries = new Map<string, CachedSnapshot>();
-
-  function pruneExpired(now: number) {
-    for (const [key, entry] of entries) {
-      if (entry.expiresAt <= now) {
-        entries.delete(key);
-      }
-    }
-  }
-
-  function touch(key: string, entry: CachedSnapshot) {
-    entries.delete(key);
-    entries.set(key, entry);
-  }
+  const enabled = maxEntries >= 1 && ttlMs >= 1;
+  const entries = enabled
+    ? new LRUCache<string, CachedSnapshot>({
+        max: maxEntries,
+        ttl: ttlMs,
+        ttlResolution: 0,
+        perf: { now: () => Date.now() },
+      })
+    : undefined;
 
   return {
     getByVersion(scopeId: string, url: string, version: string): CachedSnapshot | undefined {
-      const now = Date.now();
-      pruneExpired(now);
+      if (!entries) {
+        return undefined;
+      }
+      entries.purgeStale();
       const canonicalUrl = canonicalizeUrlForLookup(url);
-      for (const [key, entry] of entries) {
+      for (const [key, entry] of entries.entries()) {
         if (
           entry.scopeId === scopeId &&
           entry.version === version &&
           matchesSnapshotUrl(entry, url, canonicalUrl)
         ) {
-          touch(key, entry);
-          return entry;
+          return entries.get(key);
         }
       }
       return undefined;
     },
     getLatestForUrl(scopeId: string, url: string): CachedSnapshot | undefined {
-      const now = Date.now();
-      pruneExpired(now);
-      const canonicalUrl = canonicalizeUrlForLookup(url);
-      let latest: { key: string; entry: CachedSnapshot } | undefined;
-      for (const [key, entry] of entries) {
-        if (entry.scopeId === scopeId && matchesSnapshotUrl(entry, url, canonicalUrl)) {
-          latest = { key, entry };
-        }
-      }
-      if (!latest) {
+      if (!entries) {
         return undefined;
       }
-      touch(latest.key, latest.entry);
-      return latest.entry;
+      entries.purgeStale();
+      const canonicalUrl = canonicalizeUrlForLookup(url);
+      // LRUCache.entries() yields most-recently-used first.
+      for (const [key, entry] of entries.entries()) {
+        if (entry.scopeId === scopeId && matchesSnapshotUrl(entry, url, canonicalUrl)) {
+          return entries.get(key);
+        }
+      }
+      return undefined;
     },
     put(scopeId: string, url: string, version: string, result: WebFetchResult) {
-      if (maxEntries < 1 || ttlMs < 1) {
+      if (!entries) {
         return;
       }
-      const now = Date.now();
-      pruneExpired(now);
+      entries.purgeStale();
       const key = `${scopeId}\0${url}\0${version}`;
-      entries.delete(key);
       entries.set(key, {
         scopeId,
         keyUrl: url,
         version,
         result,
-        expiresAt: now + ttlMs,
+        expiresAt: Date.now() + ttlMs,
       });
-      while (entries.size > maxEntries) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey === undefined) {
-          break;
-        }
-        entries.delete(oldestKey);
-      }
     },
     clear() {
-      entries.clear();
+      entries?.clear();
     },
   };
 }

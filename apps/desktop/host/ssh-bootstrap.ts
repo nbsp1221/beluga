@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { type SshBootstrapStage, sshBootstrapStageSchema } from '@workspace/protocol/host';
+import { z } from 'zod';
 import { SshError, classifySshStderr, resolveSshBinary } from './ssh-tunnel.js';
 
 export const BELUGA_REMOTE_PACKAGE = '@retn0/beluga@preview';
@@ -324,6 +325,44 @@ export function buildRemoteBootstrapScript(options: {
   ].join('\n');
 }
 
+const nonEmptyOptionalString = z
+  .unknown()
+  .optional()
+  .transform((value) => (typeof value === 'string' && value ? value : undefined));
+
+const bootstrapPayloadSchema = z.discriminatedUnion('outcome', [
+  z.object({
+    outcome: z.literal('node_missing'),
+    nodeVersion: nonEmptyOptionalString,
+    platform: nonEmptyOptionalString,
+    arch: nonEmptyOptionalString,
+  }),
+  z.object({
+    outcome: z.literal('consent_required'),
+    nodeVersion: z.string(),
+    installDir: z.string(),
+    packageSpec: z.string(),
+  }),
+  z.object({
+    outcome: z.literal('ready'),
+    remoteOrigin: z.string(),
+    remoteBind: nonEmptyOptionalString.transform((value) => value ?? '127.0.0.1'),
+    remoteVersion: z
+      .unknown()
+      .optional()
+      .transform((value) => (typeof value === 'string' ? value : undefined)),
+    lingerEnabled: z
+      .unknown()
+      .optional()
+      .transform((value) => (typeof value === 'boolean' ? value : undefined)),
+  }),
+]);
+
+const sessionBlockSchema = z.object({
+  token: z.string().min(1),
+  maxAge: z.number().int().positive(),
+});
+
 export function parseBootstrapStdout(stdout: string): SshBootstrapResult {
   const beginIndex = stdout.lastIndexOf(BEGIN_MARKER);
   const endIndex =
@@ -336,59 +375,28 @@ export function parseBootstrapStdout(stdout: string): SshBootstrapResult {
     );
   }
   const payload = stdout.slice(beginIndex + BEGIN_MARKER.length, endIndex).trim();
-  let parsed: unknown;
+  let raw: unknown;
   try {
-    parsed = JSON.parse(payload);
+    raw = JSON.parse(payload);
   } catch {
     throw new SshError('Remote SSH bootstrap returned malformed JSON.', 502, payload);
   }
-  if (!parsed || typeof parsed !== 'object' || !('outcome' in parsed)) {
-    throw new SshError('Remote SSH bootstrap returned an unexpected response.', 502, payload);
+  const parsed = bootstrapPayloadSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new SshError('Remote SSH bootstrap returned an incomplete response.', 502, payload);
   }
-  const record = parsed as Record<string, unknown>;
-  if (record.outcome === 'node_missing') {
-    return {
-      outcome: 'node_missing',
-      nodeVersion:
-        typeof record.nodeVersion === 'string' && record.nodeVersion
-          ? record.nodeVersion
-          : undefined,
-      platform:
-        typeof record.platform === 'string' && record.platform ? record.platform : undefined,
-      arch: typeof record.arch === 'string' && record.arch ? record.arch : undefined,
-    };
+  if (parsed.data.outcome !== 'ready') {
+    return parsed.data;
   }
-  if (
-    record.outcome === 'consent_required' &&
-    typeof record.nodeVersion === 'string' &&
-    typeof record.installDir === 'string' &&
-    typeof record.packageSpec === 'string'
-  ) {
-    return {
-      outcome: 'consent_required',
-      nodeVersion: record.nodeVersion,
-      installDir: record.installDir,
-      packageSpec: record.packageSpec,
-    };
+  const session = parseSessionBlock(stdout);
+  if (!session) {
+    throw new SshError('Remote SSH bootstrap returned an incomplete response.', 502, payload);
   }
-  if (record.outcome === 'ready' && typeof record.remoteOrigin === 'string') {
-    const session = parseSessionBlock(stdout);
-    if (session) {
-      return {
-        outcome: 'ready',
-        remoteBind:
-          typeof record.remoteBind === 'string' && record.remoteBind
-            ? record.remoteBind
-            : '127.0.0.1',
-        remoteOrigin: record.remoteOrigin,
-        remoteVersion: typeof record.remoteVersion === 'string' ? record.remoteVersion : undefined,
-        sessionToken: session.token,
-        sessionMaxAge: session.maxAge,
-        lingerEnabled: typeof record.lingerEnabled === 'boolean' ? record.lingerEnabled : undefined,
-      };
-    }
-  }
-  throw new SshError('Remote SSH bootstrap returned an incomplete response.', 502, payload);
+  return {
+    ...parsed.data,
+    sessionToken: session.token,
+    sessionMaxAge: session.maxAge,
+  };
 }
 
 function parseSessionBlock(stdout: string): { token: string; maxAge: number } | undefined {
@@ -402,24 +410,11 @@ function parseSessionBlock(stdout: string): { token: string; maxAge: number } | 
   }
   const raw = stdout.slice(beginIndex + SESSION_BEGIN_MARKER.length, endIndex).trim();
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      'token' in parsed &&
-      'maxAge' in parsed &&
-      typeof parsed.token === 'string' &&
-      parsed.token.length > 0 &&
-      typeof parsed.maxAge === 'number' &&
-      Number.isInteger(parsed.maxAge) &&
-      parsed.maxAge > 0
-    ) {
-      return { token: parsed.token, maxAge: parsed.maxAge };
-    }
+    const parsed = sessionBlockSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
-  return undefined;
 }
 
 export async function runSshBootstrap(options: {

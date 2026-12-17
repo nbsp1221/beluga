@@ -1,3 +1,4 @@
+import { createParser } from 'eventsource-parser';
 import * as v from 'valibot';
 import {
   WebError,
@@ -210,20 +211,6 @@ function decodeMcpEnvelope(envelope: McpEnvelope): WebSearchResult {
   return normalizeExaResults(payload);
 }
 
-function parseSseDataEvent(
-  dataLines: readonly string[],
-  expectedId: number,
-): ClassifiedMcpEnvelope | undefined {
-  if (dataLines.length === 0) {
-    return undefined;
-  }
-  const raw = dataLines.join('\n').trim();
-  if (!raw || raw === '[DONE]') {
-    return undefined;
-  }
-  return classifyMcpEnvelope(parseJsonSafe(raw), expectedId);
-}
-
 async function readMcpSseResponse(
   response: Response,
   expectedId: number,
@@ -236,46 +223,26 @@ async function readMcpSseResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let total = 0;
-  let lineParts: string[] = [];
-  let dataLines: string[] = [];
+  let matched: McpEnvelope | undefined;
   let fallbackError: McpEnvelope | undefined;
 
-  function flushLine(line: string): McpEnvelope | undefined {
-    const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
-    if (normalized === '') {
-      const classified = parseSseDataEvent(dataLines, expectedId);
-      dataLines = [];
-      if (classified?.kind === 'match') {
-        return classified.envelope;
+  const parser = createParser({
+    onEvent(event) {
+      if (matched) {
+        return;
       }
-      if (classified?.kind === 'uncorrelated-error') {
+      const raw = event.data.trim();
+      if (!raw || raw === '[DONE]') {
+        return;
+      }
+      const classified = classifyMcpEnvelope(parseJsonSafe(raw), expectedId);
+      if (classified?.kind === 'match') {
+        matched = classified.envelope;
+      } else if (classified?.kind === 'uncorrelated-error') {
         fallbackError ??= classified.envelope;
       }
-      return undefined;
-    }
-    if (normalized.startsWith('data:')) {
-      dataLines.push(normalized.slice(5).trimStart());
-    }
-    return undefined;
-  }
-
-  function feedText(text: string): McpEnvelope | undefined {
-    let start = 0;
-    for (let nl = text.indexOf('\n', start); nl !== -1; nl = text.indexOf('\n', start)) {
-      const fragment = text.slice(start, nl);
-      const line = lineParts.length > 0 ? `${lineParts.join('')}${fragment}` : fragment;
-      lineParts = [];
-      const matched = flushLine(line);
-      if (matched) {
-        return matched;
-      }
-      start = nl + 1;
-    }
-    if (start < text.length) {
-      lineParts.push(text.slice(start));
-    }
-    return undefined;
-  }
+    },
+  });
 
   try {
     while (true) {
@@ -288,7 +255,7 @@ async function readMcpSseResponse(
         await reader.cancel().catch(() => undefined);
         throw new WebError('WEB_PROVIDER_ERROR', 'Exa search response exceeded the size limit.');
       }
-      const matched = feedText(decoder.decode(value, { stream: true }));
+      parser.feed(decoder.decode(value, { stream: true }));
       if (matched) {
         await reader.cancel().catch(() => undefined);
         return decodeMcpEnvelope(matched);
@@ -297,24 +264,13 @@ async function readMcpSseResponse(
 
     const trailingText = decoder.decode();
     if (trailingText) {
-      const matched = feedText(trailingText);
-      if (matched) {
-        return decodeMcpEnvelope(matched);
-      }
+      parser.feed(trailingText);
     }
-    if (lineParts.length > 0) {
-      const matched = flushLine(lineParts.join(''));
-      lineParts = [];
-      if (matched) {
-        return decodeMcpEnvelope(matched);
-      }
-    }
-    const finalEvent = parseSseDataEvent(dataLines, expectedId);
-    if (finalEvent?.kind === 'match') {
-      return decodeMcpEnvelope(finalEvent.envelope);
-    }
-    if (finalEvent?.kind === 'uncorrelated-error') {
-      fallbackError ??= finalEvent.envelope;
+    // Dispatch any final SSE event if the upstream stream ended without a trailing blank line.
+    parser.feed('\n\n');
+    parser.reset();
+    if (matched) {
+      return decodeMcpEnvelope(matched);
     }
     if (fallbackError) {
       return decodeMcpEnvelope(fallbackError);

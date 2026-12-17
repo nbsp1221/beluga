@@ -99,10 +99,7 @@ impl LocalHost {
 
     pub fn stop(mut self) -> io::Result<()> {
         let _ = writeln!(self.process.input, "shutdown");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.process.running() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        let _ = self.process.wait_exit(Duration::from_secs(3));
         if self.process.tree_running()? {
             self.process.terminate_tree()?;
             let deadline = Instant::now() + Duration::from_secs(2);
