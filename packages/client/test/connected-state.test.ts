@@ -1908,3 +1908,53 @@ test('workspace removal reconciles lost first-send registrations into either an 
   );
   controller.abort();
 });
+
+test('restoring a session whose workspace is missing preserves archived state if the follow-up catalog read fails', async () => {
+  const controller = new AbortController();
+  const archived: SessionSummary = {
+    id: 'archived-1',
+    title: 'Archived chat',
+    workspaceId: 'ws-missing',
+    agentPresetId: 'preset',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'provider/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: '2026-12-17T00:00:00.000Z',
+  };
+
+  const request: HostRequest = (path, _body, method) => {
+    if (path === '/api/conversations/archived-1' && method === 'PATCH') {
+      return Promise.resolve({ ...archived, archivedAt: null });
+    }
+    if (path === '/api/conversations' && method === 'GET') {
+      return Promise.reject(new TypeError('temporary catalog failure'));
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [archived],
+    workspaces: createConnectedWorkspaces(request, []),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [],
+      capabilities: [],
+      defaultPresetId: null,
+    }),
+    modelProviders: createConnectedModelProviders(request, { models: [], defaultModel: null }),
+  });
+
+  await expect(client.updateSession?.('archived-1', { archived: false })).rejects.toThrow(
+    'temporary catalog failure',
+  );
+  expect(client.getSnapshot().sessions.find(({ id }) => id === 'archived-1')?.archivedAt).toBe(
+    '2026-12-17T00:00:00.000Z',
+  );
+  controller.abort();
+});

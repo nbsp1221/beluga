@@ -549,15 +549,17 @@ test('peer archive and peer workspace removal keep /chat and Return to Chats off
     <ThemeProvider>
       <TooltipProvider>
         <MemoryRouter initialEntries={['/chat/missing-session']}>
+          <LocationPath />
           <App views={product.get('views')} />
         </MemoryRouter>
       </TooltipProvider>
     </ThemeProvider>,
   );
 
-  // Scenario 1: Peer archived the only session while workspace remains -> Return to Chats creates a fresh editable draft.
+  // Scenario 1: Peer archived the only session while workspace remains -> Return to Chats creates a fresh editable draft on an explicit route.
   await user.click(await screen.findByRole('link', { name: 'Return to Chats' }));
   expect(await screen.findByRole('textbox', { name: 'Message' })).toBeVisible();
+  expect(screen.getByTestId('location')).toHaveTextContent(/^\/chat\/.+/);
   expect(screen.queryByText(/This session is no longer available/i)).not.toBeInTheDocument();
 
   // Scenario 2: Peer removes the last workspace -> workspaces sync to empty and /chat shows Add workspace.

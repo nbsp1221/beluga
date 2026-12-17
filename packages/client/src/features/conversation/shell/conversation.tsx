@@ -55,6 +55,35 @@ function useConversationCatalogs(
   return { catalog, models };
 }
 
+function useFallbackDraft(
+  client: ConversationClient,
+  workspaces: readonly { id: string }[],
+  mobile: boolean,
+  navigate: ReturnType<typeof useNavigate>,
+  enabled: boolean,
+) {
+  useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+    const workspaceId = client.mode === 'demo' ? workspaces[0]?.id : null;
+    const result = client.createSession(workspaceId);
+    if (typeof result === 'string') {
+      if (!mobile) {
+        void navigate(`/chat/${result}`, { replace: true });
+      }
+      return;
+    }
+    void result
+      .then((createdId) => {
+        if (!mobile) {
+          void navigate(`/chat/${createdId}`, { replace: true });
+        }
+      })
+      .catch(() => undefined);
+  }, [client, enabled, mobile, navigate, workspaces]);
+}
+
 function useComposerSeat(floatingComposer: boolean, hasSession: boolean, hasWorkspaces: boolean) {
   const composerSeatRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
@@ -165,12 +194,7 @@ export function Conversation({
   const conversationVisible = !mobile || Boolean(routeId);
   const hasWorkspaces = workspaces.length > 0;
   const needsFallbackDraft = !routeId && !session && hasWorkspaces;
-  useEffect(() => {
-    if (!needsFallbackDraft) {
-      return;
-    }
-    void Promise.resolve(client.createSession(workspaces[0]?.id)).catch(() => undefined);
-  }, [client, needsFallbackDraft, workspaces]);
+  useFallbackDraft(client, workspaces, mobile, navigate, needsFallbackDraft);
   const canViewConversation = hasWorkspaces || Boolean(session?.archivedAt);
   const usageId =
     canViewConversation && active?.composer && conversationVisible ? observableId : undefined;

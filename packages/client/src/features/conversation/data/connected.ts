@@ -416,6 +416,12 @@ function createSessionLifecycleActions({
         await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}`, patch, 'PATCH'),
       );
       catalogSync.markMutated();
+      if (
+        patch.archived === false &&
+        !workspaces.getSnapshot().some((item) => item.id === updated.workspaceId)
+      ) {
+        await catalogSync.refreshCatalog();
+      }
       update(id, (item) => ({
         ...item,
         title: updated.title,
@@ -423,12 +429,6 @@ function createSessionLifecycleActions({
         pinnedAt: updated.pinnedAt ?? null,
         archivedAt: updated.archivedAt ?? null,
       }));
-      if (
-        patch.archived === false &&
-        !workspaces.getSnapshot().some((item) => item.id === updated.workspaceId)
-      ) {
-        await catalogSync.refreshCatalog();
-      }
     },
     refreshCatalog: catalogSync.refreshCatalog,
     pruneWorkspaceSessions(workspaceId) {
