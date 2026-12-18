@@ -69,16 +69,17 @@ export function useMentionSuggestions(
   const rawToken =
     enabled && focused && workspaceId && listFiles ? findMentionToken(session.draft, caret) : null;
   const token = rawToken && rawToken.start !== dismissedAt ? rawToken : null;
-  const queryKey = token && workspaceId ? `${workspaceId}\0${token.query}` : null;
+  const activeQuery = token ? token.query : null;
+  const queryKey = activeQuery !== null && workspaceId ? `${workspaceId}\0${activeQuery}` : null;
 
   useEffect(() => {
-    if (!token || !workspaceId || !listFiles || !queryKey) {
+    if (activeQuery === null || !workspaceId || !listFiles || !queryKey) {
       return;
     }
     const controller = new AbortController();
-    const delayMs = token.query.length === 0 ? 0 : 120;
+    const delayMs = activeQuery.length === 0 ? 0 : 120;
     const timer = window.setTimeout(() => {
-      void listFiles(workspaceId, token.query, controller.signal).then(
+      void listFiles(workspaceId, activeQuery, controller.signal).then(
         (listing) => {
           if (!controller.signal.aborted) {
             setResult({ key: queryKey, items: listing.items });
@@ -96,11 +97,18 @@ export function useMentionSuggestions(
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [listFiles, queryKey, token, workspaceId]);
+  }, [activeQuery, listFiles, queryKey, workspaceId]);
 
   const matched = queryKey && result?.key === queryKey ? result : undefined;
   const items = token && matched ? matched.items : [];
   const current = items.length ? Math.min(selectedIndex, items.length - 1) : -1;
+
+  useEffect(() => {
+    if (current < 0) {
+      return;
+    }
+    document.getElementById(`${listId}-${current}`)?.scrollIntoView({ block: 'nearest' });
+  }, [current, listId, queryKey]);
   const notice = !token
     ? undefined
     : matched?.error
@@ -140,6 +148,7 @@ export function useMentionSuggestions(
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       dismiss();
       return true;
     }
@@ -148,11 +157,13 @@ export function useMentionSuggestions(
     }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
+      event.stopPropagation();
       setSelectedIndex((current + 1) % items.length);
       return true;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
+      event.stopPropagation();
       setSelectedIndex((current - 1 + items.length) % items.length);
       return true;
     }
@@ -162,6 +173,7 @@ export function useMentionSuggestions(
         return false;
       }
       event.preventDefault();
+      event.stopPropagation();
       select(chosen);
       return true;
     }

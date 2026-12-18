@@ -63,6 +63,7 @@ import { ModelMenu, effortLabels } from './model-menu.js';
 import { SkillSuggestions, useSkillSuggestions } from './skill-suggestions.js';
 
 const editorInset = 'px-1.5 py-1.5';
+const caretNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
 export function Composer({
   client,
@@ -259,7 +260,10 @@ export function Composer({
               setError('');
             }}
             onClick={(event) => mentions.syncCaret(event.currentTarget.selectionStart)}
-            onKeyUp={(event) => mentions.syncCaret(event.currentTarget.selectionStart)}
+            onKeyUp={(event) =>
+              caretNavigationKeys.has(event.key) &&
+              mentions.syncCaret(event.currentTarget.selectionStart)
+            }
             onFocus={(event) => {
               skills.setFocused(true);
               mentions.setFocused(true);
