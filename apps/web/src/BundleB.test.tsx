@@ -36,19 +36,26 @@ interface MockSession {
   workspaceId: string | null;
   title: string | null;
   isDraft?: boolean;
+  savingDraft?: boolean;
+  accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+  boundAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
   activeSubmissionId?: string;
   draft: string;
   messages: readonly [];
 }
 
 function createHarness({
+  mode = 'demo',
   sessions: initialSessions,
+  defaultAccessMode,
   activitySnapshot = {},
   stopImpl,
   sendImpl,
   listWorkspaceFilesImpl,
 }: {
+  mode?: 'demo' | 'connected';
   sessions: MockSession[];
+  defaultAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
   activitySnapshot?: ConversationActivity;
   stopImpl?: (sessionId: string, submissionId: string) => Promise<void>;
   sendImpl?: (sessionId: string, draft: string) => Promise<void>;
@@ -59,14 +66,14 @@ function createHarness({
   ) => Promise<WorkspaceFileListing>;
 }) {
   let sessions = initialSessions;
-  let snapshot = { sessions };
+  let snapshot = { sessions, defaultAccessMode };
   let activity = activitySnapshot;
   const workspacesSnapshot = [{ id: 'ws-1', name: 'Repo', path: '/repo' }];
   const listeners = new Set<() => void>();
   const activityListeners = new Set<() => void>();
 
   const notify = () => {
-    snapshot = { sessions };
+    snapshot = { sessions, defaultAccessMode };
     listeners.forEach((listener) => listener());
   };
 
@@ -84,7 +91,7 @@ function createHarness({
       });
 
       context.provide('conversation', {
-        mode: 'demo',
+        mode,
         initialSessionId: sessions[0]?.id,
         activity: {
           getSnapshot: () => activity,
@@ -354,4 +361,138 @@ test('uses authoritative Host activity for background sessions in Command Palett
   const optionRow = item.closest('[cmdk-item]');
   expect(optionRow).not.toBeNull();
   expect(optionRow).not.toHaveTextContent('Working');
+});
+
+test('prevents Tab mention selection from mutating draft during deferred Stop and send cancellation', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let resolveStop: (() => void) | undefined;
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Active chat',
+        activeSubmissionId: 'sub-1',
+        draft: 'submit @ma now',
+        messages: [],
+      },
+    ],
+    listWorkspaceFilesImpl: () =>
+      Promise.resolve({ items: [{ path: 'main.ts', kind: 'file' }], truncated: false }),
+    stopImpl: () =>
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: 'Stop and send' }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  textbox.focus();
+  textbox.setSelectionRange(10, 10);
+  fireEvent.click(textbox);
+  await screen.findByRole('option', { name: /main\.ts/ });
+
+  await user.click(screen.getByRole('button', { name: 'Stop and send' }));
+  await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
+
+  // Mention popup must be closed and Tab must not replace @ma while stopping.
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  fireEvent.keyDown(textbox, { key: 'Tab' });
+  expect(textbox).toHaveValue('submit @ma now');
+
+  resolveStop?.();
+  await waitFor(() => expect(harness.sentDrafts).toEqual(['submit @ma now']));
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: /Queue/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+});
+
+test('resumes mention autocomplete when editing a selected path immediately before a newline', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const listWorkspaceFiles = vi.fn<
+    (workspaceId: string, query: string, signal: AbortSignal) => Promise<WorkspaceFileListing>
+  >((_ws, query) =>
+    Promise.resolve({
+      items: query.startsWith('main')
+        ? [{ path: 'main.ts', kind: 'file' }]
+        : [{ path: 'main.ts', kind: 'file' }],
+      truncated: false,
+    }),
+  );
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Newline mention chat',
+        draft: '@ma\nnow',
+        messages: [],
+      },
+    ],
+    listWorkspaceFilesImpl: listWorkspaceFiles,
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  textbox.focus();
+  textbox.setSelectionRange(3, 3);
+  fireEvent.click(textbox);
+
+  const option = await screen.findByRole('option', { name: /main\.ts/ });
+  await user.click(option);
+  expect(textbox).toHaveValue('@main.ts\nnow');
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+
+  // Backspace deletes the trailing 's', which must clear dismissal and re-query 'main.t'.
+  textbox.focus();
+  fireEvent.change(textbox, { target: { value: '@main.t\nnow', selectionStart: 7 } });
+  await waitFor(() =>
+    expect(listWorkspaceFiles).toHaveBeenCalledWith('ws-1', 'main.t', expect.any(AbortSignal)),
+  );
+  expect(await screen.findByRole('option', { name: /main\.ts/ })).toBeInTheDocument();
+});
+
+test('keeps displaying bound Full access even when preset capabilities no longer include shell', async ({
+  onTestFinished,
+}) => {
+  const harness = createHarness({
+    mode: 'connected',
+    defaultAccessMode: 'read-only',
+    sessions: [
+      {
+        id: 'draft-1',
+        workspaceId: 'ws-1',
+        title: null,
+        isDraft: true,
+        savingDraft: true,
+        boundAccessMode: 'full-access',
+        draft: 'Retry me',
+        messages: [],
+      },
+    ],
+  });
+
+  const runtime = await harness.mount('/chat/draft-1');
+  onTestFinished(() => runtime.dispose());
+
+  const accessButton = await screen.findByRole('combobox', { name: 'Access mode' });
+  expect(accessButton).toHaveTextContent('Full access');
+  expect(accessButton).toBeDisabled();
 });

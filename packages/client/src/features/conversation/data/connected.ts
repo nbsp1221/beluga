@@ -548,6 +548,19 @@ function isDefinitiveSubmissionRejection(error: unknown): boolean {
   );
 }
 
+function resolveDraftAccessMode(
+  session: Session,
+  accessModes: readonly AccessMode[],
+  defaultAccessMode: AccessMode,
+): AccessMode {
+  const effectiveDefault = accessModes.includes(defaultAccessMode)
+    ? defaultAccessMode
+    : 'read-only';
+  return session.accessMode && accessModes.includes(session.accessMode)
+    ? session.accessMode
+    : effectiveDefault;
+}
+
 function createSubmissionClient({
   signal,
   request,
@@ -589,8 +602,11 @@ function createSubmissionClient({
 
   const syncLock = (id: string) => {
     const locked = isLocked(id);
+    const boundAccessMode = draftBindings.get(id)?.accessMode;
     update(id, (draft) =>
-      Boolean(draft.savingDraft) === locked ? draft : { ...draft, savingDraft: locked },
+      Boolean(draft.savingDraft) === locked && draft.boundAccessMode === boundAccessMode
+        ? draft
+        : { ...draft, savingDraft: locked, boundAccessMode },
     );
   };
 
@@ -635,7 +651,6 @@ function createSubmissionClient({
     }
     const accessModes = availableAccessModes(catalog.capabilities, preset.capabilities);
     const defaultAccessMode = getSnapshot().defaultAccessMode ?? 'read-only';
-    const preferredAccessMode = session.accessMode ?? defaultAccessMode;
 
     // Keep the first configuration bound until the Host accepts or rejects it.
     const binding = draftBindings.get(id) ?? {
@@ -643,14 +658,14 @@ function createSubmissionClient({
       workspaceId: session.workspaceId,
       agentPresetId: preset.id,
       agentPresetVersion: preset.version,
-      accessMode: accessModes.includes(preferredAccessMode) ? preferredAccessMode : 'read-only',
+      accessMode: resolveDraftAccessMode(session, accessModes, defaultAccessMode),
       runSettings:
         session.runSettings ??
         (defaultModel ? { model: defaultModel, effort: 'default' } : undefined),
     };
 
     draftBindings.set(id, binding);
-    update(id, (draft) => ({ ...draft, accessMode: binding.accessMode, savingDraft: true }));
+    update(id, (draft) => ({ ...draft, boundAccessMode: binding.accessMode, savingDraft: true }));
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
@@ -662,6 +677,7 @@ function createSubmissionClient({
         ...draft,
         ...created,
         isDraft: false,
+        boundAccessMode: undefined,
         savingDraft: isLocked(id),
         ...(workspaceRemoved
           ? { archivedAt: created.archivedAt ?? new Date().toISOString(), pinnedAt: null }

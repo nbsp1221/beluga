@@ -58,8 +58,12 @@ export function useMentionSuggestions(
   const listId = useId();
   const [focused, setFocused] = useState(false);
   const [caret, setCaret] = useState(session.draft.length);
-  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+
+  const isDismissed = (candidate: { start: number; query: string }) =>
+    dismissed?.start === candidate.start && dismissed.query === candidate.query;
+
   const [result, setResult] = useState<{
     key: string;
     items: readonly WorkspaceFileEntry[];
@@ -71,7 +75,7 @@ export function useMentionSuggestions(
   const listFiles = client.listWorkspaceFiles;
   const rawToken =
     enabled && focused && workspaceId && listFiles ? findMentionToken(session.draft, caret) : null;
-  const token = rawToken && rawToken.start !== dismissedAt ? rawToken : null;
+  const token = rawToken && !isDismissed(rawToken) ? rawToken : null;
   const activeQuery = token ? token.query : null;
   const queryKey = activeQuery !== null && workspaceId ? `${workspaceId}\0${activeQuery}` : null;
 
@@ -133,7 +137,7 @@ export function useMentionSuggestions(
     client.setDraft(session.id, nextText);
     setCaret(nextCaret);
     const remaining = findMentionToken(nextText, nextCaret);
-    setDismissedAt(remaining ? remaining.start : null);
+    setDismissed(remaining ? { start: remaining.start, query: remaining.query } : null);
     setResult(undefined);
     window.requestAnimationFrame(() => {
       const editor = editorRef.current;
@@ -146,7 +150,7 @@ export function useMentionSuggestions(
 
   const dismiss = () => {
     if (token) {
-      setDismissedAt(token.start);
+      setDismissed({ start: token.start, query: token.query });
     }
   };
 
@@ -213,16 +217,16 @@ export function useMentionSuggestions(
       const position = nextCaret ?? session.draft.length;
       setCaret(position);
       const active = findMentionToken(session.draft, position);
-      if (!active || active.start !== dismissedAt) {
-        setDismissedAt(null);
+      if (!active || !isDismissed(active)) {
+        setDismissed(null);
       }
     },
     changed(text: string, nextCaret: number | null) {
       const position = nextCaret ?? text.length;
       setCaret(position);
       const active = findMentionToken(text, position);
-      if (!active || active.start !== dismissedAt) {
-        setDismissedAt(null);
+      if (!active || !isDismissed(active)) {
+        setDismissed(null);
       }
       if (!active) {
         setResult(undefined);

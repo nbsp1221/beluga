@@ -57,7 +57,7 @@ import type { ConversationClient, DraftAttachment, QueuedMessage, Session } from
 import { useLayout } from '../../../workbench/contract.js';
 import { formatAttachmentSize } from '../data/attachments.js';
 import { type BusySendBehavior, useBusySendBehavior } from '../data/busy-send-preference.js';
-import { AccessMode, previewAccessModes } from './access-mode.js';
+import { AccessMode, previewAccessModes, resolveComposerAccessMode } from './access-mode.js';
 import { MentionSuggestions, useMentionSuggestions } from './mention-suggestions.js';
 import { ModelMenu, effortLabels } from './model-menu.js';
 import { SkillSuggestions, useSkillSuggestions } from './skill-suggestions.js';
@@ -98,11 +98,6 @@ export function Composer({
   const { mobile, viewportHeight } = useLayout();
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const showSkillSuggestions = skillsEnabled && !workspacePicker;
-  const skills = useSkillSuggestions(client, session, showSkillSuggestions);
-  const showMentionSuggestions =
-    !workspacePicker && Boolean(session.workspaceId && client.listWorkspaceFiles);
-  const mentions = useMentionSuggestions(client, session, showMentionSuggestions, editorRef);
   const busySendBehavior = useBusySendBehavior();
   const attachments = session.draftAttachments ?? [];
   const queuedMessages = session.queuedMessages ?? [];
@@ -122,32 +117,6 @@ export function Composer({
     changeAccessMode,
   } = useComposerRunSettings({ client, session, models, defaultModel });
 
-  const preview = client.mode === 'demo';
-  const effectiveDefaultAccessMode =
-    defaultAccessMode && accessModes.includes(defaultAccessMode) ? defaultAccessMode : 'read-only';
-  const accessMode = preview ? (
-    <AccessMode
-      mobile={mobile}
-      value={previewAccess}
-      options={previewAccessModes}
-      onChange={setPreviewAccess}
-      preview
-    />
-  ) : accessModes.length > 0 ? (
-    <AccessMode
-      mobile={mobile}
-      value={
-        session.accessMode && accessModes.includes(session.accessMode)
-          ? session.accessMode
-          : effectiveDefaultAccessMode
-      }
-      options={accessModes}
-      hostLabel={hostLabel}
-      disabled={accessSaving || Boolean(session.savingDraft)}
-      onChange={changeAccessMode}
-    />
-  ) : null;
-
   const submission = useComposerSubmission({
     client,
     session,
@@ -161,6 +130,38 @@ export function Composer({
     editorRef,
   });
   const { submitting, error, setError } = submission;
+
+  const showSkillSuggestions = skillsEnabled && !workspacePicker && !submitting;
+  const skills = useSkillSuggestions(client, session, showSkillSuggestions);
+  const showMentionSuggestions =
+    !workspacePicker && !submitting && Boolean(session.workspaceId && client.listWorkspaceFiles);
+  const mentions = useMentionSuggestions(client, session, showMentionSuggestions, editorRef);
+
+  const preview = client.mode === 'demo';
+  const { value: displayedAccessMode, options: displayedAccessOptions } = resolveComposerAccessMode(
+    session.accessMode,
+    session.boundAccessMode,
+    accessModes,
+    defaultAccessMode,
+  );
+  const accessMode = preview ? (
+    <AccessMode
+      mobile={mobile}
+      value={previewAccess}
+      options={previewAccessModes}
+      onChange={setPreviewAccess}
+      preview
+    />
+  ) : displayedAccessOptions.length > 0 ? (
+    <AccessMode
+      mobile={mobile}
+      value={displayedAccessMode}
+      options={displayedAccessOptions}
+      hostLabel={hostLabel}
+      disabled={accessSaving || Boolean(session.savingDraft)}
+      onChange={changeAccessMode}
+    />
+  ) : null;
 
   const { draggingFiles, addFiles, onPaste, dragHandlers } = useComposerFiles({
     enabled: Boolean(client.addDraftAttachments) && !submitting,

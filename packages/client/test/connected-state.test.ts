@@ -2552,11 +2552,129 @@ test('keeps bound draft access mode visible when default permission changes afte
   await client.setDefaultAccessMode?.('read-only');
   const lockedDraft = client.getSnapshot().sessions.find(({ id }) => id === draftId);
   expect(lockedDraft?.savingDraft).toBe(true);
-  expect(lockedDraft?.accessMode).toBe('full-access');
+  expect(lockedDraft?.boundAccessMode).toBe('full-access');
+  expect(lockedDraft?.accessMode).toBeUndefined();
 
   await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
     'network interrupted',
   );
   expect(createdModes).toEqual(['full-access', 'full-access']);
+  controller.abort();
+});
+
+test('releases inherited permission binding after definitive HTTP 400 and 409 rejections', async () => {
+  const controller = new AbortController();
+  const createdModes: unknown[] = [];
+  let presetCapabilities: string[] = ['file.read', 'file.write', 'shell'];
+  let defaultMode: 'full-access' | 'workspace-write' | 'read-only' = 'full-access';
+  let attempt = 0;
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      attempt += 1;
+      createdModes.push(
+        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
+      );
+      if (attempt === 1) {
+        return Promise.reject(new HostRequestError(400, 'Bad request'));
+      }
+      if (attempt === 2) {
+        presetCapabilities = ['file.read', 'file.write'];
+        return Promise.reject(new HostRequestError(409, 'Preset updated'));
+      }
+      return Promise.reject(new HostRequestError(400, 'Stop test'));
+    }
+    if (path === '/api/agent-presets' && method === 'GET') {
+      return Promise.resolve({
+        presets: [
+          {
+            id: 'standard',
+            version: 2,
+            name: 'Standard',
+            description: '',
+            instructions: 'Help.',
+            capabilities: presetCapabilities,
+          },
+        ],
+        capabilities: [
+          { id: 'file.read', name: 'Read', description: '', access: 'files' },
+          { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+          { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+        ],
+        defaultPresetId: 'standard',
+      });
+    }
+    if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
+      const nextMode = body && typeof body === 'object' && 'mode' in body ? body.mode : undefined;
+      if (
+        nextMode === 'read-only' ||
+        nextMode === 'workspace-write' ||
+        nextMode === 'full-access'
+      ) {
+        defaultMode = nextMode;
+      }
+      return Promise.resolve({ mode: defaultMode });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'full-access',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: presetCapabilities,
+        },
+      ],
+      capabilities: [
+        { id: 'file.read', name: 'Read', description: '', access: 'files' },
+        { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+        { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+      ],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  client.setDraft(draftId, 'Retry after definitive rejection');
+
+  // 1. Definitive HTTP 400 releases temporary full-access binding; lowering default to read-only applies.
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Bad request',
+  );
+  const after400 = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(after400?.savingDraft).toBe(false);
+  expect(after400?.boundAccessMode).toBeUndefined();
+  expect(after400?.accessMode).toBeUndefined();
+
+  await client.setDefaultAccessMode?.('read-only');
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Preset updated',
+  );
+
+  // 2. After HTTP 409 removes shell capability and default becomes workspace-write, retry submits workspace-write.
+  await client.setDefaultAccessMode?.('workspace-write');
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Stop test',
+  );
+  expect(createdModes).toEqual(['full-access', 'read-only', 'workspace-write']);
   controller.abort();
 });

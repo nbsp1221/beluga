@@ -93,6 +93,7 @@ export interface Session {
   savingDraft?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
+  boundAccessMode?: AccessMode;
   createdOrder?: number;
   pinnedAt?: string | null;
   archivedAt?: string | null;
