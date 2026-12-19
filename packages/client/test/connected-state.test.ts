@@ -2564,7 +2564,7 @@ test('keeps bound draft access mode visible when default permission changes afte
 
 test('releases inherited permission binding after definitive HTTP 400 and 409 rejections', async () => {
   const controller = new AbortController();
-  const createdModes: unknown[] = [];
+  const createdRequests: Array<{ accessMode?: unknown; agentPresetVersion?: unknown }> = [];
   let presetCapabilities: string[] = ['file.read', 'file.write', 'shell'];
   let defaultMode: 'full-access' | 'workspace-write' | 'read-only' = 'full-access';
   let attempt = 0;
@@ -2572,9 +2572,14 @@ test('releases inherited permission binding after definitive HTTP 400 and 409 re
   const request: HostRequest = (path, body, method) => {
     if (path === '/api/conversations' && (!method || method === 'POST')) {
       attempt += 1;
-      createdModes.push(
-        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
-      );
+      createdRequests.push({
+        accessMode:
+          body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
+        agentPresetVersion:
+          body && typeof body === 'object' && 'agentPresetVersion' in body
+            ? body.agentPresetVersion
+            : undefined,
+      });
       if (attempt === 1) {
         return Promise.reject(new HostRequestError(400, 'Bad request'));
       }
@@ -2584,7 +2589,7 @@ test('releases inherited permission binding after definitive HTTP 400 and 409 re
       }
       return Promise.reject(new HostRequestError(400, 'Stop test'));
     }
-    if (path === '/api/agent-presets' && method === 'GET') {
+    if (path === '/api/agent-presets' && (!method || method === 'GET')) {
       return Promise.resolve({
         presets: [
           {
@@ -2670,11 +2675,125 @@ test('releases inherited permission binding after definitive HTTP 400 and 409 re
     'Preset updated',
   );
 
-  // 2. After HTTP 409 removes shell capability and default becomes workspace-write, retry submits workspace-write.
+  // 2. After HTTP 409 refreshes preset to version 2 without shell and default becomes workspace-write, retry submits workspace-write.
   await client.setDefaultAccessMode?.('workspace-write');
   await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
     'Stop test',
   );
-  expect(createdModes).toEqual(['full-access', 'read-only', 'workspace-write']);
+  expect(createdRequests).toEqual([
+    { accessMode: 'full-access', agentPresetVersion: 1 },
+    { accessMode: 'read-only', agentPresetVersion: 1 },
+    { accessMode: 'workspace-write', agentPresetVersion: 2 },
+  ]);
+  controller.abort();
+});
+
+test('falls back to read-only when an explicit draft permission becomes unsupported and preserves binding on HTTP 502', async () => {
+  const controller = new AbortController();
+  const createdModes: unknown[] = [];
+  let presetCapabilities: string[] = ['file.read', 'file.write', 'shell'];
+  let attempt = 0;
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      attempt += 1;
+      createdModes.push(
+        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
+      );
+      if (attempt === 1) {
+        // Remove file.write while keeping shell; explicit workspace-write must fall back to read-only, never full-access.
+        presetCapabilities = ['file.read', 'shell'];
+        return Promise.reject(new HostRequestError(409, 'Preset updated'));
+      }
+      return Promise.reject(new HostRequestError(502, 'Bad Gateway'));
+    }
+    if (path === '/api/agent-presets' && (!method || method === 'GET')) {
+      return Promise.resolve({
+        presets: [
+          {
+            id: 'standard',
+            version: 2,
+            name: 'Standard',
+            description: '',
+            instructions: 'Help.',
+            capabilities: presetCapabilities,
+          },
+        ],
+        capabilities: [
+          { id: 'file.read', name: 'Read', description: '', access: 'files' },
+          { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+          { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+        ],
+        defaultPresetId: 'standard',
+      });
+    }
+    if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
+      return Promise.resolve({ mode: 'read-only' });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'full-access',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: presetCapabilities,
+        },
+      ],
+      capabilities: [
+        { id: 'file.read', name: 'Read', description: '', access: 'files' },
+        { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+        { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+      ],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  await client.setAccessMode?.(draftId, 'workspace-write');
+  client.setDraft(draftId, 'Keep restricted');
+
+  // 1. 409 drops file.write while shell remains; retry must fall back to read-only (never escalate to full-access).
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Preset updated',
+  );
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Bad Gateway',
+  );
+
+  // 2. Ambiguous HTTP 502 must retain the creation binding until catalog reconciliation confirms.
+  const secondDraft = await client.createSession('ws-1');
+  client.setDraft(secondDraft, 'Gateway ambiguous');
+  await expect(
+    client.send(secondDraft, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Bad Gateway');
+  await client.setDefaultAccessMode?.('read-only');
+  const held = client.getSnapshot().sessions.find(({ id }) => id === secondDraft);
+  expect(held?.savingDraft).toBe(true);
+  expect(held?.boundAccessMode).toBe('full-access');
+  await expect(
+    client.send(secondDraft, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Bad Gateway');
+
+  expect(createdModes).toEqual(['workspace-write', 'read-only', 'full-access', 'full-access']);
   controller.abort();
 });

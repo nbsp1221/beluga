@@ -553,12 +553,8 @@ function resolveDraftAccessMode(
   accessModes: readonly AccessMode[],
   defaultAccessMode: AccessMode,
 ): AccessMode {
-  const effectiveDefault = accessModes.includes(defaultAccessMode)
-    ? defaultAccessMode
-    : 'read-only';
-  return session.accessMode && accessModes.includes(session.accessMode)
-    ? session.accessMode
-    : effectiveDefault;
+  const candidate = session.accessMode ?? defaultAccessMode;
+  return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
 function createSubmissionClient({
@@ -692,7 +688,7 @@ function createSubmissionClient({
       const workspaceRemoved = !workspaces
         .getSnapshot()
         .some((item) => item.id === binding.workspaceId);
-      if (error instanceof HostRequestError) {
+      if (error instanceof HostRequestError && error.status >= 400 && error.status < 500) {
         draftBindings.delete(id);
         releaseFirstSend(id, lockToken);
         if (error.status === 409) {

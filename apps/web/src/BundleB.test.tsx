@@ -405,7 +405,13 @@ test('prevents Tab mention selection from mutating draft during deferred Stop an
   await user.click(screen.getByRole('button', { name: 'Stop and send' }));
   await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
 
-  // Mention popup must be closed and Tab must not replace @ma while stopping.
+  // Refocusing the read-only editor at @ma and waiting past the debounce must keep mentions closed and ignore Tab.
+  textbox.focus();
+  textbox.setSelectionRange(10, 10);
+  fireEvent.click(textbox);
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
   expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
   fireEvent.keyDown(textbox, { key: 'Tab' });
   expect(textbox).toHaveValue('submit @ma now');
@@ -419,20 +425,13 @@ test('prevents Tab mention selection from mutating draft during deferred Stop an
   await user.click(screen.getByRole('button', { name: 'Close' }));
 });
 
-test('resumes mention autocomplete when editing a selected path immediately before a newline', async ({
+test('keeps dismissed mentions closed on ArrowLeft and resumes autocomplete on Backspace before newline', async ({
   onTestFinished,
 }) => {
   const user = userEvent.setup();
   const listWorkspaceFiles = vi.fn<
     (workspaceId: string, query: string, signal: AbortSignal) => Promise<WorkspaceFileListing>
-  >((_ws, query) =>
-    Promise.resolve({
-      items: query.startsWith('main')
-        ? [{ path: 'main.ts', kind: 'file' }]
-        : [{ path: 'main.ts', kind: 'file' }],
-      truncated: false,
-    }),
-  );
+  >(() => Promise.resolve({ items: [{ path: 'main.ts', kind: 'file' }], truncated: false }));
 
   const harness = createHarness({
     sessions: [
@@ -460,13 +459,92 @@ test('resumes mention autocomplete when editing a selected path immediately befo
   expect(textbox).toHaveValue('@main.ts\nnow');
   expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
 
-  // Backspace deletes the trailing 's', which must clear dismissal and re-query 'main.t'.
+  // Caret-only ArrowLeft inside the completed token must keep suggestions closed.
   textbox.focus();
+  textbox.setSelectionRange(7, 7);
+  fireEvent.keyUp(textbox, { key: 'ArrowLeft' });
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+
+  // Backspace deletes the trailing 's', which must clear dismissal and re-query 'main.t'.
   fireEvent.change(textbox, { target: { value: '@main.t\nnow', selectionStart: 7 } });
   await waitFor(() =>
     expect(listWorkspaceFiles).toHaveBeenCalledWith('ws-1', 'main.t', expect.any(AbortSignal)),
   );
   expect(await screen.findByRole('option', { name: /main\.ts/ })).toBeInTheDocument();
+
+  // Escape dismissal followed by ArrowLeft inside the token must stay closed and allow Enter to send unchanged.
+  fireEvent.keyDown(textbox, { key: 'Escape' });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  textbox.setSelectionRange(6, 6);
+  fireEvent.keyUp(textbox, { key: 'ArrowLeft' });
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  fireEvent.keyDown(textbox, { key: 'Enter' });
+  await waitFor(() => expect(harness.sentDrafts).toEqual(['@main.t\nnow']));
+});
+
+test('does not transmit a replacement draft if chats are switched and edited during deferred Stop and send', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let resolveStop: (() => void) | undefined;
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Busy chat',
+        activeSubmissionId: 'sub-1',
+        draft: 'original prompt',
+        messages: [],
+      },
+      {
+        id: 's-2',
+        workspaceId: 'ws-1',
+        title: 'Other chat',
+        draft: '',
+        messages: [],
+      },
+    ],
+    stopImpl: () =>
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: 'Stop and send' }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+
+  await user.click(screen.getByRole('button', { name: 'Stop and send' }));
+  await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
+
+  // Switch away to Other chat, return to Busy chat while stop is still pending, and replace the draft.
+  await user.click(screen.getAllByRole('link', { name: /Other chat/i })[0]);
+  await user.click(screen.getAllByRole('link', { name: /Busy chat/i })[0]);
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  fireEvent.change(textbox, { target: { value: 'private replacement draft' } });
+
+  resolveStop?.();
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 100);
+  });
+  expect(harness.sentDrafts).toEqual([]);
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: /Queue/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
 });
 
 test('keeps displaying bound Full access even when preset capabilities no longer include shell', async ({

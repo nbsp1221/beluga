@@ -437,6 +437,7 @@ function useComposerSubmission({
     const state = { accepted: false };
     try {
       if (canStop && busySendBehavior === 'stop-and-send' && stopRun && submissionId) {
+        const draftKey = `${session.draft}\0${(session.draftAttachments ?? []).map((item) => item.id).join(',')}`;
         setStopping(true);
         try {
           await stopRun(session.id, submissionId);
@@ -445,6 +446,13 @@ function useComposerSubmission({
           return;
         } finally {
           setStopping(false);
+        }
+        const current = client.getSnapshot().sessions.find((item) => item.id === session.id);
+        const currentKey = current
+          ? `${current.draft}\0${(current.draftAttachments ?? []).map((item) => item.id).join(',')}`
+          : '';
+        if (currentKey !== draftKey) {
+          return;
         }
       }
       await client.send(session.id, {

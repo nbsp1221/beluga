@@ -28,13 +28,10 @@ export function resolveComposerAccessMode(
   accessMode: AccessModeId | undefined,
   boundAccessMode: AccessModeId | undefined,
   accessModes: readonly AccessModeId[],
-  defaultAccessMode?: AccessModeId,
+  defaultAccessMode: AccessModeId = 'read-only',
 ) {
-  const effectiveDefault =
-    defaultAccessMode && accessModes.includes(defaultAccessMode) ? defaultAccessMode : 'read-only';
-  const value =
-    boundAccessMode ??
-    (accessMode && accessModes.includes(accessMode) ? accessMode : effectiveDefault);
+  const candidate = accessMode ?? defaultAccessMode;
+  const value = boundAccessMode ?? (accessModes.includes(candidate) ? candidate : 'read-only');
   const options =
     boundAccessMode && !accessModes.includes(boundAccessMode)
       ? [...accessModes, boundAccessMode]
