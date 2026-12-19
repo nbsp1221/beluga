@@ -2,8 +2,10 @@ import { FlueApiError, FlueExecutionError } from '@flue/sdk';
 import { QueryClient } from '@tanstack/query-core';
 import {
   AGENT_SKILLS_PATH,
+  type AccessMode,
   CONVERSATION_PATH,
   type SessionSummary,
+  WORKSPACES_PATH,
   accessModeInputSchema,
   availableAccessModes,
   conversationFailureMessage,
@@ -11,6 +13,7 @@ import {
   runSettingsSchema,
   sessionSummarySchema,
   skillListingSchema,
+  workspaceFileListingSchema,
 } from '@workspace/protocol/host';
 import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
 import { v4 as uuid } from 'uuid';
@@ -51,6 +54,7 @@ export function createConnectedConversation({
   prefix,
   workspaceStorageKey = 'beluga:last-workspace',
   sessions,
+  defaultAccessMode = 'read-only',
   workspaces,
   agentPresets,
   modelProviders,
@@ -62,6 +66,7 @@ export function createConnectedConversation({
   prefix?: string;
   workspaceStorageKey?: string;
   sessions: readonly SessionSummary[];
+  defaultAccessMode?: AccessMode;
   workspaces: ConnectedWorkspaceClient;
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
@@ -103,6 +108,7 @@ export function createConnectedConversation({
   const initial = draftSession(preferredWorkspace(savedSessions));
   const { getSnapshot, publish, subscribe } = createStore<ConversationSnapshot>({
     sessions: [initial, ...savedSessions],
+    defaultAccessMode,
   });
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
@@ -199,7 +205,7 @@ export function createConnectedConversation({
     activity,
     getSnapshot,
     subscribe,
-    async listSkills(session, signal) {
+    async listSkills(session, requestSignal) {
       const params = new URLSearchParams();
       if (session.isDraft) {
         const state = agentPresets.getSnapshot();
@@ -215,7 +221,22 @@ export function createConnectedConversation({
         params.set('sessionId', session.id);
       }
       return skillListingSchema.parse(
-        await request(`${AGENT_SKILLS_PATH}?${params}`, undefined, 'GET', signal),
+        await request(`${AGENT_SKILLS_PATH}?${params}`, undefined, 'GET', requestSignal),
+      );
+    },
+    async listWorkspaceFiles(workspaceId, query, requestSignal) {
+      const params = new URLSearchParams();
+      if (query) {
+        params.set('q', query);
+      }
+      params.set('limit', '30');
+      return workspaceFileListingSchema.parse(
+        await request(
+          `${WORKSPACES_PATH}/${encodeURIComponent(workspaceId)}/files?${params}`,
+          undefined,
+          'GET',
+          AbortSignal.any([signal, requestSignal]),
+        ),
       );
     },
     createSession(workspaceId) {
@@ -241,7 +262,7 @@ export function createConnectedConversation({
         accessMode:
           session.workspaceId === workspaceId && session.agentPresetId === agentPresetId
             ? session.accessMode
-            : 'read-only',
+            : undefined,
       }));
     },
     async setRunSettings(id, settings) {
@@ -292,6 +313,14 @@ export function createConnectedConversation({
       }
       update(id, (item) => ({ ...item, accessMode }));
     },
+    async setDefaultAccessMode(mode) {
+      const saved = accessModeInputSchema.parse(
+        await request(`${CONVERSATION_PATH}/default-access-mode`, { mode }, 'PUT'),
+      ).mode;
+      catalogSync.markMutated();
+      const snapshot = getSnapshot();
+      publish({ ...snapshot, defaultAccessMode: saved });
+    },
     ...lifecycleActions,
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
@@ -301,40 +330,20 @@ export function createConnectedConversation({
       rememberWorkspace(
         getSnapshot().sessions.find((session) => session.id === id)?.workspaceId ?? null,
       );
-
-      const observation = connect(id).observe({
+      return observeConnectedSession({
+        id,
         signal,
-        live: 'sse',
+        connect,
+        update,
+        setActive: (next) => {
+          activeObservation = next;
+        },
+        clearActive: (current) => {
+          if (activeObservation === current) {
+            activeObservation = undefined;
+          }
+        },
       });
-      const current = { id, refresh: () => observation.refresh() };
-      activeObservation = current;
-      const unsubscribe = observation.subscribe(() => {
-        const { conversation: history } = observation.getSnapshot();
-        if (!history) {
-          return;
-        }
-        const submissionId = activeSubmissionId(history);
-        const completedSubmissionId = history.settlements.findLast(
-          ({ outcome }) => outcome === 'completed',
-        )?.submissionId;
-        const messages = conversationMessages(history, submissionId);
-        const firstTitle = firstMessageTitle(messages);
-        update(id, (session) => ({
-          ...session,
-          title: session.title ?? firstTitle ?? null,
-          messages,
-          activeSubmissionId: submissionId,
-          completedSubmissionId,
-        }));
-      });
-
-      return () => {
-        unsubscribe();
-        observation.close();
-        if (activeObservation === current) {
-          activeObservation = undefined;
-        }
-      };
     },
     observeUsage(id) {
       return observeConversationUsage({
@@ -348,6 +357,69 @@ export function createConnectedConversation({
     },
     send: submission.send,
     stop: submission.stop,
+  };
+}
+
+function observeConnectedSession({
+  id,
+  signal,
+  connect,
+  update,
+  setActive,
+  clearActive,
+}: {
+  id: string;
+  signal: AbortSignal;
+  connect: (id: string) => ReturnType<typeof connectConversation>;
+  update: UpdateSession;
+  setActive: (current: { id: string; refresh(): void }) => void;
+  clearActive: (current: { id: string; refresh(): void }) => void;
+}) {
+  const observation = connect(id).observe({
+    signal,
+    live: 'sse',
+  });
+  const current = { id, refresh: () => observation.refresh() };
+  setActive(current);
+  const unsubscribe = observation.subscribe(() => {
+    const { conversation: history } = observation.getSnapshot();
+    if (!history) {
+      return;
+    }
+    const submissionId = activeSubmissionId(history);
+    const completedSubmissionId = history.settlements.findLast(
+      ({ outcome }) => outcome === 'completed',
+    )?.submissionId;
+    const messages = conversationMessages(history, submissionId);
+    const firstTitle = firstMessageTitle(messages);
+    const observedIds = new Set<string>();
+    for (const message of history.messages) {
+      if (message.submissionId) {
+        observedIds.add(message.submissionId);
+      }
+    }
+    for (const settlement of history.settlements) {
+      observedIds.add(settlement.submissionId);
+    }
+    update(id, (session) => {
+      const remainingQueued = session.queuedMessages?.filter(
+        (item) => !observedIds.has(item.submissionId),
+      );
+      return {
+        ...session,
+        title: session.title ?? firstTitle ?? null,
+        messages,
+        activeSubmissionId: submissionId,
+        completedSubmissionId,
+        queuedMessages: remainingQueued?.length ? remainingQueued : undefined,
+      };
+    });
+  });
+
+  return () => {
+    unsubscribe();
+    observation.close();
+    clearActive(current);
   };
 }
 
@@ -476,6 +548,15 @@ function isDefinitiveSubmissionRejection(error: unknown): boolean {
   );
 }
 
+function resolveDraftAccessMode(
+  session: Session,
+  accessModes: readonly AccessMode[],
+  defaultAccessMode: AccessMode,
+): AccessMode {
+  const candidate = session.accessMode ?? defaultAccessMode;
+  return accessModes.includes(candidate) ? candidate : 'read-only';
+}
+
 function createSubmissionClient({
   signal,
   request,
@@ -517,8 +598,11 @@ function createSubmissionClient({
 
   const syncLock = (id: string) => {
     const locked = isLocked(id);
+    const boundAccessMode = draftBindings.get(id)?.accessMode;
     update(id, (draft) =>
-      Boolean(draft.savingDraft) === locked ? draft : { ...draft, savingDraft: locked },
+      Boolean(draft.savingDraft) === locked && draft.boundAccessMode === boundAccessMode
+        ? draft
+        : { ...draft, savingDraft: locked, boundAccessMode },
     );
   };
 
@@ -562,6 +646,7 @@ function createSubmissionClient({
       throw new Error('Choose an available agent preset.');
     }
     const accessModes = availableAccessModes(catalog.capabilities, preset.capabilities);
+    const defaultAccessMode = getSnapshot().defaultAccessMode ?? 'read-only';
 
     // Keep the first configuration bound until the Host accepts or rejects it.
     const binding = draftBindings.get(id) ?? {
@@ -569,17 +654,14 @@ function createSubmissionClient({
       workspaceId: session.workspaceId,
       agentPresetId: preset.id,
       agentPresetVersion: preset.version,
-      accessMode:
-        session.accessMode && accessModes.includes(session.accessMode)
-          ? session.accessMode
-          : 'read-only',
+      accessMode: resolveDraftAccessMode(session, accessModes, defaultAccessMode),
       runSettings:
         session.runSettings ??
         (defaultModel ? { model: defaultModel, effort: 'default' } : undefined),
     };
 
     draftBindings.set(id, binding);
-    syncLock(id);
+    update(id, (draft) => ({ ...draft, boundAccessMode: binding.accessMode, savingDraft: true }));
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
@@ -591,6 +673,7 @@ function createSubmissionClient({
         ...draft,
         ...created,
         isDraft: false,
+        boundAccessMode: undefined,
         savingDraft: isLocked(id),
         ...(workspaceRemoved
           ? { archivedAt: created.archivedAt ?? new Date().toISOString(), pinnedAt: null }
@@ -605,7 +688,7 @@ function createSubmissionClient({
       const workspaceRemoved = !workspaces
         .getSnapshot()
         .some((item) => item.id === binding.workspaceId);
-      if (error instanceof HostRequestError) {
+      if (error instanceof HostRequestError && error.status >= 400 && error.status < 500) {
         draftBindings.delete(id);
         releaseFirstSend(id, lockToken);
         if (error.status === 409) {
@@ -710,13 +793,36 @@ function createSubmissionClient({
       for (const item of draftAttachments) {
         revokeDraftAttachment(item);
       }
-      update(id, (session) => ({
-        ...session,
-        savingDraft: isLocked(id),
-        draft: session.draft.trim() === text ? '' : session.draft,
-        draftAttachments: (session.draftAttachments ?? []).filter((item) => !sentIds.has(item.id)),
-      }));
+      const queuedSubmissionId = receipt.submissionId;
+      update(id, (current) => {
+        const shouldQueueIndicator =
+          Boolean(current.activeSubmissionId) &&
+          Boolean(queuedSubmissionId) &&
+          current.activeSubmissionId !== queuedSubmissionId &&
+          !(current.queuedMessages ?? []).some((item) => item.submissionId === queuedSubmissionId);
+        return {
+          ...current,
+          savingDraft: isLocked(id),
+          draft: current.draft.trim() === text ? '' : current.draft,
+          draftAttachments: (current.draftAttachments ?? []).filter(
+            (item) => !sentIds.has(item.id),
+          ),
+          ...(shouldQueueIndicator
+            ? {
+                queuedMessages: [
+                  ...(current.queuedMessages ?? []),
+                  {
+                    submissionId: queuedSubmissionId,
+                    text,
+                    attachmentCount: draftAttachments.length,
+                  },
+                ],
+              }
+            : {}),
+        };
+      });
       refreshActive(id);
+      options.onAccepted?.();
 
       try {
         await client.wait(receipt, { signal });
@@ -732,12 +838,30 @@ function createSubmissionClient({
         ) {
           throw error;
         }
+      } finally {
+        if (queuedSubmissionId) {
+          update(id, (current) => {
+            if (!current.queuedMessages?.some((item) => item.submissionId === queuedSubmissionId)) {
+              return current;
+            }
+            const remaining = current.queuedMessages.filter(
+              (item) => item.submissionId !== queuedSubmissionId,
+            );
+            return {
+              ...current,
+              queuedMessages: remaining.length ? remaining : undefined,
+            };
+          });
+        }
       }
     },
     async stop(id, submissionId) {
       const client = connect(id);
       const { aborted } = await client.abort({ signal });
       if (aborted) {
+        update(id, (current) =>
+          current.queuedMessages?.length ? { ...current, queuedMessages: undefined } : current,
+        );
         try {
           await client.read(submissionId, { signal });
         } catch (error) {

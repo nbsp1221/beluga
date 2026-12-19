@@ -1,0 +1,576 @@
+import type { ConversationActivity, WorkspaceFileListing } from '@workspace/protocol/host';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createConversationPlugin } from '@workspace/client/conversation';
+import { workbenchClient } from '@workspace/client/workbench';
+import { type Plugin, createRuntime } from '@workspace/runtime';
+import { ThemeProvider } from '@workspace/ui/components/theme-provider';
+import { TooltipProvider } from '@workspace/ui/components/tooltip';
+import { MemoryRouter } from 'react-router';
+import { afterAll, beforeAll, expect, test, vi } from 'vitest';
+import { App } from './App.tsx';
+
+const scrollIntoViewDescriptor = Object.getOwnPropertyDescriptor(
+  Element.prototype,
+  'scrollIntoView',
+);
+
+beforeAll(() => {
+  Object.defineProperty(Element.prototype, 'scrollIntoView', {
+    configurable: true,
+    writable: true,
+    value: vi.fn(),
+  });
+});
+
+afterAll(() => {
+  if (scrollIntoViewDescriptor) {
+    Object.defineProperty(Element.prototype, 'scrollIntoView', scrollIntoViewDescriptor);
+  } else {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+interface MockSession {
+  id: string;
+  workspaceId: string | null;
+  title: string | null;
+  isDraft?: boolean;
+  savingDraft?: boolean;
+  accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+  boundAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
+  activeSubmissionId?: string;
+  draft: string;
+  messages: readonly [];
+}
+
+function createHarness({
+  mode = 'demo',
+  sessions: initialSessions,
+  defaultAccessMode,
+  activitySnapshot = {},
+  stopImpl,
+  sendImpl,
+  listWorkspaceFilesImpl,
+}: {
+  mode?: 'demo' | 'connected';
+  sessions: MockSession[];
+  defaultAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
+  activitySnapshot?: ConversationActivity;
+  stopImpl?: (sessionId: string, submissionId: string) => Promise<void>;
+  sendImpl?: (sessionId: string, draft: string) => Promise<void>;
+  listWorkspaceFilesImpl?: (
+    workspaceId: string,
+    query: string,
+    signal: AbortSignal,
+  ) => Promise<WorkspaceFileListing>;
+}) {
+  let sessions = initialSessions;
+  let snapshot = { sessions, defaultAccessMode };
+  let activity = activitySnapshot;
+  const workspacesSnapshot = [{ id: 'ws-1', name: 'Repo', path: '/repo' }];
+  const listeners = new Set<() => void>();
+  const activityListeners = new Set<() => void>();
+
+  const notify = () => {
+    snapshot = { sessions, defaultAccessMode };
+    listeners.forEach((listener) => listener());
+  };
+
+  const sentDrafts: string[] = [];
+  const stopCalls: Array<{ sessionId: string; submissionId: string }> = [];
+
+  const dataPlugin: Plugin = {
+    id: 'test-data',
+    provides: ['conversation', 'workspaces'],
+    setup(context) {
+      context.provide('workspaces', {
+        getSnapshot: () => workspacesSnapshot,
+        subscribe: () => () => undefined,
+        addWorkspace: () => 'ws-1',
+      });
+
+      context.provide('conversation', {
+        mode,
+        initialSessionId: sessions[0]?.id,
+        activity: {
+          getSnapshot: () => activity,
+          subscribe: (listener) => {
+            activityListeners.add(listener);
+            return () => activityListeners.delete(listener);
+          },
+          observe: () => () => undefined,
+          acknowledge: () => Promise.resolve(),
+        },
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        createSession: () => 'new-session',
+        setDraft: (id, draft) => {
+          sessions = sessions.map((session) =>
+            session.id === id ? { ...session, draft } : session,
+          );
+          notify();
+        },
+        listWorkspaceFiles: listWorkspaceFilesImpl,
+        stop: async (sessionId, submissionId) => {
+          stopCalls.push({ sessionId, submissionId });
+          if (stopImpl) {
+            await stopImpl(sessionId, submissionId);
+          }
+        },
+        send: async (sessionId, options) => {
+          const current = sessions.find((session) => session.id === sessionId);
+          const draft = current?.draft ?? '';
+          sentDrafts.push(draft);
+          if (sendImpl) {
+            await sendImpl(sessionId, draft);
+          }
+          sessions = sessions.map((session) =>
+            session.id === sessionId ? { ...session, draft: '' } : session,
+          );
+          notify();
+          options.onAccepted?.();
+        },
+      });
+    },
+  };
+
+  return {
+    sentDrafts,
+    stopCalls,
+    setActiveSubmission(sessionId: string, submissionId: string | undefined) {
+      sessions = sessions.map((session) =>
+        session.id === sessionId ? { ...session, activeSubmissionId: submissionId } : session,
+      );
+      notify();
+    },
+    setActivity(next: ConversationActivity) {
+      activity = next;
+      activityListeners.forEach((listener) => listener());
+    },
+    async mount(initialEntry: string) {
+      const runtime = await createRuntime([
+        workbenchClient,
+        dataPlugin,
+        createConversationPlugin(false),
+      ]);
+      render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={[initialEntry]}>
+              <App views={runtime.get('views')} />
+            </MemoryRouter>
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+      return runtime;
+    },
+  };
+}
+
+test('locks composer draft edits during deferred Stop and send cancellation', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let resolveStop: (() => void) | undefined;
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Active chat',
+        activeSubmissionId: 'sub-1',
+        draft: '',
+        messages: [],
+      },
+    ],
+    stopImpl: () =>
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  // Switch busy-send setting to "Stop and send" via Settings -> General.
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  const busySelect = await screen.findByRole('combobox', { name: 'Send behavior while busy' });
+  await user.click(busySelect);
+  await user.click(await screen.findByRole('option', { name: 'Stop and send' }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+
+  const textbox = await screen.findByRole('textbox', { name: 'Message' });
+  textbox.focus();
+  await user.keyboard('submit this');
+  expect(textbox).toHaveValue('submit this');
+  await user.click(screen.getByRole('button', { name: 'Stop and send' }));
+
+  await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
+  expect(textbox).toHaveAttribute('readonly');
+
+  // Attempting to mutate the draft while cancellation is still pending must not overwrite submission.
+  fireEvent.change(textbox, { target: { value: 'private next draft' } });
+  expect(textbox).toHaveValue('submit this');
+
+  resolveStop?.();
+  await waitFor(() => expect(harness.sentDrafts).toEqual(['submit this']));
+
+  // Restore default busy-send preference so subsequent tests start cleanly.
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: /Queue/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+});
+
+test('ignores auto-repeated Escape and requires fresh confirmation when active submission changes', async ({
+  onTestFinished,
+}) => {
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Active chat',
+        activeSubmissionId: 'sub-1',
+        draft: '',
+        messages: [],
+      },
+    ],
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+  await screen.findByRole('textbox', { name: 'Message' });
+
+  // Holding Escape fires repeat=true; must not trigger stop.
+  fireEvent.keyDown(window, { key: 'Escape', repeat: false });
+  fireEvent.keyDown(window, { key: 'Escape', repeat: true });
+  expect(harness.stopCalls).toHaveLength(0);
+
+  // Switching active submission from sub-1 to sub-2 invalidates the pending confirmation for sub-1.
+  act(() => {
+    harness.setActiveSubmission('s-1', 'sub-2');
+  });
+  fireEvent.keyDown(window, { key: 'Escape', repeat: false });
+  expect(harness.stopCalls).toHaveLength(0);
+
+  // A second distinct Escape for the same sub-2 now stops sub-2.
+  fireEvent.keyDown(window, { key: 'Escape', repeat: false });
+  await waitFor(() =>
+    expect(harness.stopCalls).toEqual([{ sessionId: 's-1', submissionId: 'sub-2' }]),
+  );
+});
+
+test('keeps mention suggestions closed after selecting before existing whitespace and discloses truncated listings', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const listWorkspaceFiles = vi.fn<
+    (workspaceId: string, query: string, signal: AbortSignal) => Promise<WorkspaceFileListing>
+  >((_ws, query) => {
+    if (query === 'missing') {
+      return Promise.resolve({ items: [], truncated: true });
+    }
+    return Promise.resolve({
+      items: [{ path: 'main.ts', kind: 'file' }],
+      truncated: false,
+    });
+  });
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Mention chat',
+        draft: '@ma now',
+        messages: [],
+      },
+    ],
+    listWorkspaceFilesImpl: listWorkspaceFiles,
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  textbox.focus();
+  textbox.setSelectionRange(3, 3);
+  fireEvent.click(textbox);
+
+  await waitFor(() =>
+    expect(listWorkspaceFiles).toHaveBeenCalledWith('ws-1', 'ma', expect.any(AbortSignal)),
+  );
+  const option = await screen.findByRole('option', { name: /main\.ts/ });
+  await user.click(option);
+
+  expect(textbox).toHaveValue('@main.ts now');
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 250);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+
+  // Truncated empty listing must disclose that some workspace files could not be listed.
+  textbox.focus();
+  fireEvent.change(textbox, { target: { value: '@missing', selectionStart: 8 } });
+  const notices = await screen.findAllByText(/Some workspace files could not be listed/i);
+  expect(notices.length).toBeGreaterThanOrEqual(1);
+});
+
+test('uses authoritative Host activity for background sessions in Command Palette', async ({
+  onTestFinished,
+}) => {
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 'current',
+        workspaceId: 'ws-1',
+        title: 'Current chat',
+        draft: '',
+        messages: [],
+      },
+      {
+        id: 'bg-done',
+        workspaceId: 'ws-1',
+        title: 'Finished background chat',
+        activeSubmissionId: 'stale-sub',
+        draft: '',
+        messages: [],
+      },
+    ],
+    activitySnapshot: {
+      'bg-done': {
+        running: false,
+        lastActivityAt: '2026-12-19T00:00:00.000Z',
+      },
+    },
+  });
+
+  const runtime = await harness.mount('/chat/current');
+  onTestFinished(() => runtime.dispose());
+  await screen.findByRole('textbox', { name: 'Message' });
+
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  const dialog = await screen.findByRole('dialog');
+  const item = await within(dialog).findByText('Finished background chat');
+  const optionRow = item.closest('[cmdk-item]');
+  expect(optionRow).not.toBeNull();
+  expect(optionRow).not.toHaveTextContent('Working');
+});
+
+test('prevents Tab mention selection from mutating draft during deferred Stop and send cancellation', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let resolveStop: (() => void) | undefined;
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Active chat',
+        activeSubmissionId: 'sub-1',
+        draft: 'submit @ma now',
+        messages: [],
+      },
+    ],
+    listWorkspaceFilesImpl: () =>
+      Promise.resolve({ items: [{ path: 'main.ts', kind: 'file' }], truncated: false }),
+    stopImpl: () =>
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: 'Stop and send' }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  textbox.focus();
+  textbox.setSelectionRange(10, 10);
+  fireEvent.click(textbox);
+  await screen.findByRole('option', { name: /main\.ts/ });
+
+  await user.click(screen.getByRole('button', { name: 'Stop and send' }));
+  await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
+
+  // Refocusing the read-only editor at @ma and waiting past the debounce must keep mentions closed and ignore Tab.
+  textbox.focus();
+  textbox.setSelectionRange(10, 10);
+  fireEvent.click(textbox);
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  fireEvent.keyDown(textbox, { key: 'Tab' });
+  expect(textbox).toHaveValue('submit @ma now');
+
+  resolveStop?.();
+  await waitFor(() => expect(harness.sentDrafts).toEqual(['submit @ma now']));
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: /Queue/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+});
+
+test('keeps dismissed mentions closed on ArrowLeft and resumes autocomplete on Backspace before newline', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const listWorkspaceFiles = vi.fn<
+    (workspaceId: string, query: string, signal: AbortSignal) => Promise<WorkspaceFileListing>
+  >(() => Promise.resolve({ items: [{ path: 'main.ts', kind: 'file' }], truncated: false }));
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Newline mention chat',
+        draft: '@ma\nnow',
+        messages: [],
+      },
+    ],
+    listWorkspaceFilesImpl: listWorkspaceFiles,
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  textbox.focus();
+  textbox.setSelectionRange(3, 3);
+  fireEvent.click(textbox);
+
+  const option = await screen.findByRole('option', { name: /main\.ts/ });
+  await user.click(option);
+  expect(textbox).toHaveValue('@main.ts\nnow');
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+
+  // Caret-only ArrowLeft inside the completed token must keep suggestions closed.
+  textbox.focus();
+  textbox.setSelectionRange(7, 7);
+  fireEvent.keyUp(textbox, { key: 'ArrowLeft' });
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+
+  // Backspace deletes the trailing 's', which must clear dismissal and re-query 'main.t'.
+  fireEvent.change(textbox, { target: { value: '@main.t\nnow', selectionStart: 7 } });
+  await waitFor(() =>
+    expect(listWorkspaceFiles).toHaveBeenCalledWith('ws-1', 'main.t', expect.any(AbortSignal)),
+  );
+  expect(await screen.findByRole('option', { name: /main\.ts/ })).toBeInTheDocument();
+
+  // Escape dismissal followed by ArrowLeft inside the token must stay closed and allow Enter to send unchanged.
+  fireEvent.keyDown(textbox, { key: 'Escape' });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  textbox.setSelectionRange(6, 6);
+  fireEvent.keyUp(textbox, { key: 'ArrowLeft' });
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 200);
+  });
+  expect(screen.queryByRole('listbox', { name: 'Workspace files' })).not.toBeInTheDocument();
+  fireEvent.keyDown(textbox, { key: 'Enter' });
+  await waitFor(() => expect(harness.sentDrafts).toEqual(['@main.t\nnow']));
+});
+
+test('does not transmit a replacement draft if chats are switched and edited during deferred Stop and send', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let resolveStop: (() => void) | undefined;
+
+  const harness = createHarness({
+    sessions: [
+      {
+        id: 's-1',
+        workspaceId: 'ws-1',
+        title: 'Busy chat',
+        activeSubmissionId: 'sub-1',
+        draft: 'original prompt',
+        messages: [],
+      },
+      {
+        id: 's-2',
+        workspaceId: 'ws-1',
+        title: 'Other chat',
+        draft: '',
+        messages: [],
+      },
+    ],
+    stopImpl: () =>
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+  });
+
+  const runtime = await harness.mount('/chat/s-1');
+  onTestFinished(() => runtime.dispose());
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: 'Stop and send' }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+
+  await user.click(screen.getByRole('button', { name: 'Stop and send' }));
+  await waitFor(() => expect(harness.stopCalls).toHaveLength(1));
+
+  // Switch away to Other chat, return to Busy chat while stop is still pending, and replace the draft.
+  await user.click(screen.getAllByRole('link', { name: /Other chat/i })[0]);
+  await user.click(screen.getAllByRole('link', { name: /Busy chat/i })[0]);
+  const textbox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  fireEvent.change(textbox, { target: { value: 'private replacement draft' } });
+
+  resolveStop?.();
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 100);
+  });
+  expect(harness.sentDrafts).toEqual([]);
+
+  fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+  await user.click(await screen.findByRole('combobox', { name: 'Send behavior while busy' }));
+  await user.click(await screen.findByRole('option', { name: /Queue/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+});
+
+test('keeps displaying bound Full access even when preset capabilities no longer include shell', async ({
+  onTestFinished,
+}) => {
+  const harness = createHarness({
+    mode: 'connected',
+    defaultAccessMode: 'read-only',
+    sessions: [
+      {
+        id: 'draft-1',
+        workspaceId: 'ws-1',
+        title: null,
+        isDraft: true,
+        savingDraft: true,
+        boundAccessMode: 'full-access',
+        draft: 'Retry me',
+        messages: [],
+      },
+    ],
+  });
+
+  const runtime = await harness.mount('/chat/draft-1');
+  onTestFinished(() => runtime.dispose());
+
+  const accessButton = await screen.findByRole('combobox', { name: 'Access mode' });
+  expect(accessButton).toHaveTextContent('Full access');
+  expect(accessButton).toBeDisabled();
+});

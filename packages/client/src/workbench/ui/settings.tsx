@@ -1,3 +1,4 @@
+import type { ViewRegistry } from '@workspace/runtime/react';
 import { Button } from '@workspace/ui/components/button';
 import {
   Dialog,
@@ -27,13 +28,36 @@ import {
 } from '@workspace/ui/components/select';
 import { useTheme } from '@workspace/ui/components/theme-provider';
 import { Settings as SettingsIcon } from 'lucide-react';
-import { useId, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  createElement,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { SettingsSection } from '../destinations.js';
 import { PlannedSetting } from '../../settings/planned-setting.js';
+import { subscribeToEmptyStore } from '../../state/store.js';
 
 const themes = { light: 'Light', dark: 'Dark', system: 'System' };
 
-function GeneralSettings() {
+function OptionalSlot({
+  views,
+  name,
+  fallback,
+}: {
+  views?: ViewRegistry;
+  name: string;
+  fallback: ReactNode;
+}) {
+  const component = useSyncExternalStore(views?.subscribe ?? subscribeToEmptyStore, () =>
+    views?.get(name),
+  );
+  return component ? createElement(component) : fallback;
+}
+
+function GeneralSettings({ views }: { views?: ViewRegistry }) {
   const { theme, setTheme } = useTheme();
   const themeId = useId();
   return (
@@ -95,9 +119,15 @@ function GeneralSettings() {
             description="Choose when the work summary collapses automatically."
           />
           <FieldSeparator />
-          <PlannedSetting
-            label="Send behavior while busy"
-            description="Choose how a new message is handled while the agent is working."
+          <OptionalSlot
+            views={views}
+            name="settings-general-busy-send"
+            fallback={
+              <PlannedSetting
+                label="Send behavior while busy"
+                description="Choose how a new message is handled while the agent is working."
+              />
+            }
           />
         </FieldGroup>
       </FieldSet>
@@ -105,9 +135,15 @@ function GeneralSettings() {
       <FieldSet>
         <FieldLegend>Agent defaults</FieldLegend>
         <FieldGroup>
-          <PlannedSetting
-            label="Default permission"
-            description="Choose the initial permission for new chats."
+          <OptionalSlot
+            views={views}
+            name="settings-general-default-permission"
+            fallback={
+              <PlannedSetting
+                label="Default permission"
+                description="Choose the initial permission for new chats."
+              />
+            }
           />
         </FieldGroup>
       </FieldSet>
@@ -119,8 +155,9 @@ function GeneralSettings() {
             <FieldContent>
               <FieldTitle>Keyboard shortcuts</FieldTitle>
               <FieldDescription>
-                Open Settings anytime with Ctrl+, (Cmd+, on macOS). Custom shortcuts are not
-                available yet.
+                Command Palette: Ctrl+K (⌘K) · New session: Ctrl+Shift+O / Ctrl+N (⌘⇧O / ⌘N) ·
+                Toggle sidebar: Ctrl+B (⌘B) · Settings: Ctrl+, (⌘,) · Stop response: press Esc
+                twice. Custom shortcuts are not available yet.
               </FieldDescription>
             </FieldContent>
             <Button variant="outline" disabled className="touch-target">
@@ -135,6 +172,7 @@ function GeneralSettings() {
 
 export function Settings({
   sections,
+  views,
   mobile,
   triggerClassName,
   open,
@@ -142,6 +180,7 @@ export function Settings({
   requestedSection,
 }: {
   sections: readonly SettingsSection[];
+  views?: ViewRegistry;
   mobile: boolean;
   triggerClassName?: string;
   open?: boolean;
@@ -258,7 +297,7 @@ export function Settings({
                 )}
               </div>
               <div className="min-h-0 min-w-0 flex-1 scrollbar-gutter-stable overflow-y-auto px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:px-6 md:pt-5 md:pb-6">
-                <entry.component />
+                {entry.id === 'general' ? <GeneralSettings views={views} /> : <entry.component />}
               </div>
             </section>
           ))}

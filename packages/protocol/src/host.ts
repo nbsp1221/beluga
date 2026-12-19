@@ -125,6 +125,7 @@ export const productRoutes = {
   abortConversation: { method: 'POST', path: `${CONVERSATION_PATH}/:id/abort` },
   setRunSettings: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/run-settings` },
   setAccessMode: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/access-mode` },
+  setDefaultAccessMode: { method: 'PUT', path: `${CONVERSATION_PATH}/default-access-mode` },
   usage: { method: 'GET', path: `${CONVERSATION_PATH}/:id/usage` },
   trajectory: { method: 'GET', path: `${CONVERSATION_PATH}/:id/trajectory` },
   modelInput: { method: 'GET', path: `${CONVERSATION_PATH}/:id/trajectory/:submissionId/:modelId` },
@@ -138,6 +139,7 @@ export const productRoutes = {
   disconnectProvider: { method: 'DELETE', path: `${PROVIDERS_PATH}/:id` },
   setDefaultModel: { method: 'PUT', path: `${PROVIDERS_PATH}/default-model` },
   browseFolders: { method: 'GET', path: WORKSPACE_FOLDERS_PATH },
+  listWorkspaceFiles: { method: 'GET', path: `${WORKSPACES_PATH}/:id/files` },
   addWorkspace: { method: 'POST', path: WORKSPACES_PATH },
   removeWorkspace: { method: 'DELETE', path: `${WORKSPACES_PATH}/:id` },
 } as const;
@@ -362,6 +364,16 @@ export const workspaceFoldersSchema = z.object({
   folders: z.array(z.object({ name: z.string(), path: z.string() })),
 });
 
+export const workspaceFileEntrySchema = z.object({
+  path: z.string().min(1),
+  kind: z.enum(['file', 'directory']),
+});
+
+export const workspaceFileListingSchema = z.object({
+  items: z.array(workspaceFileEntrySchema),
+  truncated: z.boolean(),
+});
+
 export const agentPresetIdSchema = z
   .string()
   .min(1)
@@ -506,6 +518,7 @@ export const conversationCatalogSchema = z.object({
   sessions: z.array(sessionSummarySchema),
   models: z.array(modelOptionSchema),
   defaultModel: z.string().nullable(),
+  defaultAccessMode: accessModeSchema.default('read-only'),
 });
 
 export const hostStatusSchema = z.object({
@@ -592,6 +605,8 @@ export type DesktopConnectionsList = z.infer<typeof desktopConnectionsListSchema
 export type SshBootstrapStage = z.infer<typeof sshBootstrapStageSchema>;
 export type DesktopConnectionStreamEvent = z.infer<typeof desktopConnectionStreamEventSchema>;
 export type WorkspaceFolders = z.infer<typeof workspaceFoldersSchema>;
+export type WorkspaceFileEntry = z.infer<typeof workspaceFileEntrySchema>;
+export type WorkspaceFileListing = z.infer<typeof workspaceFileListingSchema>;
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
 export type AgentPresetId = z.infer<typeof agentPresetIdSchema>;
 export type AgentPresetInput = z.infer<typeof agentPresetInputSchema>;

@@ -396,6 +396,7 @@ export function Conversation({
                       : undefined
                   }
                   accessModes={accessModes}
+                  defaultAccessMode={snapshot.defaultAccessMode}
                   hostLabel={hostLabel}
                   models={models?.models}
                   defaultModel={models?.defaultModel}

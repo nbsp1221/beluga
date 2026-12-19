@@ -1,7 +1,7 @@
 ---
 status: current
 owner: maintainers
-last_reviewed: 2026-12-17
+last_reviewed: 2026-12-18
 ---
 
 # 현재 아키텍처
@@ -37,7 +37,7 @@ Chat에 저장된 답변 본문이 있으면 뷰와 Markdown 렌더러를 같은
 
 대화 뷰는 전환에 필요한 모듈을 준비하는 함수를 등록할 수 있다. 탭을 활성화하면 준비를 즉시 시작한다. 마우스를 올리거나 키보드로 포커스한 상태가 50 ms 이어져도 준비를 시작하고, 그전에 벗어나면 예약을 취소한다. Trajectory에 직접 진입하면 Chat 탭과 상호작용하기 전까지 Chat 모듈을 요청하지 않는다.
 
-Workbench는 `views`와 `destinations`를 제공하고 `main`을 등록한다. 목적지 registry는 경로·탐색 항목·선택적 sidebar, 문맥 패널과 설정 섹션을 관리한다. Conversation은 Chats 목적지·sidebar를 등록하고 `conversationViews`를 제공한다. Chat과 Trajectory는 각각 자기 뷰를 등록한다. Files는 문맥 패널을, 연결 모드의 Providers와 Agent presets는 각각 자기 설정 섹션을 등록한다.
+Workbench는 `views`와 `destinations`를 제공하고 `main`을 등록한다. 목적지 registry는 경로·탐색 항목·선택적 sidebar, 문맥 패널과 설정 섹션을 관리한다. Workbench는 전역 `Ctrl/Cmd+,`(Settings)와 `Ctrl/Cmd+B`(사이드바 토글) 단축키를 소유하며, `ViewRegistry` 슬롯(`workbench-overlay`, `settings-general-busy-send`, `settings-general-default-permission`)으로 기능 오버레이와 일반 설정 컨트롤을 역방향 의존성 없이 합성한다. Conversation은 Chats 목적지·sidebar와 [Command Palette](../packages/client/src/features/conversation/shell/command-palette.tsx)(`Ctrl/Cmd+K`, 새 세션 `Ctrl/Cmd+Shift+O`·`Ctrl/Cmd+N`, 안전 중단 `Esc` 2회) 및 일반 설정 슬롯을 등록하고 `conversationViews`를 제공한다. Chat과 Trajectory는 각각 자기 뷰를 등록한다. Files는 문맥 패널을, 연결 모드의 Providers와 Agent presets는 각각 자기 설정 섹션을 등록한다.
 
 sidebar는 component와 description을 함께 등록하며 제목은 목적지 label을 사용한다. 문맥 패널도 label·description을 등록한다. Workbench는 이 정보를 화면과 모달의 접근 가능한 이름·설명에 사용하고 Chats·Files의 문구를 직접 소유하지 않는다. 기능 간 연결은 기능의 `contract.ts`에 선언한 서비스와 Workbench의 레이아웃 훅을 통해 이루어진다.
 
@@ -45,7 +45,7 @@ sidebar는 component와 description을 함께 등록하며 제목은 목적지 l
 
 [Host 조립](../packages/host-server/src/product.ts)은 [HTTP 라우터 플러그인](../packages/host-plugins/src/http/host.ts)과 상태 라우트를 기본으로 두고, 연결 설정이 있을 때 인증·인증 라우트 래퍼(`apiRoutes`), Workspace, Trajectory, 모델 공급자, 에이전트 기능 플러그인, Agent presets와 Flue 하네스를 추가한다. 각 Host 플러그인은 자기 API 라우트를 `httpRoutes` 또는 `apiRoutes`에 등록하고 종료 시 해제한다. Workspace는 인증된 폴더 API와 소비자별 계약을 제공한다. 하네스는 세션 실행과 대화 API, 도구 플러그인은 세션의 경로·프리셋 기능·권한 조회, Trajectory는 세션 존재 조회를 사용한다. 필요한 서비스가 빠지면 시작을 거부한다. `/api/status`는 Host 가용성만 보고한다.
 
-[카탈로그 모듈](../packages/host-plugins/src/workspace/catalog.ts)이 파일 경로, 현재 스키마 초기화(기존 DB의 `workspaces.archived_at`, `sessions.pinned_at`, `sessions.archived_at` 컬럼 자동 마이그레이션 포함), 세션의 모델·Effort·고정·보관 상태와 기본 모델 저장을 소유한다. Host는 플러그인 수명 동안 연결을 유지한다. 기본값 변경은 새 대화에 적용되며 저장된 세션 설정은 세션의 명령으로 바꾼다.
+[카탈로그 모듈](../packages/host-plugins/src/workspace/catalog.ts)이 파일 경로, 현재 스키마 초기화(기존 DB의 `workspaces.archived_at`, `sessions.pinned_at`, `sessions.archived_at` 컬럼 자동 마이그레이션 포함), 세션의 모델·Effort·고정·보관 상태와 `model_preferences` JSON의 기본 모델·기본 실행 권한(`defaultAccessMode`) 저장을 소유한다. Host는 플러그인 수명 동안 연결을 유지한다. 기본값 변경은 새 대화에 적용되며 저장된 세션 설정은 세션의 명령으로 바꾼다.
 
 [모델 공급자 플러그인](../packages/host-plugins/src/model-providers/host.ts)은 공급자 연결 수명과 `/api/providers` 라우트를 소유하고 [공급자 계약](../packages/host-plugins/src/model-providers/contract.ts)을 통해 Flue 공급자 등록과 Trajectory 모델 컨텍스트 조회를 연결한다.
 
@@ -85,7 +85,7 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 새 대화의 워크스페이스는 현재 화면에서 지정한 폴더를 우선한다. 지정이 없으면 브라우저에 기억한 마지막 선택, 가장 최근에 생성된 저장 세션의 폴더, 가장 최근에 등록된 폴더 순으로 고른다. 기억한 폴더가 현재 Host 목록에 있을 때만 사용하며, 저장 위치는 브라우저별 로컬 환경설정이다.
 
-[Workspace Host](../packages/host-plugins/src/workspace/host.ts)는 로그인한 사용자에게 Host 홈에서 시작하는 폴더 탐색과 절대 경로 입력을 제공한다. 별도 허용 목록은 두지 않는다. 목록은 하위 폴더만 반환하며 링크는 입력 경로로 검증할 수 있다. Host에서 확인 가능한 기존 디렉터리를 정규 경로로 등록한다. 동일 경로는 같은 ID를 반환하고 이름이 같아도 경로가 다르면 별개다. 카탈로그는 실제 폴더 경로를 필수로 저장한다. 새 대화에서 폴더를 고르기 전 상태는 웹 초안에만 존재한다. 연결된 폴더가 사라지거나 다른 경로로 바뀌면 새 세션 생성을 거절하고 이력은 보존한다.
+[Workspace Host](../packages/host-plugins/src/workspace/host.ts)는 로그인한 사용자에게 Host 홈에서 시작하는 폴더 탐색과 절대 경로 입력, 그리고 등록된 워크스페이스의 파일·폴더 멘션 탐색(`GET /api/workspaces/:id/files`)을 제공한다. [파일 탐색 모듈](../packages/host-plugins/src/workspace/files.ts)은 `git ls-files`를 우선 사용하고 비-Git 환경에서는 `ignore` 라이브러리 기반 BFS 탐색으로 폴백하며, 5초 TTL `LRUCache`와 `fuzzysort`로 퍼지 랭킹을 계산한다. 별도 허용 목록은 두지 않는다. 목록은 하위 폴더만 반환하며 링크는 입력 경로로 검증할 수 있다. Host에서 확인 가능한 기존 디렉터리를 정규 경로로 등록한다. 동일 경로는 같은 ID를 반환하고 이름이 같아도 경로가 다르면 별개다. 카탈로그는 실제 폴더 경로를 필수로 저장한다. 새 대화에서 폴더를 고르기 전 상태는 웹 초안에만 존재한다. 연결된 폴더가 사라지거나 다른 경로로 바뀌면 새 세션 생성을 거절하고 이력은 보존한다.
 
 [하네스 Host](../packages/host-plugins/src/harness/host.ts)는 카탈로그로 세션을 확인하고, Flue SQLite에 대화와 제출 기록·첨부 바이트를 저장한다. 세션 제목은 첫 입력이 수락될 때까지 NULL이며 화면에서 기본 문구를 표시하고, 텍스트 없이 첨부만 보낸 첫 입력은 첫 첨부 파일명(또는 유형 기본 문구)을 제목으로 사용한다. 세션·워크스페이스 수명 주기 API(`PATCH /api/conversations/:id`로 이름 변경·고정·보관·복원, `DELETE /api/workspaces/:id`로 디스크 파일을 건드리지 않는 워크스페이스 소프트 제거 및 소속 세션 보관)도 함께 소유한다. Flue의 append-only 계약과 DSH 관례에 맞춰 세션 영구 삭제 대신 보관·복원만 제공하며, `GET /api/conversations` 단일 카탈로그가 활성·보관 세션 요약과 SQLite 생성 순번(`createdOrder`)을 함께 반환한다. 보관된 세션 복원 시 제거된 부모 워크스페이스도 함께 복원해 고아 세션을 방지하며, 같은 폴더를 다시 추가하면 워크스페이스가 복원된다. 실행 중이거나 메시지 접수(admission) 중인 세션의 보관·워크스페이스 제거와 보관된 세션으로의 메시지 전송은 모두 `409`로 거부하고, 워크스페이스 제거 시 클라이언트의 미전송 초안은 삭제하지 않고 폴더 연결만 해제한다. 연결 Host는 플러그인을 시작하기 전에 프로세스 소유권을 획득한다. 이 경계는 Trajectory의 시작 복구와 Flue의 프로세스 전역 공급자 등록을 함께 보호한다. 종료 시 런타임과 공급자를 정리한 뒤 소유권을 반환한다. 워크스페이스 등록은 세션의 소속을 정한다.
 
@@ -111,9 +111,9 @@ runtime은 setup 전 중복 ID·중복 제공자·누락 의존성·순환을 �
 
 모델 호출은 본문을 일반 도구 결과로 받고, 사용자 호출은 출처가 붙은 컨텍스트로 받는다. 사용자 호출의 본문은 해당 응답에서 사용하고, 이후 요청에는 같은 응답에서 본문 뒤에 정상 모델 단계가 기록된 경우에 포함한다. 정상 모델 단계가 사용한 본문은 일반 대화 이력과 함께 압축된다. 압축 경계는 Flue 기본 규칙으로 정한다. 아직 사용되지 않은 본문은 요약 입력에서 제외하고, 보존된 이력에 있으면 같은 응답의 재시도에서 사용한다. 압축 후에는 현재 목록으로 스킬을 다시 호출할 수 있다. Trajectory는 확정된 모델 입력과 도구 결과를 기록한다. [DSH 스킬 동작](https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/docs/subsystems/skills.md#L198-L204) · [Host 운영](hosting.md#agent-skills)
 
-모든 세션은 같은 Flue 라우터를 사용한다. 웹의 새 대화 목록은 카탈로그의 최신 프리셋을 표시한다. 새 세션의 기본 권한은 Read only다. [세션 카탈로그](../packages/host-plugins/src/workspace/catalog.ts)는 고정된 프리셋 버전과 선택한 실행 권한을 세션별로 SQLite에 저장한다. 웹에서 Full access를 선택할 때는 명시적 확인이 필요하다. 저장된 권한은 브라우저를 닫거나 같은 데이터 디렉터리로 Host를 재시작해도 유지되며, 낮은 권한으로 변경하면 그 값이 저장된다. Host는 프리셋과 실행 모드의 교집합을 모델에 노출하고, 변경·셸 호출 직전에도 권한을 확인한다.
+모든 세션은 같은 Flue 라우터를 사용한다. 웹의 새 대화 목록은 카탈로그의 최신 프리셋을 표시한다. 새 대화의 기본 권한은 Host가 `PUT /api/conversations/default-access-mode`로 저장하는 `defaultAccessMode`(초기값 `read-only`)를 따르며, 선택한 프리셋이 해당 모드를 지원하지 않으면 자동으로 `read-only`로 폴백한다. [세션 카탈로그](../packages/host-plugins/src/workspace/catalog.ts)는 고정된 프리셋 버전과 선택한 실행 권한을 세션별로 SQLite에 저장한다. 웹에서 Full access를 개별 세션이나 기본 권한으로 선택할 때는 명시적 확인이 필요하다. 저장된 권한은 브라우저를 닫거나 같은 데이터 디렉터리로 Host를 재시작해도 유지되며, 낮은 권한으로 변경하면 그 값이 저장된다. Host는 프리셋과 실행 모드의 교집합을 모델에 노출하고, 변경·셸 호출 직전에도 권한을 확인한다.
 
-Flue 관찰의 미완료 사용자 제출은 실행 중 상태로 투영한다. 첫 텍스트가 보이면 대기 표시를 없애고, 중단 버튼은 제출 종료까지 유지한다. [Flue의 중단 API](https://flueframework.com/docs/reference/agent-api/)는 인증된 세션 라우트를 통해 현재 실행과 그 대화의 대기열을 중단한다. 제출 종료는 Flue가 기록한 결과로 확인한다. Host는 인증과 Flue 제출에 동일한 외부 origin을 전달한다. Flue가 반환하는 스트림 주소는 프록시 내부 연결과 무관하게 이 origin을 사용한다.
+Flue 관찰의 가장 먼저 미완료인 사용자 제출(`activeSubmissionId`)을 실행 중 호스트 제출로 투영해, 대기 메시지가 턴 경계 스티어링(`applyQueuedJoins`)으로 합류해도 실행 중 응답의 상태를 유지한다. 응답 중 사용자가 새 메시지를 보내면 클라이언트 로컬 설정(`Send behavior while busy`: 기본 `Queue` 또는 `Stop and send`)에 따라 Flue의 영속 대기열로 바로 접수(스트림 반영 전까지 Composer 위 `Queued` 스트립 표시)하거나 현재 실행을 중단한 뒤 전송한다. 첫 텍스트가 보이면 대기 표시를 없애고, 중단 버튼은 제출 종료까지 유지한다. [Flue의 중단 API](https://flueframework.com/docs/reference/agent-api/)는 인증된 세션 라우트를 통해 현재 실행과 그 대화의 대기열을 중단한다. 제출 종료는 Flue가 기록한 결과로 확인한다. Host는 인증과 Flue 제출에 동일한 외부 origin을 전달한다. Flue가 반환하는 스트림 주소는 프록시 내부 연결과 무관하게 이 origin을 사용한다.
 
 Host의 [Trajectory 플러그인](../packages/host-plugins/src/trajectory/host.ts)은 Flue가 시작 중 미완료 제출을 정리하기 전에 관찰을 등록한다. 종료 시 Harness의 Flue runtime을 먼저 멈추고 관찰을 해제한 뒤 DB를 닫는다. Trajectory는 [Flue 관찰 어댑터](../packages/host-plugins/src/trajectory/flue-recorder.ts)에서 공개 실행 이벤트를 정규화하고, [Beluga SQLite 기록](../packages/host-plugins/src/trajectory/store.ts)에 전송·모델 요청·도구 호출을 보관한다. Trajectory가 이력·모델 입력·사용량 [라우트](../packages/host-plugins/src/trajectory/http.ts)를 소유하고 `apiRoutes`에 Harness의 대화 위임 라우트보다 먼저 매칭되도록 등록한다. 화면은 [HTTP 계약](../packages/protocol/src/host.ts)으로 기록을 읽는다. 새 실행부터 기록하고 예전 Flue 이력을 Trajectory로 변환하지 않는다. 제출 결과와 개별 도구 결과를 분리한다. 관찰 가능한 첫 출력의 시간은 공급자의 내부 첫 토큰 시각과 구분한다.
 

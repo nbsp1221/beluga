@@ -15,7 +15,11 @@ export function createWorkbenchPlugin(defaultSidebarOpen?: boolean): Plugin {
       context.provide('destinations', destinations);
       context.onDispose(
         views.register('main', () => (
-          <Workbench destinations={destinations} defaultSidebarOpen={defaultSidebarOpen} />
+          <Workbench
+            destinations={destinations}
+            views={views}
+            defaultSidebarOpen={defaultSidebarOpen}
+          />
         )),
       );
     },

@@ -1,6 +1,9 @@
 import type { FlueConversationMessage } from '@flue/sdk';
 import { expect, test } from 'vitest';
-import { conversationMessages } from '../src/features/conversation/data/flue-client.js';
+import {
+  activeSubmissionId,
+  conversationMessages,
+} from '../src/features/conversation/data/flue-client.js';
 
 test('Chat keeps visible assistant parts in order and distinguishes unfinished tool calls', () => {
   const assistant: FlueConversationMessage = {
@@ -133,4 +136,54 @@ test('Chat keeps one activity row across pending, streaming and settlement', () 
     { id: 'input' },
     { id: 'turn:submission', activity: { state: 'aborted', durationMs: undefined } },
   ]);
+});
+
+test('Chat keeps the earliest unsettled host submission active when a queued follow-up joins mid-turn', () => {
+  const firstUser: FlueConversationMessage = {
+    id: 'user-1',
+    submissionId: 'sub-1',
+    role: 'user',
+    purpose: 'user',
+    display: 'visible',
+    timestamp: '2026-12-18T00:00:00Z',
+    parts: [{ type: 'text', text: 'First task', state: 'done' }],
+  };
+  const assistant: FlueConversationMessage = {
+    id: 'assistant-1',
+    submissionId: 'sub-1',
+    role: 'assistant',
+    purpose: 'assistant',
+    display: 'visible',
+    parts: [{ type: 'text', text: 'Working on first task...', state: 'streaming' }],
+  };
+  const joinedUser: FlueConversationMessage = {
+    id: 'user-2',
+    submissionId: 'sub-2',
+    role: 'user',
+    purpose: 'user',
+    display: 'visible',
+    timestamp: '2026-12-18T00:00:05Z',
+    parts: [{ type: 'text', text: 'Also check tests', state: 'done' }],
+  };
+
+  const state = {
+    conversationId: 'conversation',
+    messages: [firstUser, assistant, joinedUser],
+    settlements: [],
+  };
+  const runningId = activeSubmissionId(state);
+  expect(runningId).toBe('sub-1');
+
+  const projected = conversationMessages(state, runningId);
+  expect(projected).toHaveLength(3);
+  expect(projected[1]).toMatchObject({
+    id: 'turn:sub-1',
+    role: 'assistant',
+    activity: { state: 'running' },
+  });
+  expect(projected[2]).toMatchObject({
+    id: 'user-2',
+    role: 'user',
+    text: 'Also check tests',
+  });
 });

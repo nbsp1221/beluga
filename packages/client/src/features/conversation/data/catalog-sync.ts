@@ -136,6 +136,7 @@ function reconcileSavedSession(
     ...summary,
     title: summary.title ?? firstMessageTitle(existing.messages) ?? null,
     isDraft: false,
+    boundAccessMode: undefined,
     savingDraft,
     createdOrder: summary.createdOrder ?? existing.createdOrder,
     pinnedAt: summary.pinnedAt ?? null,
@@ -227,13 +228,17 @@ export function createCatalogSync({
             ? null
             : session.workspaceId;
         const savingDraft = isFirstSendLocked(session.id);
-        return workspaceId === session.workspaceId && Boolean(session.savingDraft) === savingDraft
+        const boundAccessMode = draftBindings.get(session.id)?.accessMode;
+        return workspaceId === session.workspaceId &&
+          Boolean(session.savingDraft) === savingDraft &&
+          session.boundAccessMode === boundAccessMode
           ? session
-          : { ...session, workspaceId, savingDraft };
+          : { ...session, workspaceId, savingDraft, boundAccessMode };
       });
 
     publish({
       ...current,
+      defaultAccessMode: catalog.defaultAccessMode,
       sessions: [
         ...retainedLocal,
         ...catalog.sessions.map((summary) => {

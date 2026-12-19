@@ -164,7 +164,22 @@ export function createDemoConversation(
         draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
       }));
     },
-    send(id) {
+    listWorkspaceFiles(_workspaceId, query) {
+      const sampleFiles = [
+        { path: 'README.md', kind: 'file' as const },
+        { path: 'package.json', kind: 'file' as const },
+        { path: 'src', kind: 'directory' as const },
+        { path: 'src/app.tsx', kind: 'file' as const },
+        { path: 'src/components', kind: 'directory' as const },
+        { path: 'src/components/composer.tsx', kind: 'file' as const },
+      ];
+      const term = query.trim().toLowerCase();
+      const items = term
+        ? sampleFiles.filter((item) => item.path.toLowerCase().includes(term))
+        : sampleFiles;
+      return Promise.resolve({ items, truncated: false });
+    },
+    send(id, options) {
       update(id, (session) => {
         const text = session.draft.trim();
         const draftAttachments = session.draftAttachments ?? [];
@@ -205,6 +220,7 @@ export function createDemoConversation(
           ],
         };
       });
+      options.onAccepted?.();
       return Promise.resolve();
     },
   };

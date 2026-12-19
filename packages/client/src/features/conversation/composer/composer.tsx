@@ -15,6 +15,7 @@ import {
   AttachmentTitle,
   AttachmentTrigger,
 } from '@workspace/ui/components/attachment';
+import { Badge } from '@workspace/ui/components/badge';
 import { Button } from '@workspace/ui/components/button';
 import {
   Dialog,
@@ -52,14 +53,17 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { ConversationClient, DraftAttachment, Session } from '../contract.js';
+import type { ConversationClient, DraftAttachment, QueuedMessage, Session } from '../contract.js';
 import { useLayout } from '../../../workbench/contract.js';
 import { formatAttachmentSize } from '../data/attachments.js';
-import { AccessMode, previewAccessModes } from './access-mode.js';
+import { type BusySendBehavior, useBusySendBehavior } from '../data/busy-send-preference.js';
+import { AccessMode, previewAccessModes, resolveComposerAccessMode } from './access-mode.js';
+import { MentionSuggestions, useMentionSuggestions } from './mention-suggestions.js';
 import { ModelMenu, effortLabels } from './model-menu.js';
 import { SkillSuggestions, useSkillSuggestions } from './skill-suggestions.js';
 
 const editorInset = 'px-1.5 py-1.5';
+const caretNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
 export function Composer({
   client,
@@ -69,6 +73,7 @@ export function Composer({
   blocked,
   workspacePicker,
   accessModes,
+  defaultAccessMode,
   hostLabel,
   models,
   defaultModel,
@@ -84,6 +89,7 @@ export function Composer({
     onOpen(this: void): void;
   };
   accessModes: readonly AccessModeId[];
+  defaultAccessMode?: AccessModeId;
   hostLabel?: string;
   models?: readonly ModelOption[];
   defaultModel?: string | null;
@@ -92,9 +98,9 @@ export function Composer({
   const { mobile, viewportHeight } = useLayout();
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const showSkillSuggestions = skillsEnabled && !workspacePicker;
-  const skills = useSkillSuggestions(client, session, showSkillSuggestions);
+  const busySendBehavior = useBusySendBehavior();
   const attachments = session.draftAttachments ?? [];
+  const queuedMessages = session.queuedMessages ?? [];
   const [previewAttachment, setPreviewAttachment] = useState<DraftAttachment | null>(null);
 
   const {
@@ -111,7 +117,33 @@ export function Composer({
     changeAccessMode,
   } = useComposerRunSettings({ client, session, models, defaultModel });
 
+  const submission = useComposerSubmission({
+    client,
+    session,
+    mode,
+    attachmentsCount: attachments.length,
+    blocked,
+    settingsSaving,
+    accessSaving,
+    needsModel,
+    busySendBehavior,
+    editorRef,
+  });
+  const { submitting, error, setError } = submission;
+
+  const showSkillSuggestions = skillsEnabled && !workspacePicker && !submitting;
+  const skills = useSkillSuggestions(client, session, showSkillSuggestions);
+  const showMentionSuggestions =
+    !workspacePicker && !submitting && Boolean(session.workspaceId && client.listWorkspaceFiles);
+  const mentions = useMentionSuggestions(client, session, showMentionSuggestions, editorRef);
+
   const preview = client.mode === 'demo';
+  const { value: displayedAccessMode, options: displayedAccessOptions } = resolveComposerAccessMode(
+    session.accessMode,
+    session.boundAccessMode,
+    accessModes,
+    defaultAccessMode,
+  );
   const accessMode = preview ? (
     <AccessMode
       mobile={mobile}
@@ -120,49 +152,19 @@ export function Composer({
       onChange={setPreviewAccess}
       preview
     />
-  ) : accessModes.length > 0 ? (
+  ) : displayedAccessOptions.length > 0 ? (
     <AccessMode
       mobile={mobile}
-      value={
-        session.accessMode && accessModes.includes(session.accessMode)
-          ? session.accessMode
-          : 'read-only'
-      }
-      options={accessModes}
+      value={displayedAccessMode}
+      options={displayedAccessOptions}
       hostLabel={hostLabel}
       disabled={accessSaving || Boolean(session.savingDraft)}
       onChange={changeAccessMode}
     />
   ) : null;
 
-  const [submitting, setSubmitting] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [error, setError] = useState('');
-  const submissionId = session.activeSubmissionId;
-  const stopRun = client.stop;
-  const canStop = Boolean(stopRun && submissionId);
-  const sendingBlocked = blocked || settingsSaving || accessSaving || needsModel;
-  const showStopAction = canStop || stopping;
-  const showProgress = stopping || (submitting && !canStop);
-
-  const stop = async () => {
-    if (!stopRun || !submissionId || stopping) {
-      return;
-    }
-
-    setStopping(true);
-    setError('');
-    try {
-      await stopRun(session.id, submissionId);
-    } catch {
-      setError('Could not stop the response. Try again.');
-    } finally {
-      setStopping(false);
-    }
-  };
-
   const { draggingFiles, addFiles, onPaste, dragHandlers } = useComposerFiles({
-    enabled: Boolean(client.addDraftAttachments),
+    enabled: Boolean(client.addDraftAttachments) && !submitting,
     onAdd: (files) => {
       const validationError = client.addDraftAttachments?.(session.id, files);
       setError(validationError ?? '');
@@ -170,40 +172,22 @@ export function Composer({
     onDropFocus: () => editorRef.current?.focus(),
   });
 
-  const send = async () => {
-    if (submitting || showStopAction || sendingBlocked) {
-      return;
-    }
-    if (!session.draft.trim() && attachments.length === 0) {
-      setError('Write a message or attach a file before sending.');
-      editorRef.current?.focus();
-      return;
-    }
-
-    setSubmitting(true);
-    setError('');
-    try {
-      await client.send(session.id, { mode, attachments: [] });
-    } catch (error) {
-      setError(
-        error instanceof Error && error.message
-          ? error.message
-          : 'Unable to send this message. Try again.',
-      );
-    } finally {
-      setSubmitting(false);
-      editorRef.current?.focus();
-    }
-  };
+  const activePopup =
+    skills.items.length > 0
+      ? { listId: skills.listId, current: skills.current }
+      : mentions.open && mentions.items.length > 0
+        ? { listId: mentions.listId, current: mentions.current }
+        : undefined;
 
   return (
     <form
       className="@container w-full"
       onSubmit={(event) => {
         event.preventDefault();
-        void send();
+        void submission.send();
       }}
     >
+      {queuedMessages.length > 0 && <QueuedMessagesStrip items={queuedMessages} />}
       <div
         role="group"
         aria-label="Message composer"
@@ -216,8 +200,12 @@ export function Composer({
           <ComposerAttachments
             attachments={attachments}
             mobile={mobile}
+            disabled={submitting}
             onPreview={setPreviewAttachment}
             onRemove={(attachmentId) => {
+              if (submitting) {
+                return;
+              }
               client.removeDraftAttachment?.(session.id, attachmentId);
               setError('');
               editorRef.current?.focus();
@@ -225,6 +213,7 @@ export function Composer({
           />
         )}
         <SkillSuggestions suggestions={skills} />
+        <MentionSuggestions suggestions={mentions} />
         {workspacePicker ? (
           <Button
             type="button"
@@ -240,10 +229,12 @@ export function Composer({
           <Textarea
             ref={editorRef}
             aria-label="Message"
-            aria-autocomplete={showSkillSuggestions ? 'list' : undefined}
-            aria-controls={skills.items.length ? skills.listId : undefined}
+            aria-autocomplete={showSkillSuggestions || showMentionSuggestions ? 'list' : undefined}
+            aria-controls={activePopup?.listId}
             aria-activedescendant={
-              skills.current < 0 ? undefined : `${skills.listId}-${skills.current}`
+              activePopup && activePopup.current >= 0
+                ? `${activePopup.listId}-${activePopup.current}`
+                : undefined
             }
             aria-describedby={error ? 'message-error' : undefined}
             aria-invalid={Boolean(error)}
@@ -255,17 +246,34 @@ export function Composer({
             }
             placeholder="Describe what you want to build…"
             enterKeyHint={mobile ? 'enter' : 'send'}
+            readOnly={submitting}
             value={session.draft}
             onChange={(event) => {
+              if (submitting) {
+                return;
+              }
               client.setDraft(session.id, event.target.value);
               skills.changed(event.target.value);
+              mentions.changed(event.target.value, event.target.selectionStart);
               setError('');
             }}
-            onFocus={() => skills.setFocused(true)}
-            onBlur={() => skills.setFocused(false)}
+            onClick={(event) => mentions.syncCaret(event.currentTarget.selectionStart)}
+            onKeyUp={(event) =>
+              caretNavigationKeys.has(event.key) &&
+              mentions.syncCaret(event.currentTarget.selectionStart)
+            }
+            onFocus={(event) => {
+              skills.setFocused(true);
+              mentions.setFocused(true);
+              mentions.syncCaret(event.currentTarget.selectionStart);
+            }}
+            onBlur={() => {
+              skills.setFocused(false);
+              mentions.setFocused(false);
+            }}
             onPaste={onPaste}
             onKeyDown={(event) => {
-              if (skills.keyDown(event)) {
+              if (skills.keyDown(event) || mentions.keyDown(event)) {
                 return;
               }
               if (
@@ -275,7 +283,7 @@ export function Composer({
                 !mobile
               ) {
                 event.preventDefault();
-                void send();
+                void submission.send();
               }
             }}
           />
@@ -335,13 +343,15 @@ export function Composer({
               />
             )}
             <ComposerActionButton
-              stopping={stopping}
+              stopping={submission.stopping}
               submitting={submitting}
-              canStop={canStop}
-              showStopAction={showStopAction}
-              showProgress={showProgress}
-              sendingBlocked={sendingBlocked}
-              onStop={() => void stop()}
+              canStop={submission.canStop}
+              hasDraft={submission.hasDraft}
+              busySendBehavior={busySendBehavior}
+              showStopAction={submission.showStopAction}
+              showProgress={submission.showProgress}
+              sendingBlocked={submission.sendingBlocked}
+              onStop={() => void submission.stop()}
             />
           </div>
         </div>
@@ -357,6 +367,130 @@ export function Composer({
       />
     </form>
   );
+}
+
+function useComposerSubmission({
+  client,
+  session,
+  mode,
+  attachmentsCount,
+  blocked,
+  settingsSaving,
+  accessSaving,
+  needsModel,
+  busySendBehavior,
+  editorRef,
+}: {
+  client: ConversationClient;
+  session: Session;
+  mode: string;
+  attachmentsCount: number;
+  blocked: boolean;
+  settingsSaving: boolean;
+  accessSaving: boolean;
+  needsModel: boolean;
+  busySendBehavior: BusySendBehavior;
+  editorRef: { current: HTMLTextAreaElement | null };
+}) {
+  const [submitting, setSubmitting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState('');
+  const submissionId = session.activeSubmissionId;
+  const stopRun = client.stop;
+  const canStop = Boolean(stopRun && submissionId);
+  const hasDraft = Boolean(session.draft.trim()) || attachmentsCount > 0;
+  const sendingBlocked = blocked || settingsSaving || accessSaving || needsModel;
+  const showStopAction = canStop || stopping;
+  const showProgress = stopping || (submitting && !canStop);
+
+  const stop = async () => {
+    if (!stopRun || !submissionId || stopping) {
+      return;
+    }
+
+    setStopping(true);
+    setError('');
+    try {
+      await stopRun(session.id, submissionId);
+    } catch {
+      setError('Could not stop the response. Try again.');
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const send = async () => {
+    if (submitting || stopping || sendingBlocked) {
+      return;
+    }
+    if (!hasDraft) {
+      if (canStop) {
+        return;
+      }
+      setError('Write a message or attach a file before sending.');
+      editorRef.current?.focus();
+      return;
+    }
+
+    setSubmitting(true);
+    setError('');
+    const state = { accepted: false };
+    try {
+      if (canStop && busySendBehavior === 'stop-and-send' && stopRun && submissionId) {
+        const draftKey = `${session.draft}\0${(session.draftAttachments ?? []).map((item) => item.id).join(',')}`;
+        setStopping(true);
+        try {
+          await stopRun(session.id, submissionId);
+        } catch {
+          setError('Could not stop the response. Try again.');
+          return;
+        } finally {
+          setStopping(false);
+        }
+        const current = client.getSnapshot().sessions.find((item) => item.id === session.id);
+        const currentKey = current
+          ? `${current.draft}\0${(current.draftAttachments ?? []).map((item) => item.id).join(',')}`
+          : '';
+        if (currentKey !== draftKey) {
+          return;
+        }
+      }
+      await client.send(session.id, {
+        mode,
+        attachments: [],
+        onAccepted: () => {
+          state.accepted = true;
+          setSubmitting(false);
+          editorRef.current?.focus();
+        },
+      });
+    } catch (caught) {
+      setError(
+        caught instanceof Error && caught.message
+          ? caught.message
+          : 'Unable to send this message. Try again.',
+      );
+    } finally {
+      if (!state.accepted) {
+        setSubmitting(false);
+        editorRef.current?.focus();
+      }
+    }
+  };
+
+  return {
+    submitting,
+    stopping,
+    error,
+    setError,
+    canStop,
+    hasDraft,
+    sendingBlocked,
+    showStopAction,
+    showProgress,
+    stop,
+    send,
+  };
 }
 
 function useComposerRunSettings({
@@ -558,10 +692,38 @@ function ComposerAttachmentPreviewDialog({
   );
 }
 
+function QueuedMessagesStrip({ items }: { items: readonly QueuedMessage[] }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mb-2 flex flex-col gap-1 px-2"
+      data-testid="queued-messages-strip"
+    >
+      {items.map((item) => {
+        const preview =
+          item.text.trim() ||
+          `${item.attachmentCount} ${item.attachmentCount === 1 ? 'attachment' : 'attachments'}`;
+        return (
+          <div
+            key={item.submissionId}
+            className="flex min-w-0 items-center gap-2 rounded-xl border bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground"
+          >
+            <Badge variant="secondary">Queued</Badge>
+            <span className="min-w-0 flex-1 truncate text-foreground">{preview}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function ComposerActionButton({
   stopping,
   submitting,
   canStop,
+  hasDraft,
+  busySendBehavior,
   showStopAction,
   showProgress,
   sendingBlocked,
@@ -570,11 +732,47 @@ function ComposerActionButton({
   stopping: boolean;
   submitting: boolean;
   canStop: boolean;
+  hasDraft: boolean;
+  busySendBehavior: BusySendBehavior;
   showStopAction: boolean;
   showProgress: boolean;
   sendingBlocked: boolean;
   onStop: () => void;
 }) {
+  if (canStop && hasDraft && !stopping) {
+    const busyActionLabel =
+      busySendBehavior === 'stop-and-send' ? 'Stop and send' : 'Queue message';
+    return (
+      <div className="flex items-center gap-1.5">
+        <ShellButton
+          label="Stop response"
+          size="icon-lg"
+          variant="secondary"
+          className="rounded-full"
+          type="button"
+          onClick={onStop}
+        >
+          <Square aria-hidden="true" className="fill-current" />
+        </ShellButton>
+        <ShellButton
+          label={submitting ? 'Sending message' : busyActionLabel}
+          size="icon-lg"
+          variant="default"
+          className="rounded-full"
+          focusableWhenDisabled={submitting}
+          disabled={submitting || sendingBlocked}
+          type="submit"
+        >
+          {submitting ? (
+            <Spinner aria-hidden="true" className="motion-reduce:animate-none" />
+          ) : (
+            <ArrowUp />
+          )}
+        </ShellButton>
+      </div>
+    );
+  }
+
   return (
     <ShellButton
       label={
@@ -636,11 +834,13 @@ function ComposerFeedback({
 function ComposerAttachments({
   attachments,
   mobile,
+  disabled,
   onPreview,
   onRemove,
 }: {
   attachments: readonly DraftAttachment[];
   mobile: boolean;
+  disabled?: boolean;
   onPreview: (attachment: DraftAttachment) => void;
   onRemove: (id: string) => void;
 }) {
@@ -672,6 +872,7 @@ function ComposerAttachments({
           <AttachmentAction
             className="touch-target"
             aria-label={`Remove ${item.name}`}
+            disabled={disabled}
             onClick={() => onRemove(item.id)}
           >
             <X />

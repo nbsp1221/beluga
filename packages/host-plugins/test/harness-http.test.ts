@@ -1,10 +1,15 @@
+import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   type RunSettings,
   conversationCatalogSchema,
   providerSettingsSchema,
   sessionSummarySchema,
+  workspaceFileListingSchema,
 } from '@workspace/protocol/host';
 import { expect, test } from 'vitest';
+import { fileReadCapability } from '../src/agent-capabilities/file/read/host.js';
+import { fileWriteCapability } from '../src/agent-capabilities/file/write/host.js';
 import { origin, setupHarness } from './fixtures/harness.js';
 
 test('requires authentication before accessing conversations or agent presets', async (context) => {
@@ -73,4 +78,80 @@ test('returns a JSON activity snapshot when Accept requests application/json', a
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('application/json');
   expect(await response.json()).toEqual({});
+});
+
+test('persists default access mode and applies preset-safe fallback when creating conversations', async (context) => {
+  const { prepareWorkspace, createPreset, fetch, post, restart } = await setupHarness(context, [
+    fileReadCapability,
+    fileWriteCapability,
+  ]);
+  const workspace = await prepareWorkspace();
+  const readOnlyPreset = await createPreset(['file.read']);
+  const writePreset = await createPreset(['file.read', 'file.write']);
+
+  const update = await fetch(origin + '/api/conversations/default-access-mode', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'workspace-write' }),
+  });
+  expect(update.status).toBe(200);
+  expect(await update.json()).toEqual({ mode: 'workspace-write' });
+
+  await restart();
+  const catalog = conversationCatalogSchema.parse(
+    await (await fetch(origin + '/api/conversations')).json(),
+  );
+  expect(catalog.defaultAccessMode).toBe('workspace-write');
+
+  const writeSession = sessionSummarySchema.parse(
+    await (
+      await post('/api/conversations', {
+        workspaceId: workspace.id,
+        agentPresetId: writePreset.id,
+        runSettings: { model: 'test-read/fixture', effort: 'default' },
+      })
+    ).json(),
+  );
+  expect(writeSession.accessMode).toBe('workspace-write');
+
+  const fallbackSession = sessionSummarySchema.parse(
+    await (
+      await post('/api/conversations', {
+        workspaceId: workspace.id,
+        agentPresetId: readOnlyPreset.id,
+        runSettings: { model: 'test-read/fixture', effort: 'default' },
+      })
+    ).json(),
+  );
+  expect(fallbackSession.accessMode).toBe('read-only');
+});
+
+test('lists and filters workspace files over authenticated workspace route', async (context) => {
+  const { prepareWorkspace, fetch } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  await writeFile(join(workspace.path, 'alpha.ts'), 'export const a = 1;\n');
+  await writeFile(join(workspace.path, 'beta.md'), '# Beta\n');
+
+  const res = await fetch(
+    `${origin}/api/workspaces/${encodeURIComponent(workspace.id)}/files?q=alpha`,
+  );
+  expect(res.status).toBe(200);
+  const listing = workspaceFileListingSchema.parse(await res.json());
+  expect(listing.items.map((item) => item.path)).toContain('alpha.ts');
+
+  const missing = await fetch(`${origin}/api/workspaces/unknown/files`);
+  expect(missing.status).toBe(404);
+});
+
+test('rejects workspace file lookup with 409 when the registered folder is redirected', async (context) => {
+  const { prepareWorkspace, fetch } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const replacement = join(dirname(workspace.path), 'replacement-dir');
+  await mkdir(replacement, { recursive: true });
+  await writeFile(join(replacement, 'other-only.md'), '# Other\n');
+  await rename(workspace.path, `${workspace.path}-moved`);
+  await symlink(replacement, workspace.path, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const res = await fetch(`${origin}/api/workspaces/${encodeURIComponent(workspace.id)}/files`);
+  expect(res.status).toBe(409);
 });

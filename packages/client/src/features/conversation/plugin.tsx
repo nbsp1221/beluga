@@ -1,6 +1,11 @@
 import type { Plugin } from '@workspace/runtime';
 import { FolderGit2, MessageCircle } from 'lucide-react';
+import { CommandPalette } from './shell/command-palette.js';
 import { Conversation } from './shell/conversation.js';
+import {
+  BusySendSettingField,
+  DefaultPermissionSettingField,
+} from './shell/general-settings-slots.js';
 import { ConversationSidebar } from './shell/sidebar.js';
 import { createConversationViews } from './view-registry.js';
 import { WorkspaceSettings } from './workspace-settings.js';
@@ -28,7 +33,18 @@ export function createConversationPlugin(connected: boolean): Plugin {
       const destinations = context.get('destinations');
       const views = createConversationViews();
       context.provide('conversationViews', views);
+      context.onDispose(
+        viewsRegistry.register('workbench-overlay', () => (
+          <CommandPalette client={client} workspaceClient={workspaces} />
+        )),
+      );
+      context.onDispose(viewsRegistry.register('settings-general-busy-send', BusySendSettingField));
       if (connected) {
+        context.onDispose(
+          viewsRegistry.register('settings-general-default-permission', () => (
+            <DefaultPermissionSettingField client={client} hostLabel={hostLabel} />
+          )),
+        );
         context.onDispose(
           destinations.registerSetting({
             id: 'workspaces',
