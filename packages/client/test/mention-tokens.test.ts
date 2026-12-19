@@ -49,7 +49,19 @@ test('replaces @ mention token with relative path and trailing slash for directo
     }),
   ).toEqual({
     nextText: 'Inspect @packages/client/ now',
-    nextCaret: 25,
+    nextCaret: 26,
+  });
+
+  const newlineToken = findMentionToken('@ma\nnext', 3);
+  assert(newlineToken);
+  expect(
+    applyMentionReplacement('@ma\nnext', newlineToken, {
+      path: 'main.ts',
+      kind: 'file',
+    }),
+  ).toEqual({
+    nextText: '@main.ts\nnext',
+    nextCaret: 8,
   });
 });
 

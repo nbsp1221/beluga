@@ -650,7 +650,7 @@ function createSubmissionClient({
     };
 
     draftBindings.set(id, binding);
-    syncLock(id);
+    update(id, (draft) => ({ ...draft, accessMode: binding.accessMode, savingDraft: true }));
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);

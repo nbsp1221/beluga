@@ -60,8 +60,13 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
           if (!Number.isFinite(limit) || limit < 1) {
             return c.json({ error: 'Invalid limit.' }, 400);
           }
-          const folder = await resolveFolder(workspace.path);
-          return c.json(await fileSearch.search(folder, query, limit));
+          if (!(await catalog.canStartSession(workspace))) {
+            return c.json(
+              { error: 'This workspace folder is no longer available on the Host.' },
+              409,
+            );
+          }
+          return c.json(await fileSearch.search(workspace.path, query, limit));
         },
       );
       app.on(

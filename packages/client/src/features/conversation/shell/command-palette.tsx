@@ -71,7 +71,7 @@ export function CommandPalette({
   const { toggleSidebar, openSettings, closeDrawer } = useLayout();
   const navigate = useNavigate();
   const location = useLocation();
-  const lastEscAtRef = useRef(0);
+  const lastEscRef = useRef<{ at: number; sessionId: string; submissionId: string } | null>(null);
   const isMac = useMemo(() => isApplePlatform(), []);
 
   const routeSessionId = location.pathname.startsWith('/chat/')
@@ -150,6 +150,7 @@ export function CommandPalette({
 
       if (
         event.key === 'Escape' &&
+        !event.repeat &&
         !event.defaultPrevented &&
         !mod &&
         !event.altKey &&
@@ -160,12 +161,20 @@ export function CommandPalette({
         !hasOpenOverlay()
       ) {
         const now = Date.now();
-        if (now - lastEscAtRef.current <= DOUBLE_ESC_WINDOW_MS) {
-          lastEscAtRef.current = 0;
+        const sessionId = actionsRef.current.currentSession.id;
+        const submissionId = actionsRef.current.currentSession.activeSubmissionId;
+        const pending = lastEscRef.current;
+        if (
+          pending &&
+          pending.sessionId === sessionId &&
+          pending.submissionId === submissionId &&
+          now - pending.at <= DOUBLE_ESC_WINDOW_MS
+        ) {
+          lastEscRef.current = null;
           event.preventDefault();
           void actionsRef.current.stopCurrentSession();
         } else {
-          lastEscAtRef.current = now;
+          lastEscRef.current = { at: now, sessionId, submissionId };
           toast.add({ title: 'Press Esc again to stop the response.' });
         }
       }
@@ -278,7 +287,8 @@ export function CommandPalette({
                       ? workspaceNames.get(session.workspaceId)
                       : undefined;
                     const running = Boolean(
-                      session.activeSubmissionId || activity?.[session.id]?.running,
+                      activity?.[session.id]?.running ||
+                      (session.id === routeSessionId && session.activeSubmissionId),
                     );
                     const Icon = session.pinnedAt ? Pin : MessageCircle;
                     return (

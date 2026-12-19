@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -181,7 +182,7 @@ test('indexes workspace files and folders while honoring .gitignore and fuzzy ma
   onTestFinished,
 }) => {
   const root = await mkdtemp(join(tmpdir(), 'beluga-files-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   await mkdir(join(root, 'src', 'components'), { recursive: true });
   await mkdir(join(root, 'node_modules', 'pkg'), { recursive: true });
@@ -211,4 +212,27 @@ test('indexes workspace files and folders while honoring .gitignore and fuzzy ma
   expect(
     dirMatched.items.some((item) => item.path === 'src/components' && item.kind === 'directory'),
   ).toBe(true);
+});
+
+test('excludes unstaged deleted and renamed paths from Git workspace file suggestions', async ({
+  onTestFinished,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), 'beluga-git-files-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root });
+  await writeFile(join(root, 'README.md'), '# Original\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: root });
+  execFileSync('git', ['commit', '-q', '-m', 'Initial'], { cwd: root });
+
+  await rename(join(root, 'README.md'), join(root, 'README-new.md'));
+
+  const search = createWorkspaceFileSearch();
+  const result = await search.search(root, 'README', 10);
+  const paths = result.items.map((item) => item.path);
+
+  expect(paths).toContain('README-new.md');
+  expect(paths).not.toContain('README.md');
 });

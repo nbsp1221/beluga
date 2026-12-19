@@ -2490,3 +2490,73 @@ test('updates defaultAccessMode and lists workspace files through connected conv
   });
   controller.abort();
 });
+
+test('keeps bound draft access mode visible when default permission changes after uncertain creation failure', async () => {
+  const controller = new AbortController();
+  const createdModes: unknown[] = [];
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      createdModes.push(
+        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
+      );
+      return Promise.reject(new TypeError('network interrupted'));
+    }
+    if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
+      return Promise.resolve({ mode: 'read-only' });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'full-access',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: ['file.read', 'file.write', 'shell'],
+        },
+      ],
+      capabilities: [
+        { id: 'file.read', name: 'Read', description: '', access: 'files' },
+        { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+        { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+      ],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  client.setDraft(draftId, 'First try');
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'network interrupted',
+  );
+
+  await client.setDefaultAccessMode?.('read-only');
+  const lockedDraft = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(lockedDraft?.savingDraft).toBe(true);
+  expect(lockedDraft?.accessMode).toBe('full-access');
+
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'network interrupted',
+  );
+  expect(createdModes).toEqual(['full-access', 'full-access']);
+  controller.abort();
+});

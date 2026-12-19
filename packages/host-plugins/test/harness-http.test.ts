@@ -1,5 +1,5 @@
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   type RunSettings,
   conversationCatalogSchema,
@@ -141,4 +141,17 @@ test('lists and filters workspace files over authenticated workspace route', asy
 
   const missing = await fetch(`${origin}/api/workspaces/unknown/files`);
   expect(missing.status).toBe(404);
+});
+
+test('rejects workspace file lookup with 409 when the registered folder is redirected', async (context) => {
+  const { prepareWorkspace, fetch } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const replacement = join(dirname(workspace.path), 'replacement-dir');
+  await mkdir(replacement, { recursive: true });
+  await writeFile(join(replacement, 'other-only.md'), '# Other\n');
+  await rename(workspace.path, `${workspace.path}-moved`);
+  await symlink(replacement, workspace.path, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const res = await fetch(`${origin}/api/workspaces/${encodeURIComponent(workspace.id)}/files`);
+  expect(res.status).toBe(409);
 });

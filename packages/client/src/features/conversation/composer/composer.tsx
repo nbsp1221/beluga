@@ -148,19 +148,7 @@ export function Composer({
     />
   ) : null;
 
-  const {
-    submitting,
-    stopping,
-    error,
-    setError,
-    canStop,
-    hasDraft,
-    sendingBlocked,
-    showStopAction,
-    showProgress,
-    stop,
-    send,
-  } = useComposerSubmission({
+  const submission = useComposerSubmission({
     client,
     session,
     mode,
@@ -172,9 +160,10 @@ export function Composer({
     busySendBehavior,
     editorRef,
   });
+  const { submitting, error, setError } = submission;
 
   const { draggingFiles, addFiles, onPaste, dragHandlers } = useComposerFiles({
-    enabled: Boolean(client.addDraftAttachments),
+    enabled: Boolean(client.addDraftAttachments) && !submitting,
     onAdd: (files) => {
       const validationError = client.addDraftAttachments?.(session.id, files);
       setError(validationError ?? '');
@@ -194,7 +183,7 @@ export function Composer({
       className="@container w-full"
       onSubmit={(event) => {
         event.preventDefault();
-        void send();
+        void submission.send();
       }}
     >
       {queuedMessages.length > 0 && <QueuedMessagesStrip items={queuedMessages} />}
@@ -210,8 +199,12 @@ export function Composer({
           <ComposerAttachments
             attachments={attachments}
             mobile={mobile}
+            disabled={submitting}
             onPreview={setPreviewAttachment}
             onRemove={(attachmentId) => {
+              if (submitting) {
+                return;
+              }
               client.removeDraftAttachment?.(session.id, attachmentId);
               setError('');
               editorRef.current?.focus();
@@ -252,8 +245,12 @@ export function Composer({
             }
             placeholder="Describe what you want to build…"
             enterKeyHint={mobile ? 'enter' : 'send'}
+            readOnly={submitting}
             value={session.draft}
             onChange={(event) => {
+              if (submitting) {
+                return;
+              }
               client.setDraft(session.id, event.target.value);
               skills.changed(event.target.value);
               mentions.changed(event.target.value, event.target.selectionStart);
@@ -285,7 +282,7 @@ export function Composer({
                 !mobile
               ) {
                 event.preventDefault();
-                void send();
+                void submission.send();
               }
             }}
           />
@@ -345,15 +342,15 @@ export function Composer({
               />
             )}
             <ComposerActionButton
-              stopping={stopping}
+              stopping={submission.stopping}
               submitting={submitting}
-              canStop={canStop}
-              hasDraft={hasDraft}
+              canStop={submission.canStop}
+              hasDraft={submission.hasDraft}
               busySendBehavior={busySendBehavior}
-              showStopAction={showStopAction}
-              showProgress={showProgress}
-              sendingBlocked={sendingBlocked}
-              onStop={() => void stop()}
+              showStopAction={submission.showStopAction}
+              showProgress={submission.showProgress}
+              sendingBlocked={submission.sendingBlocked}
+              onStop={() => void submission.stop()}
             />
           </div>
         </div>
@@ -828,11 +825,13 @@ function ComposerFeedback({
 function ComposerAttachments({
   attachments,
   mobile,
+  disabled,
   onPreview,
   onRemove,
 }: {
   attachments: readonly DraftAttachment[];
   mobile: boolean;
+  disabled?: boolean;
   onPreview: (attachment: DraftAttachment) => void;
   onRemove: (id: string) => void;
 }) {
@@ -864,6 +863,7 @@ function ComposerAttachments({
           <AttachmentAction
             className="touch-target"
             aria-label={`Remove ${item.name}`}
+            disabled={disabled}
             onClick={() => onRemove(item.id)}
           >
             <X />

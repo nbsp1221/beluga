@@ -30,10 +30,12 @@ export function applyMentionReplacement(
 ): { nextText: string; nextCaret: number } {
   const suffix = entry.kind === 'directory' ? '/' : '';
   const after = text.slice(token.end);
+  const hasFollowingSpace = after.startsWith(' ');
   const needsSpace = after.length === 0 || !/^\s/.test(after);
   const insertion = `@${entry.path}${suffix}${needsSpace ? ' ' : ''}`;
   const nextText = `${text.slice(0, token.start)}${insertion}${after}`;
-  return { nextText, nextCaret: token.start + insertion.length };
+  const nextCaret = token.start + insertion.length + (hasFollowingSpace ? 1 : 0);
+  return { nextText, nextCaret };
 }
 
 function splitPath(entryPath: string): { name: string; dir: string } {
@@ -61,6 +63,7 @@ export function useMentionSuggestions(
   const [result, setResult] = useState<{
     key: string;
     items: readonly WorkspaceFileEntry[];
+    truncated?: boolean;
     error?: boolean;
   }>();
 
@@ -82,7 +85,7 @@ export function useMentionSuggestions(
       void listFiles(workspaceId, activeQuery, controller.signal).then(
         (listing) => {
           if (!controller.signal.aborted) {
-            setResult({ key: queryKey, items: listing.items });
+            setResult({ key: queryKey, items: listing.items, truncated: listing.truncated });
             setSelectedIndex(0);
           }
         },
@@ -113,9 +116,13 @@ export function useMentionSuggestions(
     ? undefined
     : matched?.error
       ? 'Could not list workspace files.'
-      : matched && items.length === 0 && token.query.length > 0
-        ? 'No matching files or folders.'
-        : undefined;
+      : matched?.truncated
+        ? items.length === 0
+          ? 'Some workspace files could not be listed. No matching files in the indexed subset.'
+          : 'Some workspace files could not be listed.'
+        : matched && items.length === 0 && token.query.length > 0
+          ? 'No matching files or folders.'
+          : undefined;
   const open = Boolean(token && (items.length > 0 || notice));
 
   const select = (entry: WorkspaceFileEntry) => {
@@ -125,7 +132,8 @@ export function useMentionSuggestions(
     const { nextText, nextCaret } = applyMentionReplacement(session.draft, token, entry);
     client.setDraft(session.id, nextText);
     setCaret(nextCaret);
-    setDismissedAt(null);
+    const remaining = findMentionToken(nextText, nextCaret);
+    setDismissedAt(remaining ? remaining.start : null);
     setResult(undefined);
     window.requestAnimationFrame(() => {
       const editor = editorRef.current;
@@ -182,9 +190,14 @@ export function useMentionSuggestions(
 
   const announcement = !open
     ? ''
-    : notice
-      ? notice
-      : `${items.length} file ${items.length === 1 ? 'suggestion' : 'suggestions'} available.`;
+    : [
+        notice,
+        !matched?.error && items.length > 0
+          ? `${items.length} file ${items.length === 1 ? 'suggestion' : 'suggestions'} available.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
 
   return {
     open,

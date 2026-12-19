@@ -87,17 +87,28 @@ function buildIndex(
 
 async function indexWithGit(root: string): Promise<WorkspaceFileIndex | null> {
   try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-      {
-        encoding: 'utf8',
-        maxBuffer: GIT_MAX_BUFFER,
-        timeout: GIT_TIMEOUT_MS,
-        windowsHide: true,
-      },
-    );
+    const gitOpts = {
+      encoding: 'utf8' as const,
+      maxBuffer: GIT_MAX_BUFFER,
+      timeout: GIT_TIMEOUT_MS,
+      windowsHide: true,
+    };
+    const [{ stdout }, { stdout: deletedStdout }] = await Promise.all([
+      execFileAsync(
+        'git',
+        ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+        gitOpts,
+      ),
+      execFileAsync('git', ['-C', root, 'ls-files', '--deleted', '-z'], gitOpts),
+    ]);
 
+    const deleted = new Set(
+      deletedStdout
+        .split('\0')
+        .filter(Boolean)
+        .map((entry) => normalizeRelativePath(entry))
+        .filter((entry): entry is string => entry !== null),
+    );
     const rawPaths = stdout.split('\0').filter(Boolean);
     let truncated = false;
     const files: WorkspaceFileEntry[] = [];
@@ -105,7 +116,7 @@ async function indexWithGit(root: string): Promise<WorkspaceFileIndex | null> {
 
     for (const rawPath of rawPaths) {
       const normalized = normalizeRelativePath(rawPath);
-      if (!normalized) {
+      if (!normalized || deleted.has(normalized)) {
         continue;
       }
       if (files.length + directories.size >= MAX_INDEX_ENTRIES) {
