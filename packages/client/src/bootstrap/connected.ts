@@ -48,6 +48,7 @@ export function createConnectedData(): Plugin {
           prefix,
           workspaceStorageKey,
           sessions: catalog.sessions,
+          defaultAccessMode: catalog.defaultAccessMode,
           workspaces,
           agentPresets,
           modelProviders,

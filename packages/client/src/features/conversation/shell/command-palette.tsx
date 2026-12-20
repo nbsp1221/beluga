@@ -1,0 +1,346 @@
+import { Badge } from '@workspace/ui/components/badge';
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+  CommandShortcut,
+} from '@workspace/ui/components/command';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@workspace/ui/components/dialog';
+import { toast } from '@workspace/ui/components/toast';
+import {
+  Folder,
+  MessageCircle,
+  MessageCirclePlus,
+  PanelLeft,
+  Pin,
+  Settings,
+  Square,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useLocation, useNavigate } from 'react-router';
+import type { WorkspaceClient } from '../../workspaces/contract.js';
+import { getEmptySnapshot, subscribeToEmptyStore } from '../../../state/store.js';
+import { useLayout } from '../../../workbench/contract.js';
+import { type ConversationClient, sessionTitle } from '../contract.js';
+import { workspaceLabel } from './workspace-label.js';
+
+const DOUBLE_ESC_WINDOW_MS = 1_000;
+const MAX_PALETTE_SESSIONS = 25;
+
+function isApplePlatform() {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
+}
+
+function hasOpenOverlay() {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"]:not([data-slot="toast"]), [role="alertdialog"], [role="menu"], [role="listbox"], [data-slot="popover-content"], [data-slot="select-content"]',
+    ),
+  );
+}
+
+export function CommandPalette({
+  client,
+  workspaceClient,
+}: {
+  client: ConversationClient;
+  workspaceClient: WorkspaceClient;
+}) {
+  const [open, setOpen] = useState(false);
+  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
+  const activity = useSyncExternalStore(
+    client.activity?.subscribe ?? subscribeToEmptyStore,
+    client.activity?.getSnapshot ?? getEmptySnapshot,
+  );
+  const { toggleSidebar, openSettings, closeDrawer } = useLayout();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const lastEscRef = useRef<{ at: number; sessionId: string; submissionId: string } | null>(null);
+  const isMac = useMemo(() => isApplePlatform(), []);
+
+  const routeSessionId = location.pathname.startsWith('/chat/')
+    ? location.pathname.split('/')[2]
+    : undefined;
+  const currentSession = snapshot.sessions.find((session) => session.id === routeSessionId);
+
+  const startNewSession = async (workspaceId?: string | null) => {
+    const targetWorkspace =
+      workspaceId !== undefined
+        ? workspaceId
+        : (currentSession?.workspaceId ??
+          (client.mode === 'demo' ? (workspaces[0]?.id ?? null) : null));
+    try {
+      const createdId = await client.createSession(targetWorkspace);
+      setOpen(false);
+      closeDrawer();
+      await navigate(`/chat/${createdId}`);
+    } catch (error) {
+      toast.add({
+        type: 'error',
+        title:
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not start a new session.',
+      });
+    }
+  };
+
+  const stopCurrentSession = async () => {
+    if (!currentSession?.activeSubmissionId || !client.stop) {
+      return;
+    }
+    try {
+      await client.stop(currentSession.id, currentSession.activeSubmissionId);
+    } catch {
+      toast.add({ type: 'error', title: 'Could not stop the response. Try again.' });
+    }
+  };
+
+  const actionsRef = useRef({
+    open,
+    currentSession,
+    startNewSession,
+    stopCurrentSession,
+  });
+
+  useEffect(() => {
+    actionsRef.current = { open, currentSession, startNewSession, stopCurrentSession };
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) {
+        return;
+      }
+
+      const key = event.key.toLowerCase();
+      const mod = event.ctrlKey || event.metaKey;
+
+      if (mod && !event.altKey && !event.shiftKey && key === 'k') {
+        event.preventDefault();
+        setOpen((current) => !current);
+        return;
+      }
+
+      const isNewSessionShortcut =
+        mod &&
+        !event.altKey &&
+        ((event.shiftKey && key === 'o') || (!event.shiftKey && key === 'n'));
+      if (isNewSessionShortcut) {
+        event.preventDefault();
+        void actionsRef.current.startNewSession();
+        return;
+      }
+
+      if (
+        event.key === 'Escape' &&
+        !event.repeat &&
+        !event.defaultPrevented &&
+        !mod &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !actionsRef.current.open &&
+        actionsRef.current.currentSession?.activeSubmissionId &&
+        client.stop &&
+        !hasOpenOverlay()
+      ) {
+        const now = Date.now();
+        const sessionId = actionsRef.current.currentSession.id;
+        const submissionId = actionsRef.current.currentSession.activeSubmissionId;
+        const pending = lastEscRef.current;
+        if (
+          pending &&
+          pending.sessionId === sessionId &&
+          pending.submissionId === submissionId &&
+          now - pending.at <= DOUBLE_ESC_WINDOW_MS
+        ) {
+          lastEscRef.current = null;
+          event.preventDefault();
+          void actionsRef.current.stopCurrentSession();
+        } else {
+          lastEscRef.current = { at: now, sessionId, submissionId };
+          toast.add({ title: 'Press Esc again to stop the response.' });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [client.stop]);
+
+  const workspaceNames = useMemo(
+    () =>
+      new Map(workspaces.map((workspace) => [workspace.id, workspaceLabel(workspace, workspaces)])),
+    [workspaces],
+  );
+
+  const recentSessions = useMemo(
+    () =>
+      snapshot.sessions
+        .filter((session) => !session.isDraft && !session.archivedAt)
+        .sort((left, right) => {
+          const pinnedDiff = Number(Boolean(right.pinnedAt)) - Number(Boolean(left.pinnedAt));
+          if (pinnedDiff !== 0) {
+            return pinnedDiff;
+          }
+          const leftActivity = activity?.[left.id]?.lastActivityAt ?? '';
+          const rightActivity = activity?.[right.id]?.lastActivityAt ?? '';
+          if (leftActivity !== rightActivity) {
+            return rightActivity.localeCompare(leftActivity);
+          }
+          return (right.createdOrder ?? 0) - (left.createdOrder ?? 0);
+        })
+        .slice(0, MAX_PALETTE_SESSIONS),
+    [activity, snapshot.sessions],
+  );
+
+  const canStopCurrent = Boolean(currentSession?.activeSubmissionId && client.stop);
+  const newSessionHint = isMac ? '⌘⇧O' : 'Ctrl+Shift+O';
+  const sidebarHint = isMac ? '⌘B' : 'Ctrl+B';
+  const settingsHint = isMac ? '⌘,' : 'Ctrl+,';
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent
+        showCloseButton={false}
+        className="top-1/3 translate-y-0 overflow-hidden rounded-xl p-0 sm:max-w-lg"
+      >
+        <DialogTitle className="sr-only">Command Palette</DialogTitle>
+        <DialogDescription className="sr-only">
+          Search sessions, workspaces, and commands.
+        </DialogDescription>
+        <Command>
+          <CommandInput placeholder="Search sessions, workspaces, or commands…" />
+          <CommandList>
+            <CommandEmpty>No matching commands or sessions.</CommandEmpty>
+            <CommandGroup heading="Actions">
+              <CommandItem
+                value="New session create chat"
+                onSelect={() => {
+                  void startNewSession();
+                }}
+              >
+                <MessageCirclePlus aria-hidden="true" />
+                <span>New session</span>
+                <CommandShortcut>{newSessionHint}</CommandShortcut>
+              </CommandItem>
+              {canStopCurrent && (
+                <CommandItem
+                  value="Stop current response abort cancel"
+                  onSelect={() => {
+                    setOpen(false);
+                    void stopCurrentSession();
+                  }}
+                >
+                  <Square aria-hidden="true" />
+                  <span>Stop current response</span>
+                  <CommandShortcut>Esc ×2</CommandShortcut>
+                </CommandItem>
+              )}
+              <CommandItem
+                value="Toggle sidebar navigation"
+                onSelect={() => {
+                  setOpen(false);
+                  toggleSidebar();
+                }}
+              >
+                <PanelLeft aria-hidden="true" />
+                <span>Toggle sidebar</span>
+                <CommandShortcut>{sidebarHint}</CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="Open Settings preferences"
+                onSelect={() => {
+                  setOpen(false);
+                  openSettings('general');
+                }}
+              >
+                <Settings aria-hidden="true" />
+                <span>Open Settings</span>
+                <CommandShortcut>{settingsHint}</CommandShortcut>
+              </CommandItem>
+            </CommandGroup>
+
+            {recentSessions.length > 0 && (
+              <>
+                <CommandSeparator />
+                <CommandGroup heading="Sessions">
+                  {recentSessions.map((session) => {
+                    const title = sessionTitle(session);
+                    const wsName = session.workspaceId
+                      ? workspaceNames.get(session.workspaceId)
+                      : undefined;
+                    const running = Boolean(
+                      activity?.[session.id]?.running ||
+                      (session.id === routeSessionId && session.activeSubmissionId),
+                    );
+                    const Icon = session.pinnedAt ? Pin : MessageCircle;
+                    return (
+                      <CommandItem
+                        key={session.id}
+                        value={`${title} ${wsName ?? ''} ${session.id}`}
+                        onSelect={() => {
+                          setOpen(false);
+                          closeDrawer();
+                          void navigate(`/chat/${session.id}`);
+                        }}
+                      >
+                        <Icon aria-hidden="true" />
+                        <span className="min-w-0 flex-1 truncate">{title}</span>
+                        {wsName && (
+                          <span className="max-w-36 truncate text-xs text-muted-foreground">
+                            {wsName}
+                          </span>
+                        )}
+                        {running && <Badge variant="secondary">Working</Badge>}
+                      </CommandItem>
+                    );
+                  })}
+                </CommandGroup>
+              </>
+            )}
+
+            {workspaces.length > 0 && (
+              <>
+                <CommandSeparator />
+                <CommandGroup heading="New session in workspace">
+                  {workspaces.map((workspace) => {
+                    const label = workspaceLabel(workspace, workspaces);
+                    return (
+                      <CommandItem
+                        key={workspace.id}
+                        value={`workspace ${label} ${workspace.path} ${workspace.id}`}
+                        onSelect={() => {
+                          void startNewSession(workspace.id);
+                        }}
+                      >
+                        <Folder aria-hidden="true" />
+                        <span className="min-w-0 flex-1 truncate">{label}</span>
+                      </CommandItem>
+                    );
+                  })}
+                </CommandGroup>
+              </>
+            )}
+          </CommandList>
+        </Command>
+      </DialogContent>
+    </Dialog>
+  );
+}

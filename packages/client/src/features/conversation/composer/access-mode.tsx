@@ -23,6 +23,22 @@ import { Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 
 export const previewAccessModes = ['read-only', 'workspace-write', 'full-access'] as const;
+
+export function resolveComposerAccessMode(
+  accessMode: AccessModeId | undefined,
+  boundAccessMode: AccessModeId | undefined,
+  accessModes: readonly AccessModeId[],
+  defaultAccessMode: AccessModeId = 'read-only',
+) {
+  const candidate = accessMode ?? defaultAccessMode;
+  const value = boundAccessMode ?? (accessModes.includes(candidate) ? candidate : 'read-only');
+  const options =
+    boundAccessMode && !accessModes.includes(boundAccessMode)
+      ? [...accessModes, boundAccessMode]
+      : accessModes;
+  return { value, options };
+}
+
 const labels: Record<AccessModeId, string> = {
   'read-only': 'Read only',
   'workspace-write': 'Workspace write',

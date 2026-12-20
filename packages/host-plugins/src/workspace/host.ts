@@ -6,6 +6,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { read } from '../filesystem/read.js';
 import '../http/contract.js';
 import { openWorkspaceCatalog } from './catalog.js';
+import { createWorkspaceFileSearch } from './files.js';
 import { FolderError, browseFolders, resolveFolder } from './folders.js';
 import './services.js';
 
@@ -20,6 +21,8 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
       const apiRoutes = context.get('apiRoutes');
       const { catalog, close } = openWorkspaceCatalog(catalogPath);
       context.onDispose(close);
+      const fileSearch = createWorkspaceFileSearch();
+      context.onDispose(() => fileSearch.clear());
       const { add, workspaceRootForSession, ...conversationCatalog } = catalog;
 
       const app = new Hono();
@@ -41,6 +44,32 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
         c.json(await browseFolders(c.req.query('path'))),
       );
       app.on(
+        productRoutes.listWorkspaceFiles.method,
+        productRoutes.listWorkspaceFiles.path,
+        async (c) => {
+          const workspace = catalog.find(c.req.param('id'));
+          if (!workspace) {
+            return c.json({ error: 'Workspace not found.' }, 404);
+          }
+          const query = c.req.query('q') ?? '';
+          if (query.length > 256) {
+            return c.json({ error: 'Search query is too long.' }, 400);
+          }
+          const rawLimit = c.req.query('limit');
+          const limit = rawLimit !== undefined ? Number(rawLimit) : 30;
+          if (!Number.isFinite(limit) || limit < 1) {
+            return c.json({ error: 'Invalid limit.' }, 400);
+          }
+          if (!(await catalog.canStartSession(workspace))) {
+            return c.json(
+              { error: 'This workspace folder is no longer available on the Host.' },
+              409,
+            );
+          }
+          return c.json(await fileSearch.search(workspace.path, query, limit));
+        },
+      );
+      app.on(
         productRoutes.addWorkspace.method,
         productRoutes.addWorkspace.path,
         bodyLimit({ maxSize: 32 * 1024 }),
@@ -58,7 +87,10 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
       context.onDispose(
         apiRoutes.register({
           id: 'workspace',
-          match: (pathname) => pathname === WORKSPACES_PATH || pathname === WORKSPACE_FOLDERS_PATH,
+          match: (pathname) =>
+            pathname === WORKSPACES_PATH ||
+            pathname === WORKSPACE_FOLDERS_PATH ||
+            (pathname.startsWith(`${WORKSPACES_PATH}/`) && pathname.endsWith('/files')),
           fetch: app.fetch,
         }),
       );

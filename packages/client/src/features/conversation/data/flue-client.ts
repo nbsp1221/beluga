@@ -219,7 +219,7 @@ function captureTime(timestamp?: string) {
 
 export function activeSubmissionId({ messages, settlements }: FlueConversationState) {
   const settled = new Set(settlements.map(({ submissionId }) => submissionId));
-  return messages.findLast(
+  return messages.find(
     (message) =>
       message.role === 'user' &&
       message.display === 'visible' &&

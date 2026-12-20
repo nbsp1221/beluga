@@ -8,6 +8,7 @@ import type {
   SkillContext,
   SkillListing,
   UpdateSessionInput,
+  WorkspaceFileListing,
   WorkspaceInstructionChanges,
 } from '@workspace/protocol/host';
 import type { ComponentType } from 'react';
@@ -74,6 +75,12 @@ export type Message =
       completedAt?: number;
     };
 
+export interface QueuedMessage {
+  readonly submissionId: string;
+  readonly text: string;
+  readonly attachmentCount: number;
+}
+
 export interface Session {
   id: string;
   workspaceId: string | null;
@@ -84,13 +91,16 @@ export interface Session {
   agentPresetCapabilities?: readonly string[];
   isDraft?: boolean;
   savingDraft?: boolean;
+  submittingDraft?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
+  boundAccessMode?: AccessMode;
   createdOrder?: number;
   pinnedAt?: string | null;
   archivedAt?: string | null;
   activeSubmissionId?: string;
   completedSubmissionId?: string;
+  queuedMessages?: readonly QueuedMessage[];
   usage?: ConversationUsage;
   messages: readonly Message[];
   draft: string;
@@ -114,11 +124,13 @@ export function formatAttachmentSize(bytes?: number): string | undefined {
 
 export interface ConversationSnapshot {
   sessions: readonly Session[];
+  defaultAccessMode?: AccessMode;
 }
 
 export interface SendOptions {
   mode: string;
   attachments: readonly string[];
+  onAccepted?: () => void;
 }
 
 // Client projection contract. A future transport can publish Host snapshots here.
@@ -140,6 +152,7 @@ export interface ConversationClient {
   ): void;
   setRunSettings?(this: void, id: string, settings: RunSettings): Promise<void>;
   setAccessMode?(this: void, id: string, mode: AccessMode): Promise<void>;
+  setDefaultAccessMode?(this: void, mode: AccessMode): Promise<void>;
   updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
   refreshCatalog?(this: void): Promise<void>;
   pruneWorkspaceSessions?(this: void, workspaceId: string): void;
@@ -156,6 +169,12 @@ export interface ConversationClient {
     >,
     signal: AbortSignal,
   ): Promise<SkillListing>;
+  listWorkspaceFiles?(
+    this: void,
+    workspaceId: string,
+    query: string,
+    signal: AbortSignal,
+  ): Promise<WorkspaceFileListing>;
   send(this: void, sessionId: string, options: SendOptions): Promise<void>;
   stop?(this: void, sessionId: string, submissionId: string): Promise<void>;
 }
