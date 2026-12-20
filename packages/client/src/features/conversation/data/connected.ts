@@ -192,7 +192,6 @@ export function createConnectedConversation({
   const lifecycleActions = createSessionLifecycleActions({
     request,
     workspaces,
-    draftBindings,
     getSnapshot,
     publish,
     update,
@@ -426,7 +425,6 @@ function observeConnectedSession({
 function createSessionLifecycleActions({
   request,
   workspaces,
-  draftBindings,
   getSnapshot,
   publish,
   update,
@@ -434,7 +432,6 @@ function createSessionLifecycleActions({
 }: {
   request: HostRequest;
   workspaces: ConnectedWorkspaceClient;
-  draftBindings: DraftBindings;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
   update: UpdateSession;
@@ -463,11 +460,11 @@ function createSessionLifecycleActions({
     refreshCatalog: catalogSync.refreshCatalog,
     pruneWorkspaceSessions(workspaceId) {
       catalogSync.markMutated();
-      const hasBinding = [...draftBindings.values()].some(
-        (binding) => binding.workspaceId === workspaceId,
-      );
       const now = new Date().toISOString();
       const current = getSnapshot();
+      const hasDraft = current.sessions.some(
+        (session) => session.isDraft && session.workspaceId === workspaceId,
+      );
       publish({
         ...current,
         sessions: current.sessions.map((session) => {
@@ -480,7 +477,7 @@ function createSessionLifecycleActions({
           return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
         }),
       });
-      if (hasBinding) {
+      if (hasDraft) {
         void catalogSync.refreshCatalog().catch(() => undefined);
       }
     },
@@ -557,6 +554,22 @@ function resolveDraftAccessMode(
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
+interface SubmissionClientDeps {
+  signal: AbortSignal;
+  request: HostRequest;
+  connect: (id: string) => ReturnType<typeof connectConversation>;
+  draftBindings: DraftBindings;
+  activeFirstSends: Map<string, Set<symbol>>;
+  workspaces: ConnectedWorkspaceClient;
+  getSnapshot: () => ConversationSnapshot;
+  update: UpdateSession;
+  agentPresets: AgentPresetsClient;
+  modelProviders: ModelProvidersClient;
+  onSessionCreated: () => void;
+  refreshCatalog: () => Promise<void>;
+  refreshActive: (id: string) => void;
+}
+
 function createSubmissionClient({
   signal,
   request,
@@ -571,21 +584,7 @@ function createSubmissionClient({
   onSessionCreated,
   refreshCatalog,
   refreshActive,
-}: {
-  signal: AbortSignal;
-  request: HostRequest;
-  connect: (id: string) => ReturnType<typeof connectConversation>;
-  draftBindings: DraftBindings;
-  activeFirstSends: Map<string, Set<symbol>>;
-  workspaces: ConnectedWorkspaceClient;
-  getSnapshot: () => ConversationSnapshot;
-  update: UpdateSession;
-  agentPresets: AgentPresetsClient;
-  modelProviders: ModelProvidersClient;
-  onSessionCreated: () => void;
-  refreshCatalog: () => Promise<void>;
-  refreshActive: (id: string) => void;
-}): Pick<ConversationClient, 'send' | 'stop'> & {
+}: SubmissionClientDeps): Pick<ConversationClient, 'send' | 'stop'> & {
   retireAttachment: (sessionId: string, attachmentId: string) => void;
 } {
   const pendingDeliveries = new Map<
@@ -635,7 +634,12 @@ function createSubmissionClient({
     syncLock(id);
   };
 
-  async function saveDraftSession(id: string, session: Session, lockToken?: symbol) {
+  async function saveDraftSession(
+    id: string,
+    session: Session,
+    defaultAccessMode: AccessMode,
+    lockToken?: symbol,
+  ) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -646,7 +650,6 @@ function createSubmissionClient({
       throw new Error('Choose an available agent preset.');
     }
     const accessModes = availableAccessModes(catalog.capabilities, preset.capabilities);
-    const defaultAccessMode = getSnapshot().defaultAccessMode ?? 'read-only';
 
     // Keep the first configuration bound until the Host accepts or rejects it.
     const binding = draftBindings.get(id) ?? {
@@ -740,7 +743,7 @@ function createSubmissionClient({
           ? await encodeDeliveredAttachments(draftAttachments)
           : [];
         if (getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
-          await saveDraftSession(id, session, lockToken);
+          await saveDraftSession(id, session, snapshot.defaultAccessMode ?? 'read-only', lockToken);
         }
       } catch (error) {
         if (!reused && pendingDeliveries.get(id) === delivery) {

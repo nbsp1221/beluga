@@ -2842,3 +2842,202 @@ test('falls back to read-only on unsupported explicit permission, releases bindi
   expect(createdModes).toEqual(['workspace-write', 'read-only', 'full-access', 'read-only']);
   controller.abort();
 });
+
+test('preserves submitted default permission across concurrent 409 refresh during attachment encoding', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const createdModes: Array<{ id?: unknown; accessMode?: unknown }> = [];
+  const encodeGate = deferred<ArrayBuffer>();
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      return Promise.resolve({
+        workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+        sessions: [],
+        models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+        defaultModel: 'provider/m',
+        defaultAccessMode: 'full-access',
+      });
+    }
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      const id = body && typeof body === 'object' && 'id' in body ? body.id : undefined;
+      const accessMode =
+        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined;
+      createdModes.push({ id, accessMode });
+      if (createdModes.length === 1) {
+        return Promise.reject(new HostRequestError(409, 'Preset conflict'));
+      }
+      return Promise.reject(new HostRequestError(400, 'Stop test'));
+    }
+    if (path === '/api/agent-presets' && (!method || method === 'GET')) {
+      return Promise.resolve({
+        presets: [
+          {
+            id: 'standard',
+            version: 1,
+            name: 'Standard',
+            description: '',
+            instructions: 'Help.',
+            capabilities: ['file.read', 'file.write', 'shell'],
+          },
+        ],
+        capabilities: [
+          { id: 'file.read', name: 'Read', description: '', access: 'files' },
+          { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+          { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+        ],
+        defaultPresetId: 'standard',
+      });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'read-only',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: ['file.read', 'file.write', 'shell'],
+        },
+      ],
+      capabilities: [
+        { id: 'file.read', name: 'Read', description: '', access: 'files' },
+        { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+        { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+      ],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const conflictDraft = client.initialSessionId;
+  expect(conflictDraft).toBeDefined();
+  if (!conflictDraft) {
+    throw new Error('Expected initial draft id');
+  }
+  const pdfDraft = await client.createSession('ws-1');
+  const slowPdf = new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' });
+  vi.spyOn(slowPdf, 'arrayBuffer').mockReturnValue(encodeGate.promise);
+  expect(client.addDraftAttachments?.(pdfDraft, [slowPdf])).toBeUndefined();
+  client.setDraft(pdfDraft, 'Inspect PDF under read-only');
+
+  // Start sending pdfDraft while defaultAccessMode is read-only.
+  const pdfSend = client.send(pdfDraft, { mode: 'Standard mode', attachments: [] });
+
+  // Meanwhile another draft hits 409 and refreshes catalog, bringing remote defaultAccessMode=full-access.
+  client.setDraft(conflictDraft, 'Trigger conflict');
+  await expect(
+    client.send(conflictDraft, { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow('Preset conflict');
+  expect(client.getSnapshot().defaultAccessMode).toBe('full-access');
+
+  // Finish encoding pdfDraft; it must still request read-only, never escalate to full-access.
+  encodeGate.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
+  await expect(pdfSend).rejects.toThrow('Stop test');
+  expect(createdModes).toEqual([
+    { id: conflictDraft, accessMode: 'read-only' },
+    { id: pdfDraft, accessMode: 'read-only' },
+  ]);
+});
+
+test('reconciles a post-commit 502 draft into its archived session when its workspace is removed', async () => {
+  const controller = new AbortController();
+  let committedSession: SessionSummary | undefined;
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      return Promise.resolve({
+        workspaces: [],
+        sessions: committedSession ? [committedSession] : [],
+        models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+        defaultModel: 'provider/m',
+        defaultAccessMode: 'read-only',
+      });
+    }
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      const id = body && typeof body === 'object' && 'id' in body ? String(body.id) : 'draft';
+      committedSession = {
+        id,
+        title: null,
+        workspaceId: 'ws-1',
+        agentPresetId: 'standard',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/m', effort: 'default' },
+        accessMode: 'read-only',
+        createdOrder: 1,
+        pinnedAt: null,
+        archivedAt: '2026-12-20T00:00:00.000Z',
+      };
+      return Promise.reject(new HostRequestError(502, 'Bad Gateway'));
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'read-only',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  client.setDraft(draftId, 'Committed before 502');
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Bad Gateway',
+  );
+
+  client.pruneWorkspaceSessions?.('ws-1');
+  await vi.waitFor(() => {
+    const recovered = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+    expect(recovered?.isDraft).toBe(false);
+    expect(recovered?.archivedAt).toBe('2026-12-20T00:00:00.000Z');
+    expect(recovered?.draft).toBe('Committed before 502');
+  });
+  controller.abort();
+});
