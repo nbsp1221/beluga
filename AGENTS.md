@@ -1,38 +1,48 @@
 # Working on Beluga
 
-Beluga is an independent, plugin-composed agent harness inspired by DSH. Keep changes small and preserve approved behavior. Read the relevant documents below before changing their area; do not load every document for every task.
+Beluga is a pre-release, plugin-composed coding agent harness. Treat this file as operational engineering policy. Read only the docs relevant to your task.
+
+## Commands
+
+- Full verification (0 warnings, 0 errors): `pnpm format && pnpm run check`
+- Focused package tests: `pnpm --filter <pkg> exec vitest run <test-file>`
+- Windows desktop build: `pnpm --filter @workspace/desktop run prepare:windows` then `pnpm --filter @workspace/desktop run package:windows`
+- Scripts and manifests are authoritative for commands and versions.
 
 ## Read by task
 
 - Product scope or priorities: [product](docs/product.md) and [roadmap](docs/roadmap.md).
 - Packages, services, plugin registration or Host transport: [architecture](docs/architecture.md).
-- UI, theme, responsive layout or interactions: [design system](docs/design-system.md), including its scoped extension register.
+- UI, theme, responsive layout or interactions: [design system](docs/design-system.md) (including its scoped extension register).
 - Changing an architectural choice: the relevant [decision record](docs/decisions/).
-- Writing or deleting documentation: [documentation policy](docs/README.md).
-- Product setup: [README](README.md). Source builds and checks: [development](docs/development.md). Scripts and manifests are authoritative for executable commands and versions.
-- Writing or reviewing tests: [test guidance and examples](docs/development.md#write-and-review-tests). Start with a focused test at the same boundary and give each independent behavior its own case.
+- Writing or deleting docs: [documentation policy](docs/README.md).
+- Setup, source builds and test patterns: [README](README.md) and [development](docs/development.md#write-and-review-tests).
 
-## Engineering boundaries
+## Architecture and engineering principles
 
-- Apps assemble plugins. Keep feature state and commands out of the shell and shared UI; respect the dependency directions in the architecture document.
-- Prefer existing libraries and public APIs. Do not introduce speculative abstractions, external plugin installation or another state/slot framework without a concrete requirement.
-- Do not copy DSH, Codex or derivative product implementation/style/assets into Beluga. Their source and rendered behavior are reference evidence. Official shadcn generation is an authorized reuse path; preserve third-party notices.
-- Keep sample adapters explicit in code. Do not fabricate model reasoning, tool activity, permission enforcement or persistence.
+- **Plugin boundaries**: Apps assemble plugins. Keep feature state and commands out of the shell and shared UI; respect dependency directions in [architecture](docs/architecture.md).
+- **Make invalid states unrepresentable**: Fix bugs by simplifying or deleting broken state models, never by stacking `if/else` guards or parallel maps/flags onto them. If review findings repeat in the same flow, stop incremental patching, compare against established market designs, and simplify the underlying state machine so complexity decreases.
+- **Store-owned Single-Flight and immutable intent**: Enforce non-reentrant mutations (such as draft session creation) with Single-Flight locks in the store—not component `useState` that resets on unmount. Resolve effective submission intent (permissions, preset, model, payload) synchronously before any `await`, and only revalidate downward (never escalate permissions mid-flight).
+- **Enforce invariants on the Host**: Idempotency mismatch rejection (`409`), permission ceilings, and workspace/file validation belong on the Host. Clients reconcile via `GET` on conflict instead of guessing whether an error occurred before or after commit.
+- **No speculative backward compatibility**: Beluga is pre-release. Delete obsolete code paths and accidental workarounds cleanly instead of preserving compatibility shims unless explicitly requested.
+- **Delegate to proven libraries**: Prefer battle-tested libraries and official shadcn primitives over hand-rolled infrastructure, without introducing speculative frameworks or external plugin loaders.
+- **Explicit sample adapters**: Keep demo/sample adapters explicit. Never fabricate model reasoning, tool activity, permission enforcement, or persistence.
 
 ## UI changes
 
-- Start with the configured official shadcn preset. Check semantic theme values, then public props/composition, before considering an extension. Moving an override does not remove it.
-- Do not add tokens, modify primitive internals or introduce style overrides without evidence and user agreement. Existing scoped approvals are in the design system; they do not authorize unrelated changes.
-- Before implementing UI/UX for any feature, verify the placement, interaction and relevant states against an established product's rendered UI or source. Record the exact reference and what it supports. A feature match alone does not justify a control or its placement.
-- If a UI decision lacks reference evidence, ask the user asynchronously and wait for their answer before implementing that part. For a new exception or visible departure, explain the result, alternatives, scope, maintenance and accessibility costs in plain language and get agreement first. A request to research is not implementation approval.
-- Preserve approved design through rendered checks, including light/dark, responsive layouts, keyboard focus and open/close state. Official components or a successful build alone do not establish correct product UX.
-- Record each replacement's official component, removed custom behavior and unresolved differences in review evidence. Keep only durable rules in project docs.
+- Start with the configured official shadcn preset (semantic theme values -> public props/composition -> scoped extension only with evidence and user agreement). Moving an override does not remove it.
+- Before implementing UI/UX, verify placement, interactions, and states against an established product's rendered UI or source, and record the exact reference. If a UI decision lacks reference evidence—or needs a token, primitive edit, or visible departure—explain trade-offs, maintenance, and accessibility costs and get user agreement first. Research is not implementation approval.
+- Verify approved design in rendered views (light/dark, responsive layout, keyboard focus, open/close state). Record replaced components, removed custom behavior, and unresolved differences in review evidence; keep only durable rules in docs.
+
+## Hard boundaries
+
+- **Never** commit personal hostnames, local user paths, LAN IPs, emails, access codes, tokens, or secrets in code, tests, docs, or PR descriptions.
+- **Never** copy DSH, Codex, or derivative product implementation, styles, or assets (reference evidence only; official shadcn generation is authorized—preserve third-party notices).
+- **Never** stage or commit unless explicitly requested, or promote historical test runs into current verification.
+- **Never** certify physical-device or accessibility behavior from viewport emulation alone.
 
 ## Verification and documentation
 
-- Run checks appropriate to the change. Before heavy verification, check for an existing run and avoid overlapping whole suites. Preserve user servers, tabs and other tasks' resources.
-- Refresh Beluga's local development preview after code changes unless the user asks to skip it. Reuse the current preview URL and verify that it serves the updated build. Development preview databases do not require a backup.
-- Report what was actually checked and its limits. Do not promote historical test results into current verification or certify physical-device/accessibility behavior from viewport emulation.
-- Update the owning document with related code changes. Put current rules, decision rationale and future work in their respective homes; do not append contradictory corrections or task diaries.
-- Before deleting untracked material, preserve it outside the repository and verify the copy. Extract decisions, scope and unresolved risks before removing redundant reports.
-- Do not stage or commit unless explicitly requested.
+- Run checks appropriate to the change; start with focused tests at the same boundary (one case per independent behavior) before full suites, and avoid overlapping whole-suite runs. Preserve user servers, tabs, and other tasks' resources.
+- Refresh Beluga's local development preview after code changes unless asked to skip it, reuse the current URL, and verify it serves the updated build (preview DBs need no backup). Report what was actually checked and its limits.
+- Update the owning doc with related code changes (no contradictory appendices or task diaries). Before deleting untracked material, preserve and verify a copy outside the repo and extract durable decisions first.
