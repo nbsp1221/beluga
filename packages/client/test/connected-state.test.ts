@@ -3171,3 +3171,145 @@ test('retries catalog reconciliation on second workspace removal for already-det
   });
   controller.abort();
 });
+
+test('prevents stale 409 conflict cleanup from releasing a newer retry lock during attachment encoding', async () => {
+  const controller = new AbortController();
+  const conflictRefreshGate = deferred<void>();
+  const encodeGate = deferred<ArrayBuffer>();
+  const createdModes: string[] = [];
+  let catalogReads = 0;
+  let postMessages = 0;
+
+  let draftId = '';
+
+  const request: HostRequest = async (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      const parsed = createSessionSchema.parse(body);
+      createdModes.push(parsed.accessMode ?? 'missing');
+      throw new HostRequestError(409, 'Conversation already exists with different configuration.');
+    }
+    if (path === '/api/conversations' && method === 'GET') {
+      catalogReads += 1;
+      if (catalogReads === 1) {
+        await conflictRefreshGate.promise;
+      }
+      return {
+        workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+        sessions: [
+          {
+            id: draftId,
+            title: 'Committed Full Access',
+            workspaceId: 'ws-1',
+            agentPresetId: 'standard',
+            agentPresetName: 'Standard',
+            agentPresetVersion: 1,
+            agentPresetCapabilities: ['file.read', 'file.write', 'shell'],
+            runSettings: { model: 'provider/m', effort: 'default' },
+            accessMode: 'full-access',
+          },
+        ],
+        models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+        defaultModel: 'provider/m',
+        defaultAccessMode: 'read-only',
+      };
+    }
+    if (path === '/api/agent-presets' && method === 'GET') {
+      return {
+        presets: [
+          {
+            id: 'standard',
+            version: 1,
+            name: 'Standard',
+            description: '',
+            instructions: 'Help.',
+            capabilities: ['file.read', 'file.write', 'shell'],
+          },
+        ],
+        capabilities: [
+          { id: 'file.read', name: 'Read', description: '', access: 'files' },
+          { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+          { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+        ],
+        defaultPresetId: 'standard',
+      };
+    }
+    throw new Error(`Unexpected request: ${method} ${path}`);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((_input, init) => {
+    if (init?.method === 'POST') {
+      postMessages += 1;
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    defaultAccessMode: 'read-only',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: ['file.read', 'file.write', 'shell'],
+        },
+      ],
+      capabilities: [
+        { id: 'file.read', name: 'Read', description: '', access: 'files' },
+        { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+        { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+      ],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  draftId = client.initialSessionId ?? '';
+  expect(draftId).not.toBe('');
+
+  // Attempt 1 hits 409 and suspends inside delayed catalog reconciliation.
+  client.setDraft(draftId, 'Read-only attempt');
+  const firstAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await vi.waitFor(() => expect(catalogReads).toBe(1));
+
+  // While attempt 1 is still reconciling, attempt 2 starts encoding a PDF under read-only.
+  const slowPdf = new File(['%PDF-1.4'], 'retry.pdf', { type: 'application/pdf' });
+  vi.spyOn(slowPdf, 'arrayBuffer').mockReturnValue(encodeGate.promise);
+  expect(client.addDraftAttachments?.(draftId, [slowPdf])).toBeUndefined();
+  const secondAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+
+  const lockedForRetry = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(lockedForRetry?.savingDraft).toBe(true);
+  expect(lockedForRetry?.submittingDraft).toBe(true);
+  expect(lockedForRetry?.boundAccessMode).toBe('read-only');
+
+  // Attempt 1 finishes reconciliation and enters its outer catch: must NOT clear attempt 2's lock.
+  conflictRefreshGate.resolve();
+  await expect(firstAttempt).rejects.toThrow(/different configuration/i);
+
+  const afterStaleCleanup = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(afterStaleCleanup?.isDraft).toBe(true);
+  expect(afterStaleCleanup?.savingDraft).toBe(true);
+  expect(afterStaleCleanup?.submittingDraft).toBe(true);
+  expect(afterStaleCleanup?.boundAccessMode).toBe('read-only');
+
+  // Another catalog refresh during encoding must still keep the draft protected as read-only.
+  client.pruneWorkspaceSessions?.('missing-ws');
+  encodeGate.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
+  await expect(secondAttempt).rejects.toThrow(/different configuration/i);
+
+  // Attempt 2 hit 409 with read-only and never submitted a message to the full-access session.
+  expect(createdModes).toEqual(['read-only', 'read-only']);
+  expect(postMessages).toBe(0);
+  controller.abort();
+});

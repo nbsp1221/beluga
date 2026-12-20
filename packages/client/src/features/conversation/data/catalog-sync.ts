@@ -125,6 +125,7 @@ function reconcileSavedSession(
   existing: Session,
   summary: SessionSummary,
   savingDraft: boolean,
+  submittingDraft: boolean,
   invalidateModelUsage: (id: string) => void,
 ): Session {
   const modelChanged = existing.runSettings?.model !== summary.runSettings.model;
@@ -138,6 +139,7 @@ function reconcileSavedSession(
     isDraft: false,
     boundAccessMode: undefined,
     savingDraft,
+    submittingDraft,
     createdOrder: summary.createdOrder ?? existing.createdOrder,
     pinnedAt: summary.pinnedAt ?? null,
     archivedAt: summary.archivedAt ?? null,
@@ -230,12 +232,14 @@ export function createCatalogSync({
             ? null
             : session.workspaceId;
         const savingDraft = isFirstSendLocked(session.id);
+        const submittingDraft = isFirstSendActive(session.id);
         const boundAccessMode = getBoundAccessMode(session.id);
         return workspaceId === session.workspaceId &&
           Boolean(session.savingDraft) === savingDraft &&
+          Boolean(session.submittingDraft) === submittingDraft &&
           session.boundAccessMode === boundAccessMode
           ? session
-          : { ...session, workspaceId, savingDraft, boundAccessMode };
+          : { ...session, workspaceId, savingDraft, submittingDraft, boundAccessMode };
       });
 
     publish({
@@ -255,6 +259,7 @@ export function createCatalogSync({
             existing,
             summary,
             isFirstSendLocked(summary.id),
+            isFirstSendActive(summary.id),
             invalidateModelUsage,
           );
         }),

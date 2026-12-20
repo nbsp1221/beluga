@@ -114,7 +114,6 @@ export function createConnectedConversation({
   });
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
-  const activeFirstSends = new Map<string, AccessMode>();
   const usageEtags = new Map<string, string | null>();
 
   const invalidateModelUsage = (id: string) => {
@@ -123,30 +122,6 @@ export function createConnectedConversation({
     void queryClient.cancelQueries({ queryKey: key });
     void queryClient.invalidateQueries({ queryKey: key });
   };
-
-  const isFirstSendActive = (id: string) => activeFirstSends.has(id);
-  const isFirstSendLocked = (id: string) => draftBindings.has(id) || activeFirstSends.has(id);
-
-  const getBoundAccessMode = (id: string) =>
-    draftBindings.get(id)?.accessMode ?? activeFirstSends.get(id);
-
-  const catalogSync = createCatalogSync({
-    signal,
-    request,
-    queryClient,
-    activity,
-    workspaces,
-    modelProviders,
-    draftBindings,
-    isFirstSendActive,
-    isFirstSendLocked,
-    getBoundAccessMode,
-    invalidateModelUsage,
-    getSnapshot,
-    publish,
-  });
-
-  activity.subscribe(() => void catalogSync.refreshOnActivity());
 
   const update = (id: string, change: (session: Session) => Session) => {
     const snapshot = getSnapshot();
@@ -164,6 +139,26 @@ export function createConnectedConversation({
     publish({ ...snapshot, sessions });
   };
 
+  const draftLock = createDraftLockState(draftBindings, update);
+
+  const catalogSync = createCatalogSync({
+    signal,
+    request,
+    queryClient,
+    activity,
+    workspaces,
+    modelProviders,
+    draftBindings,
+    isFirstSendActive: draftLock.isActive,
+    isFirstSendLocked: draftLock.isLocked,
+    getBoundAccessMode: draftLock.getBoundAccessMode,
+    invalidateModelUsage,
+    getSnapshot,
+    publish,
+  });
+
+  activity.subscribe(() => void catalogSync.refreshOnActivity());
+
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
 
   let activeObservation: { id: string; refresh(): void } | undefined;
@@ -173,7 +168,7 @@ export function createConnectedConversation({
     request,
     connect,
     draftBindings,
-    activeFirstSends,
+    draftLock,
     workspaces,
     getSnapshot,
     update,
@@ -569,12 +564,58 @@ function resolveSubmittedAccessMode(
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
+function createDraftLockState(draftBindings: DraftBindings, update: UpdateSession) {
+  const activeFirstSends = new Map<string, { token: symbol; accessMode: AccessMode }>();
+
+  const isActive = (id: string) => activeFirstSends.has(id);
+  const isLocked = (id: string) => draftBindings.has(id) || activeFirstSends.has(id);
+
+  const getBoundAccessMode = (id: string) =>
+    draftBindings.get(id)?.accessMode ?? activeFirstSends.get(id)?.accessMode;
+
+  const sync = (id: string) => {
+    const locked = isLocked(id);
+    const submittingDraft = isActive(id);
+    const boundAccessMode = getBoundAccessMode(id);
+    update(id, (draft) =>
+      Boolean(draft.savingDraft) === locked &&
+      Boolean(draft.submittingDraft) === submittingDraft &&
+      draft.boundAccessMode === boundAccessMode
+        ? draft
+        : { ...draft, savingDraft: locked, submittingDraft, boundAccessMode },
+    );
+  };
+
+  return {
+    isActive,
+    isLocked,
+    getBoundAccessMode,
+    acquire(id: string, accessMode: AccessMode): symbol {
+      const token = Symbol('first-send');
+      activeFirstSends.set(id, { token, accessMode });
+      sync(id);
+      return token;
+    },
+    release(id: string, token: symbol, shouldSync = true) {
+      if (activeFirstSends.get(id)?.token !== token) {
+        return;
+      }
+      activeFirstSends.delete(id);
+      if (shouldSync) {
+        sync(id);
+      }
+    },
+  };
+}
+
+type DraftLockState = ReturnType<typeof createDraftLockState>;
+
 interface SubmissionClientDeps {
   signal: AbortSignal;
   request: HostRequest;
   connect: (id: string) => ReturnType<typeof connectConversation>;
   draftBindings: DraftBindings;
-  activeFirstSends: Map<string, AccessMode>;
+  draftLock: DraftLockState;
   workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   update: UpdateSession;
@@ -590,7 +631,7 @@ function createSubmissionClient({
   request,
   connect,
   draftBindings,
-  activeFirstSends,
+  draftLock,
   workspaces,
   getSnapshot,
   update,
@@ -607,19 +648,12 @@ function createSubmissionClient({
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
 
-  const isLocked = (id: string) => draftBindings.has(id) || activeFirstSends.has(id);
-
-  const syncLock = (id: string) => {
-    const locked = isLocked(id);
-    const boundAccessMode = draftBindings.get(id)?.accessMode ?? activeFirstSends.get(id);
-    update(id, (draft) =>
-      Boolean(draft.savingDraft) === locked && draft.boundAccessMode === boundAccessMode
-        ? draft
-        : { ...draft, savingDraft: locked, boundAccessMode },
-    );
-  };
-
-  async function saveDraftSession(id: string, session: Session, submittedAccessMode: AccessMode) {
+  async function saveDraftSession(
+    id: string,
+    session: Session,
+    submittedAccessMode: AccessMode,
+    firstSendToken: symbol,
+  ) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -645,7 +679,12 @@ function createSubmissionClient({
     };
 
     draftBindings.set(id, binding);
-    update(id, (draft) => ({ ...draft, boundAccessMode: binding.accessMode, savingDraft: true }));
+    update(id, (draft) => ({
+      ...draft,
+      boundAccessMode: binding.accessMode,
+      savingDraft: true,
+      submittingDraft: draftLock.isActive(id),
+    }));
     try {
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
@@ -658,7 +697,8 @@ function createSubmissionClient({
         ...created,
         isDraft: false,
         boundAccessMode: undefined,
-        savingDraft: isLocked(id),
+        savingDraft: draftLock.isLocked(id),
+        submittingDraft: draftLock.isActive(id),
         ...(workspaceRemoved
           ? { archivedAt: created.archivedAt ?? new Date().toISOString(), pinnedAt: null }
           : {}),
@@ -674,14 +714,12 @@ function createSubmissionClient({
         .some((item) => item.id === binding.workspaceId);
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
-        activeFirstSends.delete(id);
-        syncLock(id);
+        draftLock.release(id, firstSendToken);
         if (error.status === 409) {
           await Promise.allSettled([agentPresets.refresh(), refreshCatalog()]);
         }
       } else if (workspaceRemoved) {
-        activeFirstSends.delete(id);
-        syncLock(id);
+        draftLock.release(id, firstSendToken);
         void refreshCatalog().catch(() => undefined);
       }
       throw error;
@@ -696,7 +734,7 @@ function createSubmissionClient({
     },
     async send(id, options) {
       // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
-      if (activeFirstSends.has(id)) {
+      if (draftLock.isActive(id)) {
         return;
       }
       const snapshot = getSnapshot();
@@ -731,18 +769,21 @@ function createSubmissionClient({
             snapshot.defaultAccessMode ?? 'read-only',
           ))
         : undefined;
-      if (submittedAccessMode) {
-        activeFirstSends.set(id, submittedAccessMode);
-        syncLock(id);
-      }
+      const firstSendToken = submittedAccessMode
+        ? draftLock.acquire(id, submittedAccessMode)
+        : undefined;
 
       let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
       try {
         deliveredAttachments = draftAttachments.length
           ? await encodeDeliveredAttachments(draftAttachments)
           : [];
-        if (submittedAccessMode && getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
-          await saveDraftSession(id, session, submittedAccessMode);
+        if (
+          submittedAccessMode &&
+          firstSendToken &&
+          getSnapshot().sessions.find((item) => item.id === id)?.isDraft
+        ) {
+          await saveDraftSession(id, session, submittedAccessMode, firstSendToken);
         }
       } catch (error) {
         if (!reused && pendingDeliveries.get(id) === delivery) {
@@ -752,9 +793,8 @@ function createSubmissionClient({
             pendingDeliveries.delete(id);
           }
         }
-        if (submittedAccessMode) {
-          activeFirstSends.delete(id);
-          syncLock(id);
+        if (firstSendToken) {
+          draftLock.release(id, firstSendToken);
         }
         throw error;
       }
@@ -779,16 +819,15 @@ function createSubmissionClient({
         ) {
           pendingDeliveries.delete(id);
         }
-        if (submittedAccessMode) {
-          activeFirstSends.delete(id);
-          syncLock(id);
+        if (firstSendToken) {
+          draftLock.release(id, firstSendToken);
         }
         throw formatSubmissionError(error);
       }
 
       delivery.accepted = true;
-      if (submittedAccessMode) {
-        activeFirstSends.delete(id);
+      if (firstSendToken) {
+        draftLock.release(id, firstSendToken, false);
       }
       const sentIds = new Set(draftAttachments.map((item) => item.id));
       const currentDelivery = pendingDeliveries.get(id);
@@ -810,7 +849,8 @@ function createSubmissionClient({
           !(current.queuedMessages ?? []).some((item) => item.submissionId === queuedSubmissionId);
         return {
           ...current,
-          savingDraft: isLocked(id),
+          savingDraft: draftLock.isLocked(id),
+          submittingDraft: draftLock.isActive(id),
           draft: current.draft.trim() === text ? '' : current.draft,
           draftAttachments: (current.draftAttachments ?? []).filter(
             (item) => !sentIds.has(item.id),

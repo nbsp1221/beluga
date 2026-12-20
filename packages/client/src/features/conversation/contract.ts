@@ -91,6 +91,7 @@ export interface Session {
   agentPresetCapabilities?: readonly string[];
   isDraft?: boolean;
   savingDraft?: boolean;
+  submittingDraft?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
   boundAccessMode?: AccessMode;

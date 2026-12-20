@@ -9,6 +9,7 @@ import { TooltipProvider } from '@workspace/ui/components/tooltip';
 import { MemoryRouter } from 'react-router';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { App } from './App.tsx';
+import { createProduct } from './product.ts';
 
 const scrollIntoViewDescriptor = Object.getOwnPropertyDescriptor(
   Element.prototype,
@@ -34,9 +35,11 @@ afterAll(() => {
 interface MockSession {
   id: string;
   workspaceId: string | null;
+  agentPresetId?: string;
   title: string | null;
   isDraft?: boolean;
   savingDraft?: boolean;
+  submittingDraft?: boolean;
   accessMode?: 'read-only' | 'workspace-write' | 'full-access';
   boundAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
   activeSubmissionId?: string;
@@ -557,6 +560,7 @@ test('keeps displaying bound Full access even when preset capabilities no longer
       {
         id: 'draft-1',
         workspaceId: 'ws-1',
+        agentPresetId: 'standard',
         title: null,
         isDraft: true,
         savingDraft: true,
@@ -573,4 +577,157 @@ test('keeps displaying bound Full access even when preset capabilities no longer
   const accessButton = await screen.findByRole('combobox', { name: 'Access mode' });
   expect(accessButton).toHaveTextContent('Full access');
   expect(accessButton).toBeDisabled();
+});
+
+test('disables Send with progress across remounts during a delayed first receipt and keeps post-502 retry enabled', async ({
+  onTestFinished,
+}) => {
+  let resolveReceipt: ((response: Response) => void) | undefined;
+  let createAttempts = 0;
+  let postCount = 0;
+  let createdId = '';
+
+  const fetchHost: typeof fetch = (input, init) => {
+    const url = new URL(
+      input instanceof Request ? input.url : input.toString(),
+      'http://localhost',
+    );
+    const method = init?.method ?? 'GET';
+    if (url.pathname === '/api/conversations' && method === 'GET') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+          sessions: [
+            {
+              id: 'other-chat',
+              title: 'Other chat',
+              workspaceId: 'ws-1',
+              agentPresetId: 'standard',
+              agentPresetName: 'Standard',
+              agentPresetVersion: 1,
+              agentPresetCapabilities: ['file.read'],
+              runSettings: { model: 'provider/m', effort: 'default' },
+              accessMode: 'read-only',
+            },
+          ],
+          models: [
+            { id: 'provider/m', name: 'Model', providerName: 'Provider', efforts: ['low', 'high'] },
+          ],
+          defaultModel: 'provider/m',
+          defaultAccessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets' && method === 'GET') {
+      return Promise.resolve(
+        Response.json({
+          presets: [
+            {
+              id: 'standard',
+              version: 1,
+              name: 'Standard',
+              description: '',
+              instructions: 'Help.',
+              capabilities: ['file.read'],
+            },
+          ],
+          capabilities: [{ id: 'file.read', name: 'Read', description: '', access: 'files' }],
+          defaultPresetId: 'standard',
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/activity' && method === 'GET') {
+      return Promise.resolve(Response.json({}));
+    }
+    if (url.pathname === '/api/conversations' && method === 'POST') {
+      createAttempts += 1;
+      const parsed: unknown = JSON.parse(typeof init?.body === 'string' ? init.body : '{}');
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'id' in parsed &&
+        typeof parsed.id === 'string'
+      ) {
+        createdId = parsed.id;
+      }
+      if (createAttempts === 1) {
+        return Promise.reject(new TypeError('Uncertain network drop'));
+      }
+      return Promise.resolve(
+        Response.json({
+          id: createdId,
+          title: null,
+          workspaceId: 'ws-1',
+          agentPresetId: 'standard',
+          agentPresetName: 'Standard',
+          agentPresetVersion: 1,
+          agentPresetCapabilities: ['file.read'],
+          runSettings: { model: 'provider/m', effort: 'default' },
+          accessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname.startsWith('/api/conversations/') && method === 'POST') {
+      postCount += 1;
+      return new Promise<Response>((resolve) => {
+        resolveReceipt = resolve;
+      });
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const user = userEvent.setup();
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+  const draftId = product.get('conversation').initialSessionId;
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`/chat/${draftId}`]}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // 1. Uncertain creation failure leaves configuration locked but keeps Send enabled for retry.
+  const initialBox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  fireEvent.change(initialBox, { target: { value: 'First message' } });
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(createAttempts).toBe(1));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled());
+
+  // 2. Retry succeeds creation and waits on a delayed receipt; switch away and return (remount).
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(postCount).toBe(1));
+
+  await user.click(screen.getAllByRole('link', { name: /Other chat/i })[0]);
+  await user.click(screen.getAllByRole('link', { name: /New session/i })[0]);
+
+  const remountedBox = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  expect(remountedBox).toHaveAttribute('readonly');
+  const sendingButton = screen.getByRole('button', { name: 'Sending message' });
+  expect(sendingButton).toHaveAttribute('aria-disabled', 'true');
+
+  // 3. Once the receipt arrives, the composer unlocks and clears the accepted draft.
+  resolveReceipt?.(
+    Response.json(
+      {
+        submissionId: 'sub-1',
+        streamUrl: `http://localhost/api/conversations/${draftId}`,
+        offset: '-1',
+      },
+      { status: 202 },
+    ),
+  );
+  await waitFor(() => expect(remountedBox).not.toHaveAttribute('readonly'));
+  expect(remountedBox).toHaveValue('');
 });

@@ -392,9 +392,10 @@ function useComposerSubmission({
   busySendBehavior: BusySendBehavior;
   editorRef: { current: HTMLTextAreaElement | null };
 }) {
-  const [submitting, setSubmitting] = useState(false);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
+  const submitting = localSubmitting || Boolean(session.submittingDraft);
   const submissionId = session.activeSubmissionId;
   const stopRun = client.stop;
   const canStop = Boolean(stopRun && submissionId);
@@ -432,7 +433,7 @@ function useComposerSubmission({
       return;
     }
 
-    setSubmitting(true);
+    setLocalSubmitting(true);
     setError('');
     const state = { accepted: false };
     try {
@@ -460,7 +461,7 @@ function useComposerSubmission({
         attachments: [],
         onAccepted: () => {
           state.accepted = true;
-          setSubmitting(false);
+          setLocalSubmitting(false);
           editorRef.current?.focus();
         },
       });
@@ -472,7 +473,7 @@ function useComposerSubmission({
       );
     } finally {
       if (!state.accepted) {
-        setSubmitting(false);
+        setLocalSubmitting(false);
         editorRef.current?.focus();
       }
     }
