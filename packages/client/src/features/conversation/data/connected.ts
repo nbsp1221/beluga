@@ -44,6 +44,20 @@ import { activeSubmissionId, connectConversation, conversationMessages } from '.
 
 export { loadConversationCatalog };
 
+export interface ConnectedConversationOptions {
+  signal: AbortSignal;
+  request: HostRequest;
+  fetchHost: typeof fetch;
+  queryClient?: QueryClient;
+  prefix?: string;
+  workspaceStorageKey?: string;
+  sessions: readonly SessionSummary[];
+  defaultAccessMode?: AccessMode;
+  workspaces: ConnectedWorkspaceClient;
+  agentPresets: AgentPresetsClient;
+  modelProviders: ModelProvidersClient;
+}
+
 export function createConnectedConversation({
   signal,
   request,
@@ -58,19 +72,7 @@ export function createConnectedConversation({
   workspaces,
   agentPresets,
   modelProviders,
-}: {
-  signal: AbortSignal;
-  request: HostRequest;
-  fetchHost: typeof fetch;
-  queryClient?: QueryClient;
-  prefix?: string;
-  workspaceStorageKey?: string;
-  sessions: readonly SessionSummary[];
-  defaultAccessMode?: AccessMode;
-  workspaces: ConnectedWorkspaceClient;
-  agentPresets: AgentPresetsClient;
-  modelProviders: ModelProvidersClient;
-}): ConversationClient {
+}: ConnectedConversationOptions): ConversationClient {
   let lastWorkspaceId = readPreference(workspaceStorageKey);
 
   const rememberWorkspace = (id: string | null) => {
@@ -112,7 +114,7 @@ export function createConnectedConversation({
   });
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
-  const activeFirstSends = new Map<string, Set<symbol>>();
+  const activeFirstSends = new Map<string, AccessMode>();
   const usageEtags = new Map<string, string | null>();
 
   const invalidateModelUsage = (id: string) => {
@@ -122,8 +124,11 @@ export function createConnectedConversation({
     void queryClient.invalidateQueries({ queryKey: key });
   };
 
-  const isFirstSendActive = (id: string) => (activeFirstSends.get(id)?.size ?? 0) > 0;
-  const isFirstSendLocked = (id: string) => draftBindings.has(id) || isFirstSendActive(id);
+  const isFirstSendActive = (id: string) => activeFirstSends.has(id);
+  const isFirstSendLocked = (id: string) => draftBindings.has(id) || activeFirstSends.has(id);
+
+  const getBoundAccessMode = (id: string) =>
+    draftBindings.get(id)?.accessMode ?? activeFirstSends.get(id);
 
   const catalogSync = createCatalogSync({
     signal,
@@ -135,6 +140,7 @@ export function createConnectedConversation({
     draftBindings,
     isFirstSendActive,
     isFirstSendLocked,
+    getBoundAccessMode,
     invalidateModelUsage,
     getSnapshot,
     publish,
@@ -192,6 +198,7 @@ export function createConnectedConversation({
   const lifecycleActions = createSessionLifecycleActions({
     request,
     workspaces,
+    draftBindings,
     getSnapshot,
     publish,
     update,
@@ -425,6 +432,7 @@ function observeConnectedSession({
 function createSessionLifecycleActions({
   request,
   workspaces,
+  draftBindings,
   getSnapshot,
   publish,
   update,
@@ -432,6 +440,7 @@ function createSessionLifecycleActions({
 }: {
   request: HostRequest;
   workspaces: ConnectedWorkspaceClient;
+  draftBindings: DraftBindings;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
   update: UpdateSession;
@@ -462,9 +471,10 @@ function createSessionLifecycleActions({
       catalogSync.markMutated();
       const now = new Date().toISOString();
       const current = getSnapshot();
-      const hasDraft = current.sessions.some(
-        (session) => session.isDraft && session.workspaceId === workspaceId,
-      );
+      const shouldRefresh =
+        current.sessions.some(
+          (session) => session.isDraft && session.workspaceId === workspaceId,
+        ) || [...draftBindings.values()].some((binding) => binding.workspaceId === workspaceId);
       publish({
         ...current,
         sessions: current.sessions.map((session) => {
@@ -477,7 +487,7 @@ function createSessionLifecycleActions({
           return { ...session, archivedAt: session.archivedAt ?? now, pinnedAt: null };
         }),
       });
-      if (hasDraft) {
+      if (shouldRefresh) {
         void catalogSync.refreshCatalog().catch(() => undefined);
       }
     },
@@ -545,11 +555,16 @@ function isDefinitiveSubmissionRejection(error: unknown): boolean {
   );
 }
 
-function resolveDraftAccessMode(
+function resolveSubmittedAccessMode(
   session: Session,
-  accessModes: readonly AccessMode[],
+  presetCatalog: ReturnType<AgentPresetsClient['getSnapshot']>,
   defaultAccessMode: AccessMode,
 ): AccessMode {
+  const preset = presetCatalog.presets.find((item) => item.id === session.agentPresetId);
+  if (!preset) {
+    return 'read-only';
+  }
+  const accessModes = availableAccessModes(presetCatalog.capabilities, preset.capabilities);
   const candidate = session.accessMode ?? defaultAccessMode;
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
@@ -559,7 +574,7 @@ interface SubmissionClientDeps {
   request: HostRequest;
   connect: (id: string) => ReturnType<typeof connectConversation>;
   draftBindings: DraftBindings;
-  activeFirstSends: Map<string, Set<symbol>>;
+  activeFirstSends: Map<string, AccessMode>;
   workspaces: ConnectedWorkspaceClient;
   getSnapshot: () => ConversationSnapshot;
   update: UpdateSession;
@@ -592,12 +607,11 @@ function createSubmissionClient({
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
 
-  const isLocked = (id: string) =>
-    draftBindings.has(id) || (activeFirstSends.get(id)?.size ?? 0) > 0;
+  const isLocked = (id: string) => draftBindings.has(id) || activeFirstSends.has(id);
 
   const syncLock = (id: string) => {
     const locked = isLocked(id);
-    const boundAccessMode = draftBindings.get(id)?.accessMode;
+    const boundAccessMode = draftBindings.get(id)?.accessMode ?? activeFirstSends.get(id);
     update(id, (draft) =>
       Boolean(draft.savingDraft) === locked && draft.boundAccessMode === boundAccessMode
         ? draft
@@ -605,41 +619,7 @@ function createSubmissionClient({
     );
   };
 
-  const acquireFirstSend = (id: string, wasDraft: boolean): symbol | undefined => {
-    if (!wasDraft && !activeFirstSends.has(id)) {
-      return undefined;
-    }
-    let tokens = activeFirstSends.get(id);
-    if (!tokens) {
-      tokens = new Set();
-      activeFirstSends.set(id, tokens);
-    }
-    const token = Symbol('first-send');
-    tokens.add(token);
-    syncLock(id);
-    return token;
-  };
-
-  const releaseFirstSend = (id: string, token: symbol | undefined) => {
-    if (!token) {
-      return;
-    }
-    const tokens = activeFirstSends.get(id);
-    if (!tokens?.delete(token)) {
-      return;
-    }
-    if (tokens.size === 0) {
-      activeFirstSends.delete(id);
-    }
-    syncLock(id);
-  };
-
-  async function saveDraftSession(
-    id: string,
-    session: Session,
-    defaultAccessMode: AccessMode,
-    lockToken?: symbol,
-  ) {
+  async function saveDraftSession(id: string, session: Session, submittedAccessMode: AccessMode) {
     if (!session.workspaceId) {
       throw new Error('Choose a workspace to start.');
     }
@@ -652,12 +632,13 @@ function createSubmissionClient({
     const accessModes = availableAccessModes(catalog.capabilities, preset.capabilities);
 
     // Keep the first configuration bound until the Host accepts or rejects it.
+    // Revalidate the synchronously captured effective permission downward only (never escalate).
     const binding = draftBindings.get(id) ?? {
       id,
       workspaceId: session.workspaceId,
       agentPresetId: preset.id,
       agentPresetVersion: preset.version,
-      accessMode: resolveDraftAccessMode(session, accessModes, defaultAccessMode),
+      accessMode: accessModes.includes(submittedAccessMode) ? submittedAccessMode : 'read-only',
       runSettings:
         session.runSettings ??
         (defaultModel ? { model: defaultModel, effort: 'default' } : undefined),
@@ -693,12 +674,14 @@ function createSubmissionClient({
         .some((item) => item.id === binding.workspaceId);
       if (error instanceof HostRequestError) {
         draftBindings.delete(id);
-        releaseFirstSend(id, lockToken);
+        activeFirstSends.delete(id);
+        syncLock(id);
         if (error.status === 409) {
           await Promise.allSettled([agentPresets.refresh(), refreshCatalog()]);
         }
       } else if (workspaceRemoved) {
-        releaseFirstSend(id, lockToken);
+        activeFirstSends.delete(id);
+        syncLock(id);
         void refreshCatalog().catch(() => undefined);
       }
       throw error;
@@ -712,6 +695,10 @@ function createSubmissionClient({
       }
     },
     async send(id, options) {
+      // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
+      if (activeFirstSends.has(id)) {
+        return;
+      }
       const snapshot = getSnapshot();
       if (options.attachments.length) {
         throw new Error('Attachments must be added through the session draft.');
@@ -735,15 +722,27 @@ function createSubmissionClient({
       const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
       const replaced = reused ? undefined : existing;
       pendingDeliveries.set(id, delivery);
-      const lockToken = acquireFirstSend(id, Boolean(session.isDraft));
+
+      const submittedAccessMode = session.isDraft
+        ? (draftBindings.get(id)?.accessMode ??
+          resolveSubmittedAccessMode(
+            session,
+            agentPresets.getSnapshot(),
+            snapshot.defaultAccessMode ?? 'read-only',
+          ))
+        : undefined;
+      if (submittedAccessMode) {
+        activeFirstSends.set(id, submittedAccessMode);
+        syncLock(id);
+      }
 
       let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
       try {
         deliveredAttachments = draftAttachments.length
           ? await encodeDeliveredAttachments(draftAttachments)
           : [];
-        if (getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
-          await saveDraftSession(id, session, snapshot.defaultAccessMode ?? 'read-only', lockToken);
+        if (submittedAccessMode && getSnapshot().sessions.find((item) => item.id === id)?.isDraft) {
+          await saveDraftSession(id, session, submittedAccessMode);
         }
       } catch (error) {
         if (!reused && pendingDeliveries.get(id) === delivery) {
@@ -753,7 +752,10 @@ function createSubmissionClient({
             pendingDeliveries.delete(id);
           }
         }
-        releaseFirstSend(id, lockToken);
+        if (submittedAccessMode) {
+          activeFirstSends.delete(id);
+          syncLock(id);
+        }
         throw error;
       }
 
@@ -777,12 +779,15 @@ function createSubmissionClient({
         ) {
           pendingDeliveries.delete(id);
         }
-        releaseFirstSend(id, lockToken);
+        if (submittedAccessMode) {
+          activeFirstSends.delete(id);
+          syncLock(id);
+        }
         throw formatSubmissionError(error);
       }
 
       delivery.accepted = true;
-      if (lockToken) {
+      if (submittedAccessMode) {
         activeFirstSends.delete(id);
       }
       const sentIds = new Set(draftAttachments.map((item) => item.id));

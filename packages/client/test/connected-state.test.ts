@@ -281,7 +281,7 @@ test('keeps savingDraft active until the first Flue submission finishes and clea
   expect(afterFailure?.draft).toBe('Hello Beluga');
 });
 
-test('clears savingDraft when an accepted retry finishes before the initial first send', async ({
+test('enforces single-flight during draft first send and reuses idempotency key on retry after failure', async ({
   onTestFinished,
 }) => {
   const controller = new AbortController();
@@ -364,6 +364,15 @@ test('clears savingDraft when an accepted retry finishes before the initial firs
   await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(1));
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
 
+  // Overlapping concurrent send on the same draft is ignored by single-flight.
+  await client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  expect(idempotencyKeys).toHaveLength(1);
+
+  // After the first send fails with 504, savingDraft unlocks and retrying reuses the same key.
+  firstSend.resolve(new Response(JSON.stringify({ error: 'Timeout' }), { status: 504 }));
+  await expect(first).rejects.toThrow();
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
+
   const retry = client.send(draftId, { mode: 'Standard mode', attachments: [] });
   await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
   expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
@@ -384,10 +393,6 @@ test('clears savingDraft when an accepted retry finishes before the initial firs
     expect(accepted?.savingDraft).toBe(false);
     expect(accepted?.draft).toBe('');
   });
-
-  firstSend.resolve(new Response(JSON.stringify({ error: 'Timeout' }), { status: 504 }));
-  await expect(first).rejects.toThrow();
-  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
 
   controller.abort();
   await retry.catch(() => undefined);
@@ -498,21 +503,17 @@ test('attachment send reserves idempotency key and locks draft config before asy
   client.setDraftConfiguration?.(draftId, 'ws-b', 'preset');
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.workspaceId).toBe('ws-a');
 
-  // Overlapping retry starts before first acceptance while its own file read is delayed.
-  const retry = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  // Overlapping send while the first file read is still pending is ignored by single-flight.
+  const overlapping = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  await overlapping;
+  expect(readCount).toBe(1);
 
   firstRead.resolve(pngBytes.buffer);
   await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(1));
   expect(createdWorkspaces).toEqual(['ws-a']);
 
-  // After the first send is accepted and clears the map, the delayed retry must reuse the same key.
-  secondRead.resolve(pngBytes.buffer);
-  await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
-  expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
-  expect(createdWorkspaces).toEqual(['ws-a']);
-
   controller.abort();
-  await Promise.allSettled([first, retry]);
+  await Promise.allSettled([first]);
 });
 
 test('surfaces Host attachment validation errors from FlueApiError and rejects oversized payloads before saving', async ({
@@ -760,7 +761,7 @@ test('preserves uncertain delivery key when a different draft fails locally and 
   await vi.waitFor(() => expect(idempotencyKeys).toHaveLength(2));
   expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
 
-  // 2. Stale file-read rejection must not unlock a newer first send on the same draft.
+  // 2. Single-flight blocks overlapping sends during a delayed read and unlocks cleanly when the read fails.
   const draftId = await client.createSession('ws');
   await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'low' });
   let rejectStaleRead!: (reason: Error) => void;
@@ -774,33 +775,26 @@ test('preserves uncertain delivery key when a different draft fails locally and 
   expect(client.addDraftAttachments?.(draftId, [slowFile])).toBeUndefined();
   client.setDraft(draftId, 'First try');
 
-  const staleAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
-  const slowAttId = client
-    .getSnapshot()
-    .sessions.find(({ id }) => id === draftId)
-    ?.draftAttachments?.at(0)?.id;
-  if (slowAttId) {
-    client.removeDraftAttachment?.(draftId, slowAttId);
-  }
-
-  const newerAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
-  await vi.waitFor(() => expect(postCount).toBe(3));
-  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.isDraft).toBe(false);
+  const firstAttempt = client.send(draftId, { mode: 'Standard mode', attachments: [] });
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+
+  // Overlapping send while firstAttempt is encoding must be ignored (no third POST).
+  await client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  expect(postCount).toBe(2);
 
   rejectStaleRead(new Error('Stale read failed'));
-  await expect(staleAttempt).rejects.toThrow('Stale read failed');
+  await expect(firstAttempt).rejects.toThrow('Stale read failed');
 
-  // Newer send still holds the lock, so run settings cannot be altered before admission.
-  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+  // Once the failed read settles, the draft unlocks so settings can be edited again.
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
   await client.setRunSettings?.(draftId, { model: 'provider/model', effort: 'high' });
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.runSettings?.effort).toBe(
-    'low',
+    'high',
   );
 
   controller.abort();
   secondSubmission.resolve(new Response(null, { status: 404 }));
-  await Promise.allSettled([recovered, newerAttempt]);
+  await Promise.allSettled([recovered]);
 });
 
 test('retires superseded uncertain keys after an accepted turn, clears 4xx rejected entries, and ref-counts overlapping draft locks', async ({
@@ -951,68 +945,31 @@ test('retires superseded uncertain keys after an accepted turn, clears 4xx rejec
   );
   expect(keysByBody[4]?.key).not.toBe(keysByBody[3]?.key);
 
-  // 3. Newer read failure while older read is pending must NOT unlock draft configuration.
+  // 3. Single-flight keeps draft locked during pending attachment read and unlocks cleanly on 400 failure.
   const draftA = await client.createSession('ws-a');
   const olderRead = deferred<ArrayBuffer>();
-  let rejectNewerRead!: (reason: Error) => void;
-  const newerRead = new Promise<ArrayBuffer>((_r, reject) => {
-    rejectNewerRead = reject;
-  });
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const fileOlder = new File([pngBytes], 'old.png', { type: 'image/png' });
-  const fileNewer = new File([pngBytes], 'new.png', { type: 'image/png' });
   vi.spyOn(fileOlder, 'arrayBuffer').mockImplementation(() => olderRead.promise);
-  vi.spyOn(fileNewer, 'arrayBuffer').mockImplementation(() => newerRead);
 
   expect(client.addDraftAttachments?.(draftA, [fileOlder])).toBeUndefined();
   const olderSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
 
-  const oldAttId = client
-    .getSnapshot()
-    .sessions.find(({ id }) => id === draftA)
-    ?.draftAttachments?.at(0)?.id;
-  if (oldAttId) {
-    client.removeDraftAttachment?.(draftA, oldAttId);
-  }
-  expect(client.addDraftAttachments?.(draftA, [fileNewer])).toBeUndefined();
-  const newerSend = client.send(draftA, { mode: 'Standard mode', attachments: [] });
-
-  rejectNewerRead(new Error('Newer read failed'));
-  await expect(newerSend).rejects.toThrow('Newer read failed');
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.savingDraft).toBe(true);
   client.setDraftConfiguration?.(draftA, 'ws-b', 'preset');
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftA)?.workspaceId).toBe('ws-a');
 
+  // Overlapping send on draftA is ignored while olderRead is pending.
+  await client.send(draftA, { mode: 'Standard mode', attachments: [] });
   olderRead.resolve(pngBytes.buffer);
   await vi.waitFor(() => expect(createdWorkspaces).toEqual(['ws-a']));
 
-  // 4. When older POST rejects (400) AND newer read fails, savingDraft unlocks cleanly.
   const draftB = await client.createSession('ws-a');
-  let rejectSecondRead!: (reason: Error) => void;
-  const secondRead = new Promise<ArrayBuffer>((_r, reject) => {
-    rejectSecondRead = reject;
-  });
   const fileB1 = new File([pngBytes], 'b1.png', { type: 'image/png' });
-  const fileB2 = new File([pngBytes], 'b2.png', { type: 'image/png' });
-  vi.spyOn(fileB2, 'arrayBuffer').mockImplementation(() => secondRead);
-
   expect(client.addDraftAttachments?.(draftB, [fileB1])).toBeUndefined();
-  const bFirst = client.send(draftB, { mode: 'Standard mode', attachments: [] });
-  const b1Id = client
-    .getSnapshot()
-    .sessions.find(({ id }) => id === draftB)
-    ?.draftAttachments?.at(0)?.id;
-  if (b1Id) {
-    client.removeDraftAttachment?.(draftB, b1Id);
-  }
-  expect(client.addDraftAttachments?.(draftB, [fileB2])).toBeUndefined();
-  const bSecond = client.send(draftB, { mode: 'Standard mode', attachments: [] });
-
-  await expect(bFirst).rejects.toThrow('Rejected by validation.');
-  expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(true);
-
-  rejectSecondRead(new Error('Second read failed'));
-  await expect(bSecond).rejects.toThrow('Second read failed');
+  await expect(client.send(draftB, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'Rejected by validation.',
+  );
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.savingDraft).toBe(false);
   await client.setRunSettings?.(draftB, { model: 'provider/model', effort: 'high' });
   expect(client.getSnapshot().sessions.find(({ id }) => id === draftB)?.runSettings?.effort).toBe(
@@ -1302,15 +1259,15 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
       ) {
         keysByBody.push({ body: parsed.body, key: parsed.idempotencyKey });
       }
-      // Draft 1: newer text accepted (202), then late PDF rejected (400).
-      if (postCalls === 2) {
+      // Draft 1: PDF rejected (400) after creation resolves.
+      if (postCalls === 1) {
         return Promise.resolve(Response.json({ error: 'Invalid PDF' }, { status: 400 }));
       }
       // Conv 2: PDF receipt delayed, newer message dropped, then retry accepted.
-      if (postCalls === 3) {
+      if (postCalls === 2) {
         return delayedPdfReceipt.promise;
       }
-      if (postCalls === 4) {
+      if (postCalls === 3) {
         return Promise.reject(new TypeError('Newer dropped'));
       }
       return Promise.resolve(
@@ -1379,7 +1336,7 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
     }),
   });
 
-  // 1. Late 201 creation response followed by 400 must not re-lock an already-accepted session.
+  // 1. Single-flight prevents a second concurrent creation while the first creation is in flight, and unlocks after 400.
   const draftId = await client.createSession('ws');
   const pdf = new File([new TextEncoder().encode('%PDF-1.4\n%%EOF')], 'late.pdf', {
     type: 'application/pdf',
@@ -1388,18 +1345,10 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
   const olderCreateSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
   await vi.waitFor(() => expect(createCalls).toBe(1));
 
-  const pdfId = client
-    .getSnapshot()
-    .sessions.find(({ id }) => id === draftId)
-    ?.draftAttachments?.at(0)?.id;
-  if (pdfId) {
-    client.removeDraftAttachment?.(draftId, pdfId);
-  }
+  // Overlapping send while creation is pending is ignored (still only 1 create call).
   client.setDraft(draftId, 'Newer text');
-  const newerTextSend = client.send(draftId, { mode: 'Standard mode', attachments: [] });
-  await vi.waitFor(() =>
-    expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false),
-  );
+  await client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  expect(createCalls).toBe(1);
 
   delayedCreate.resolve({
     id: draftId,
@@ -1425,7 +1374,7 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
   });
   expect(client.addDraftAttachments?.('conv-removed', [pdf2])).toBeUndefined();
   const oldPdfSend = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
-  await vi.waitFor(() => expect(postCalls).toBe(3));
+  await vi.waitFor(() => expect(postCalls).toBe(2));
 
   const pdf2Id = client
     .getSnapshot()
@@ -1446,7 +1395,7 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
   delayedPdfReceipt.resolve(
     Response.json(
       {
-        submissionId: 'sub-3',
+        submissionId: 'sub-2',
         streamUrl: 'http://localhost/api/conversations/conv-removed',
         offset: '-1',
       },
@@ -1457,11 +1406,11 @@ test('keeps session unlocked after late 201 creation and preserves newer retry k
   unsubReceipt();
 
   const retrySecond = client.send('conv-removed', { mode: 'Standard mode', attachments: [] });
-  await vi.waitFor(() => expect(keysByBody).toHaveLength(5));
-  expect(keysByBody[4]?.key).toBe(keysByBody[3]?.key);
+  await vi.waitFor(() => expect(keysByBody).toHaveLength(4));
+  expect(keysByBody[3]?.key).toBe(keysByBody[2]?.key);
 
   controller.abort();
-  await Promise.allSettled([newerTextSend, oldPdfSend, retrySecond]);
+  await Promise.allSettled([oldPdfSend, retrySecond]);
 });
 
 test('createConversationActivity shares one EventSource across observers until the last unsubscribes', async (context) => {
@@ -3038,6 +2987,187 @@ test('reconciles a post-commit 502 draft into its archived session when its work
     expect(recovered?.isDraft).toBe(false);
     expect(recovered?.archivedAt).toBe('2026-12-20T00:00:00.000Z');
     expect(recovered?.draft).toBe('Committed before 502');
+  });
+  controller.abort();
+});
+
+test('captures effective read-only permission before encoding so preset capability expansion cannot escalate', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  vi.stubGlobal('window', { location: { origin: 'http://localhost' } });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const createdModes: unknown[] = [];
+  const encodeGate = deferred<ArrayBuffer>();
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      createdModes.push(
+        body && typeof body === 'object' && 'accessMode' in body ? body.accessMode : undefined,
+      );
+      return Promise.reject(new HostRequestError(400, 'Stop test'));
+    }
+    if (path === '/api/agent-presets' && (!method || method === 'GET')) {
+      // Preset gains write and shell capabilities while PDF is still encoding.
+      return Promise.resolve({
+        presets: [
+          {
+            id: 'standard',
+            version: 2,
+            name: 'Standard',
+            description: '',
+            instructions: 'Help.',
+            capabilities: ['file.read', 'file.write', 'shell'],
+          },
+        ],
+        capabilities: [
+          { id: 'file.read', name: 'Read', description: '', access: 'files' },
+          { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+          { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+        ],
+        defaultPresetId: 'standard',
+      });
+    }
+    if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
+      return Promise.resolve({ mode: 'read-only' });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const agentPresets = createConnectedAgentPresets(request, {
+    presets: [
+      {
+        id: 'standard',
+        version: 1,
+        name: 'Standard',
+        description: '',
+        instructions: 'Help.',
+        capabilities: ['file.read'],
+      },
+    ],
+    capabilities: [
+      { id: 'file.read', name: 'Read', description: '', access: 'files' },
+      { id: 'file.write', name: 'Write', description: '', access: 'file-write' },
+      { id: 'shell', name: 'Shell', description: '', access: 'shell' },
+    ],
+    defaultPresetId: 'standard',
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'full-access',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets,
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  const slowPdf = new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' });
+  vi.spyOn(slowPdf, 'arrayBuffer').mockReturnValue(encodeGate.promise);
+  expect(client.addDraftAttachments?.(draftId, [slowPdf])).toBeUndefined();
+  client.setDraft(draftId, 'Inspect under read-only preset');
+
+  // Effective permission at submission time is read-only (preset only has file.read).
+  const sendPromise = client.send(draftId, { mode: 'Standard mode', attachments: [] });
+  const inFlight = client.getSnapshot().sessions.find(({ id }) => id === draftId);
+  expect(inFlight?.savingDraft).toBe(true);
+  expect(inFlight?.boundAccessMode).toBe('read-only');
+
+  // Preset expands to include shell while default drops to read-only during encoding.
+  await agentPresets.refresh();
+  await client.setDefaultAccessMode?.('read-only');
+
+  encodeGate.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
+  await expect(sendPromise).rejects.toThrow('Stop test');
+  expect(createdModes).toEqual(['read-only']);
+});
+
+test('retries catalog reconciliation on second workspace removal for already-detached bound drafts', async () => {
+  const controller = new AbortController();
+  let catalogReads = 0;
+
+  const request: HostRequest = (path, _body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      return Promise.reject(new TypeError('network dropped'));
+    }
+    if (path === '/api/conversations' && method === 'GET') {
+      catalogReads += 1;
+      if (catalogReads === 1) {
+        return Promise.reject(new TypeError('transient catalog failure'));
+      }
+      return Promise.resolve({
+        workspaces: [],
+        sessions: [],
+        models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+        defaultModel: 'provider/m',
+        defaultAccessMode: 'read-only',
+      });
+    }
+    return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost: () => Promise.resolve(new Response(null, { status: 404 })),
+    sessions: [],
+    defaultAccessMode: 'read-only',
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'standard',
+          version: 1,
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'standard',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  const draftId = client.initialSessionId;
+  expect(draftId).toBeDefined();
+  if (!draftId) {
+    throw new Error('Expected initial draft id');
+  }
+  client.setDraft(draftId, 'Lost network');
+  await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
+    'network dropped',
+  );
+
+  // First removal detaches the draft while catalog read fails transiently.
+  client.pruneWorkspaceSessions?.('ws-1');
+  await vi.waitFor(() => expect(catalogReads).toBe(1));
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.workspaceId).toBeNull();
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(true);
+
+  // Second removal of the same workspace must retry reconciliation via retained binding and unlock.
+  client.pruneWorkspaceSessions?.('ws-1');
+  await vi.waitFor(() => {
+    expect(catalogReads).toBe(2);
+    expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
   });
   controller.abort();
 });

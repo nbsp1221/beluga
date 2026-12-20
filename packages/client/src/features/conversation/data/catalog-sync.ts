@@ -156,6 +156,7 @@ export function createCatalogSync({
   draftBindings,
   isFirstSendActive,
   isFirstSendLocked,
+  getBoundAccessMode,
   invalidateModelUsage,
   getSnapshot,
   publish,
@@ -169,6 +170,7 @@ export function createCatalogSync({
   draftBindings: DraftBindings;
   isFirstSendActive: (id: string) => boolean;
   isFirstSendLocked: (id: string) => boolean;
+  getBoundAccessMode: (id: string) => Session['boundAccessMode'];
   invalidateModelUsage: (id: string) => void;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
@@ -228,7 +230,7 @@ export function createCatalogSync({
             ? null
             : session.workspaceId;
         const savingDraft = isFirstSendLocked(session.id);
-        const boundAccessMode = draftBindings.get(session.id)?.accessMode;
+        const boundAccessMode = getBoundAccessMode(session.id);
         return workspaceId === session.workspaceId &&
           Boolean(session.savingDraft) === savingDraft &&
           session.boundAccessMode === boundAccessMode
