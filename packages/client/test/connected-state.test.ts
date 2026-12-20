@@ -3304,7 +3304,12 @@ test('prevents stale 409 conflict cleanup from releasing a newer retry lock duri
   expect(afterStaleCleanup?.boundAccessMode).toBe('read-only');
 
   // Another catalog refresh during encoding must still keep the draft protected as read-only.
-  client.pruneWorkspaceSessions?.('missing-ws');
+  await client.refreshCatalog?.();
+  expect(catalogReads).toBe(2);
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.isDraft).toBe(true);
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.boundAccessMode).toBe(
+    'read-only',
+  );
   encodeGate.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
   await expect(secondAttempt).rejects.toThrow(/different configuration/i);
 
