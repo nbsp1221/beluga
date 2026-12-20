@@ -174,7 +174,7 @@ export function createConnectedConversation({
     agentPresets,
     modelProviders,
     onSessionCreated: () => catalogSync.markMutated(),
-    onStaleWorkspaceCreated: () => void catalogSync.refreshCatalog().catch(() => undefined),
+    refreshCatalog: () => catalogSync.refreshCatalog(),
     refreshActive: (id) => {
       if (activeObservation?.id === id) {
         activeObservation.refresh();
@@ -569,7 +569,7 @@ function createSubmissionClient({
   agentPresets,
   modelProviders,
   onSessionCreated,
-  onStaleWorkspaceCreated,
+  refreshCatalog,
   refreshActive,
 }: {
   signal: AbortSignal;
@@ -583,7 +583,7 @@ function createSubmissionClient({
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   onSessionCreated: () => void;
-  onStaleWorkspaceCreated: () => void;
+  refreshCatalog: () => Promise<void>;
   refreshActive: (id: string) => void;
 }): Pick<ConversationClient, 'send' | 'stop'> & {
   retireAttachment: (sessionId: string, attachmentId: string) => void;
@@ -680,7 +680,7 @@ function createSubmissionClient({
           : {}),
       }));
       if (workspaceRemoved) {
-        onStaleWorkspaceCreated();
+        void refreshCatalog().catch(() => undefined);
       }
     } catch (error) {
       // An uncertain transport outcome keeps the original binding until the Host catalog confirms
@@ -688,15 +688,15 @@ function createSubmissionClient({
       const workspaceRemoved = !workspaces
         .getSnapshot()
         .some((item) => item.id === binding.workspaceId);
-      if (error instanceof HostRequestError && error.status >= 400 && error.status < 500) {
+      if (error instanceof HostRequestError) {
         draftBindings.delete(id);
         releaseFirstSend(id, lockToken);
         if (error.status === 409) {
-          await agentPresets.refresh().catch(() => undefined);
+          await Promise.allSettled([agentPresets.refresh(), refreshCatalog()]);
         }
       } else if (workspaceRemoved) {
         releaseFirstSend(id, lockToken);
-        onStaleWorkspaceCreated();
+        void refreshCatalog().catch(() => undefined);
       }
       throw error;
     }

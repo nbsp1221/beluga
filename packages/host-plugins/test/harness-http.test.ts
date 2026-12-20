@@ -155,3 +155,43 @@ test('rejects workspace file lookup with 409 when the registered folder is redir
   const res = await fetch(`${origin}/api/workspaces/${encodeURIComponent(workspace.id)}/files`);
   expect(res.status).toBe(409);
 });
+
+test('rejects idempotent session creation retry with 409 when accessMode or runSettings differ', async (context) => {
+  const { prepareWorkspace, createPreset, post } = await setupHarness(context, [
+    fileReadCapability,
+    fileWriteCapability,
+  ]);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read', 'file.write']);
+
+  const id = crypto.randomUUID();
+  const initialPayload = {
+    id,
+    workspaceId: workspace.id,
+    agentPresetId: preset.id,
+    agentPresetVersion: preset.version,
+    runSettings: { model: 'test-read/fixture', effort: 'default' as const },
+    accessMode: 'workspace-write' as const,
+  };
+
+  const created = await post('/api/conversations', initialPayload);
+  expect(created.status).toBe(201);
+
+  // Exact same configuration is replayed idempotently with 201.
+  const replay = await post('/api/conversations', initialPayload);
+  expect(replay.status).toBe(201);
+
+  // Lowered accessMode for the same committed id must be rejected with 409 instead of returning 201.
+  const changedAccess = await post('/api/conversations', {
+    ...initialPayload,
+    accessMode: 'read-only',
+  });
+  expect(changedAccess.status).toBe(409);
+
+  // Changed runSettings for the same committed id must also be rejected with 409.
+  const changedModel = await post('/api/conversations', {
+    ...initialPayload,
+    runSettings: { model: 'test-read/fixture', effort: 'high' },
+  });
+  expect(changedModel.status).toBe(409);
+});

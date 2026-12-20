@@ -2688,13 +2688,24 @@ test('releases inherited permission binding after definitive HTTP 400 and 409 re
   controller.abort();
 });
 
-test('falls back to read-only when an explicit draft permission becomes unsupported and preserves binding on HTTP 502', async () => {
+test('falls back to read-only on unsupported explicit permission, releases binding on 502/503, and reconciles on 409', async () => {
   const controller = new AbortController();
   const createdModes: unknown[] = [];
   let presetCapabilities: string[] = ['file.read', 'file.write', 'shell'];
+  let defaultMode: 'full-access' | 'read-only' = 'full-access';
+  let committedSession: SessionSummary | undefined;
   let attempt = 0;
 
   const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && method === 'GET') {
+      return Promise.resolve({
+        workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+        sessions: committedSession ? [committedSession] : [],
+        models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+        defaultModel: 'provider/m',
+        defaultAccessMode: defaultMode,
+      });
+    }
     if (path === '/api/conversations' && (!method || method === 'POST')) {
       attempt += 1;
       createdModes.push(
@@ -2705,7 +2716,34 @@ test('falls back to read-only when an explicit draft permission becomes unsuppor
         presetCapabilities = ['file.read', 'shell'];
         return Promise.reject(new HostRequestError(409, 'Preset updated'));
       }
-      return Promise.reject(new HostRequestError(502, 'Bad Gateway'));
+      if (attempt === 2) {
+        return Promise.reject(
+          new HostRequestError(503, 'A capability used by this preset is unavailable.'),
+        );
+      }
+      if (attempt === 3) {
+        // Simulate Host having committed full-access before proxy returned 502.
+        const id = body && typeof body === 'object' && 'id' in body ? String(body.id) : 'draft';
+        committedSession = {
+          id,
+          title: null,
+          workspaceId: 'ws-1',
+          agentPresetId: 'standard',
+          agentPresetName: 'Standard',
+          agentPresetVersion: 2,
+          agentPresetCapabilities: presetCapabilities,
+          runSettings: { model: 'provider/m', effort: 'default' },
+          accessMode: 'full-access',
+          createdOrder: 1,
+          pinnedAt: null,
+          archivedAt: null,
+        };
+        return Promise.reject(new HostRequestError(502, 'Bad Gateway'));
+      }
+      // Host sameSession guard rejects mismatched accessMode retry with 409.
+      return Promise.reject(
+        new HostRequestError(409, 'This session already uses a different configuration.'),
+      );
     }
     if (path === '/api/agent-presets' && (!method || method === 'GET')) {
       return Promise.resolve({
@@ -2728,7 +2766,8 @@ test('falls back to read-only when an explicit draft permission becomes unsuppor
       });
     }
     if (path === '/api/conversations/default-access-mode' && method === 'PUT') {
-      return Promise.resolve({ mode: 'read-only' });
+      defaultMode = 'read-only';
+      return Promise.resolve({ mode: defaultMode });
     }
     return Promise.reject(new Error(`Unexpected request: ${method} ${path}`));
   };
@@ -2776,24 +2815,30 @@ test('falls back to read-only when an explicit draft permission becomes unsuppor
   await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
     'Preset updated',
   );
+  // 2. Host 503 capability-unavailable releases draft binding immediately so user can recover.
   await expect(client.send(draftId, { mode: 'Standard mode', attachments: [] })).rejects.toThrow(
-    'Bad Gateway',
+    'capability',
   );
+  expect(client.getSnapshot().sessions.find(({ id }) => id === draftId)?.savingDraft).toBe(false);
 
-  // 2. Ambiguous HTTP 502 must retain the creation binding until catalog reconciliation confirms.
+  // 3. Post-commit 502 releases binding; after default drops to read-only, Host 409 stops delivery and reconciles committed Full access session.
   const secondDraft = await client.createSession('ws-1');
   client.setDraft(secondDraft, 'Gateway ambiguous');
   await expect(
     client.send(secondDraft, { mode: 'Standard mode', attachments: [] }),
   ).rejects.toThrow('Bad Gateway');
+  expect(client.getSnapshot().sessions.find(({ id }) => id === secondDraft)?.savingDraft).toBe(
+    false,
+  );
+
   await client.setDefaultAccessMode?.('read-only');
-  const held = client.getSnapshot().sessions.find(({ id }) => id === secondDraft);
-  expect(held?.savingDraft).toBe(true);
-  expect(held?.boundAccessMode).toBe('full-access');
   await expect(
     client.send(secondDraft, { mode: 'Standard mode', attachments: [] }),
-  ).rejects.toThrow('Bad Gateway');
+  ).rejects.toThrow('different configuration');
 
-  expect(createdModes).toEqual(['workspace-write', 'read-only', 'full-access', 'full-access']);
+  const reconciled = client.getSnapshot().sessions.find(({ id }) => id === secondDraft);
+  expect(reconciled?.isDraft).toBe(false);
+  expect(reconciled?.accessMode).toBe('full-access');
+  expect(createdModes).toEqual(['workspace-write', 'read-only', 'full-access', 'read-only']);
   controller.abort();
 });

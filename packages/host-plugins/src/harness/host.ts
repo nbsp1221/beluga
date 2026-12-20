@@ -120,7 +120,11 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
               session.workspaceId === workspaceId &&
               session.agentPresetId === presetId &&
               (agentPresetVersion === undefined ||
-                session.agentPresetVersion === agentPresetVersion)
+                session.agentPresetVersion === agentPresetVersion) &&
+              (accessMode === undefined || session.accessMode === accessMode) &&
+              (runSettings === undefined ||
+                (session.runSettings.model === runSettings.model &&
+                  session.runSettings.effort === runSettings.effort))
             );
           }
 
