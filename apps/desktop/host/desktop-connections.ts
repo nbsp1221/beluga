@@ -7,7 +7,9 @@ import {
   type DesktopConnectionStreamEvent,
   type DesktopConnectionSummary,
   MESSAGE_REQUEST_MAX_BYTES,
+  type SshInstallScope,
   productRoutes,
+  sshInstallScopeSchema,
 } from '@workspace/protocol/host';
 import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -50,7 +52,7 @@ const apiRoutes = Object.values(productRoutes).map(({ method, path }) => ({
 
 type SshOptions = {
   signal: AbortSignal;
-  allowInstall?: boolean;
+  installScope?: SshInstallScope;
   onStage?: Parameters<typeof runSshBootstrap>[0]['onStage'];
 };
 
@@ -299,7 +301,7 @@ const sshBootstrapBodySchema = z
   .object({
     host: z.unknown().optional(),
     remotePort: z.unknown().optional(),
-    allowInstall: z.boolean().optional(),
+    installScope: sshInstallScopeSchema.optional(),
   })
   .catch({});
 
@@ -307,7 +309,7 @@ async function handleSshBootstrap(c: Context, state: ConnectionsState) {
   const {
     host: rawHost,
     remotePort: rawPort,
-    allowInstall,
+    installScope,
   } = sshBootstrapBodySchema.parse(await c.req.json().catch(() => null));
   const host = typeof rawHost === 'string' ? validateSshTarget(rawHost) : undefined;
   const remotePort = parseRemotePort(rawPort);
@@ -326,7 +328,7 @@ async function handleSshBootstrap(c: Context, state: ConnectionsState) {
     const closed = new AbortController();
     stream.onAbort(() => closed.abort());
     const outcome = await reconnectSshConnection(connection, state, {
-      allowInstall,
+      installScope,
       signal: AbortSignal.any([c.req.raw.signal, closed.signal, AbortSignal.timeout(140_000)]),
       onStage: (stage, message) => {
         void emit({ type: 'stage', stage, message });
@@ -384,21 +386,32 @@ async function handleUrlConnect(c: Context, state: ConnectionsState) {
       return c.json({ error: authResult.error }, authResult.status);
     }
     signal.throwIfAborted();
-    const id = randomUUID();
-    const connection: Connection = {
-      id,
-      kind: 'url',
-      label: origin,
-      address: origin,
-      identity: origin,
-      transportOrigin: origin,
-      remoteOrigin: origin,
-      token: authResult.session.token,
-      status: 'connected',
-      retained: true,
-      lifecycle: new AbortController(),
-    };
-    state.active.set(id, connection);
+    const existing = [...state.active.values()].find(
+      (item) => item.kind === 'url' && item.identity === origin,
+    );
+    let connection: Connection;
+    if (existing) {
+      existing.token = authResult.session.token;
+      existing.status = 'connected';
+      existing.disconnectReason = undefined;
+      connection = existing;
+    } else {
+      const id = randomUUID();
+      connection = {
+        id,
+        kind: 'url',
+        label: origin,
+        address: origin,
+        identity: origin,
+        transportOrigin: origin,
+        remoteOrigin: origin,
+        token: authResult.session.token,
+        status: 'connected',
+        retained: true,
+        lifecycle: new AbortController(),
+      };
+      state.active.set(id, connection);
+    }
     setCookie(c, cookieName, authResult.session.token, {
       ...cookieOptions,
       maxAge: authResult.session.maxAge,
@@ -425,11 +438,11 @@ async function reconnectSshConnection(
   if (connection.kind !== 'ssh' || !remotePort) {
     return { ok: false, status: 400, error: 'Only SSH connections can be reconnected here.' };
   }
-  const allowInstall = options.allowInstall === true;
+  const installScope = options.installScope ?? 'none';
   const current = connection.attempt;
   // A different permission cannot join or keep an installation alive. Serialize it
   // behind the existing work and reuse a successful connection.
-  if (current && (current.allowInstall !== allowInstall || current.signal.aborted)) {
+  if (current && (current.installScope !== installScope || current.signal.aborted)) {
     const outcome = await current.wait(options, false);
     if (outcome.ok || options.signal.aborted || connection.lifecycle.signal.aborted) {
       return outcome;
@@ -440,49 +453,7 @@ async function reconnectSshConnection(
       options,
     );
   }
-  if (!current && summarize(connection).status === 'connected') {
-    const checkedToken = connection.token;
-    const probeSignal = AbortSignal.any([
-      options.signal,
-      connection.lifecycle.signal,
-      AbortSignal.timeout(3_000),
-    ]);
-    let healthy = false;
-    try {
-      const verified = await verifySshSession(
-        connection.transportOrigin,
-        connection.remoteOrigin,
-        checkedToken,
-        probeSignal,
-      );
-      if (verified.ok) {
-        if (connection.token === checkedToken) {
-          connection.token = verified.session.token;
-        }
-        healthy = true;
-      }
-    } catch {
-      healthy = false;
-    }
-    if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
-      return { ok: false, status: 404, error: 'Connection is no longer available.' };
-    }
-    if (options.signal.aborted) {
-      return interrupted(connection.label, options.signal);
-    }
-    if (healthy) {
-      return { ok: true, summary: summarize(connection) };
-    }
-    // A concurrent reconnect may have already refreshed the session while our probe ran.
-    if (connection.token !== checkedToken && summarize(connection).status === 'connected') {
-      return { ok: true, summary: summarize(connection) };
-    }
-    if (!connection.attempt && connection.token === checkedToken) {
-      connection.status = 'disconnected';
-    }
-    return reconnectSshConnection(connection, state, options);
-  }
-  connection.attempt ??= startSshAttempt(connection, state, remotePort, allowInstall);
+  connection.attempt ??= startSshAttempt(connection, state, remotePort, installScope);
   return connection.attempt.wait(options, true);
 }
 
@@ -492,10 +463,13 @@ function startSshAttempt(
   connection: Connection,
   state: ConnectionsState,
   remotePort: number,
-  allowInstall: boolean,
+  installScope: SshInstallScope,
 ) {
-  connection.status = 'connecting';
-  connection.disconnectReason = undefined;
+  const wasConnected = summarize(connection).status === 'connected';
+  if (!wasConnected) {
+    connection.status = 'connecting';
+    connection.disconnectReason = undefined;
+  }
   const controller = new AbortController();
   const signal = AbortSignal.any([connection.lifecycle.signal, controller.signal]);
   const callers = new Set<SshOptions>();
@@ -508,22 +482,28 @@ function startSshAttempt(
     }
   };
 
-  const result = runSshAttempt(connection, state, remotePort, allowInstall, signal, publish).then(
-    (outcome) => {
-      connection.attempt = undefined;
-      if (connection.lifecycle.signal.aborted) {
-        return { ok: false, status: 404, error: 'Connection is no longer available.' } as const;
+  const result = runSshAttempt(
+    connection,
+    state,
+    remotePort,
+    installScope,
+    wasConnected,
+    signal,
+    publish,
+  ).then((outcome) => {
+    connection.attempt = undefined;
+    if (connection.lifecycle.signal.aborted) {
+      return { ok: false, status: 404, error: 'Connection is no longer available.' } as const;
+    }
+    if (!outcome.ok && !(wasConnected && connection.status === 'connected')) {
+      connection.status = 'disconnected';
+      connection.disconnectReason = outcome.error;
+      if (!connection.retained) {
+        state.active.delete(connection.id);
       }
-      if (!outcome.ok) {
-        connection.status = 'disconnected';
-        connection.disconnectReason = outcome.error;
-        if (!connection.retained) {
-          state.active.delete(connection.id);
-        }
-      }
-      return outcome;
-    },
-  );
+    }
+    return outcome;
+  });
 
   // Request deadlines belong to their subscribers. Only the last departure
   // cancels the underlying SSH process. Disconnect always aborts the lifetime.
@@ -555,23 +535,54 @@ function startSshAttempt(
     });
   }
 
-  return { allowInstall, signal, wait };
+  return { installScope, signal, wait };
 }
 
 async function runSshAttempt(
   connection: Connection,
   state: ConnectionsState,
   remotePort: number,
-  allowInstall: boolean,
+  installScope: SshInstallScope,
+  wasConnected: boolean,
   signal: AbortSignal,
   onStage: StageListener,
 ): Promise<ReconnectOutcome> {
   let tunnel: SshTunnel | undefined;
   try {
+    if (wasConnected) {
+      const checkedToken = connection.token;
+      const probeDeadline = AbortSignal.timeout(3_000);
+      let verified: AuthOutcome | undefined;
+      try {
+        verified = await verifySshSession(
+          connection.transportOrigin,
+          connection.remoteOrigin,
+          checkedToken,
+          AbortSignal.any([signal, probeDeadline]),
+        );
+      } catch {
+        verified = undefined;
+      }
+      if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
+        return { ok: false, status: 404, error: 'Connection is no longer available.' };
+      }
+      if (signal.aborted) {
+        return interrupted(connection.label, signal);
+      }
+      if (verified?.ok && summarize(connection).status === 'connected') {
+        if (connection.token === checkedToken) {
+          connection.token = verified.session.token;
+        }
+        return { ok: true, summary: summarize(connection) };
+      }
+      connection.status = 'connecting';
+      connection.disconnectReason = undefined;
+    }
+
     const bootstrap = await state.bootstrapSsh({
       host: connection.label,
       remotePort,
-      allowInstall,
+      installScope,
       onStage,
       signal,
     });
@@ -592,6 +603,7 @@ async function runSshAttempt(
         error: message,
         consent: {
           type: 'consent',
+          target: bootstrap.target,
           host: connection.label,
           nodeVersion: bootstrap.nodeVersion,
           packageSpec: bootstrap.packageSpec,

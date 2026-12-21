@@ -2,6 +2,8 @@ import {
   DEFAULT_REMOTE_PORT,
   DESKTOP_SSH_HOSTS_PATH,
   type SshHostEntry,
+  type SshInstallScope,
+  type SshInstallTarget,
   sshHostsResponseSchema,
 } from '@workspace/protocol/host';
 import { Button } from '@workspace/ui/components/button';
@@ -40,6 +42,7 @@ export class ConnectionError extends Error {
 }
 
 export interface SshInstallConsent {
+  target: SshInstallTarget;
   host: string;
   remotePort: number;
   nodeVersion: string;
@@ -55,7 +58,7 @@ export type SshConnectOutcome =
 export type ConnectSshFn = (options: {
   host: string;
   remotePort: number;
-  allowInstall: boolean;
+  installScope: SshInstallScope;
   signal: AbortSignal;
   onStage: (message: string) => void;
 }) => Promise<SshConnectOutcome>;
@@ -136,7 +139,7 @@ export function SshConnectionTab({
     return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined;
   };
 
-  async function runConnect(targetHost: string, remotePort: number, allowInstall: boolean) {
+  async function runConnect(targetHost: string, remotePort: number, installScope: SshInstallScope) {
     if (operationRef.current) {
       return;
     }
@@ -163,7 +166,7 @@ export function SshConnectionTab({
       const outcome = await connectSsh({
         host: trimmed,
         remotePort,
-        allowInstall,
+        installScope,
         signal: controller.signal,
         onStage: (message) => {
           if (!controller.signal.aborted) {
@@ -204,7 +207,7 @@ export function SshConnectionTab({
       });
       return;
     }
-    void runConnect(directHost, port, false);
+    void runConnect(directHost, port, 'none');
   }
 
   const isTargetInConfig = Boolean(
@@ -228,9 +231,11 @@ export function SshConnectionTab({
           setHostsLoaded(false);
           setRefreshTick((tick) => tick + 1);
         }}
-        onConnect={(alias) => void runConnect(alias, activePort, false)}
+        onConnect={(alias) => void runConnect(alias, activePort, 'none')}
         onSelectHost={selectHost}
-        onConsentInstall={(consent) => void runConnect(consent.host, consent.remotePort, true)}
+        onConsentInstall={(consent) =>
+          void runConnect(consent.host, consent.remotePort, consent.target)
+        }
         onDismiss={() => setFeedback(null)}
       />
 
@@ -273,7 +278,7 @@ export function SshConnectionTab({
                 feedback={directFeedback}
                 anyBusy={anyBusy}
                 onConsentInstall={(consent) =>
-                  void runConnect(consent.host, consent.remotePort, true)
+                  void runConnect(consent.host, consent.remotePort, consent.target)
                 }
                 onDismiss={() => setFeedback(null)}
               />

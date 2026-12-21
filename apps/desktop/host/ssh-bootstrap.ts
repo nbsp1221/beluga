@@ -1,5 +1,11 @@
 import { spawn } from 'node:child_process';
-import { type SshBootstrapStage, sshBootstrapStageSchema } from '@workspace/protocol/host';
+import {
+  type SshBootstrapStage,
+  type SshInstallScope,
+  type SshInstallTarget,
+  sshBootstrapStageSchema,
+  sshInstallTargetSchema,
+} from '@workspace/protocol/host';
 import { z } from 'zod';
 import { SshError, classifySshStderr, resolveSshBinary } from './ssh-tunnel.js';
 
@@ -24,7 +30,7 @@ export type SshBootstrapResult =
     }
   | {
       outcome: 'consent_required';
-      target?: 'cli' | 'service';
+      target: SshInstallTarget;
       nodeVersion: string;
       installDir: string;
       packageSpec: string;
@@ -214,8 +220,8 @@ const REMOTE_BOOTSTRAP_BODY = [
   'fi',
   '',
   'if [ "$HOST_RUNNING" -eq 0 ] && [ -z "$BELUGA_BIN" ]; then',
-  '  if [ "$BELUGA_ALLOW_INSTALL" != "1" ]; then',
-  '    emit_json "{\\"outcome\\":\\"consent_required\\",\\"nodeVersion\\":\\"$(json_escape "$NODE_VER")\\",\\"installDir\\":\\"$(json_escape "$BELUGA_CLI_DIR")\\",\\"packageSpec\\":\\"$(json_escape "$BELUGA_PKG")\\"}"',
+  '  if [ "$BELUGA_ALLOW_INSTALL" != "cli" ]; then',
+  '    emit_json "{\\"outcome\\":\\"consent_required\\",\\"target\\":\\"cli\\",\\"nodeVersion\\":\\"$(json_escape "$NODE_VER")\\",\\"installDir\\":\\"$(json_escape "$BELUGA_CLI_DIR")\\",\\"packageSpec\\":\\"$(json_escape "$BELUGA_PKG")\\"}"',
   '    exit 0',
   '  fi',
   '  emit_stage installing "Installing $BELUGA_PKG…"',
@@ -252,7 +258,7 @@ const REMOTE_BOOTSTRAP_BODY = [
   '          ;;',
   '      esac',
   '    else',
-  '      if [ "$BELUGA_ALLOW_INSTALL" != "1" ]; then',
+  '      if [ "$BELUGA_ALLOW_INSTALL" = "none" ]; then',
   '        emit_json "{\\"outcome\\":\\"consent_required\\",\\"target\\":\\"service\\",\\"nodeVersion\\":\\"$(json_escape "$NODE_VER")\\",\\"installDir\\":\\"$(json_escape "$BELUGA_CLI_DIR")\\",\\"packageSpec\\":\\"$(json_escape "$BELUGA_PKG")\\"}"',
   '        exit 0',
   '      fi',
@@ -315,15 +321,14 @@ const REMOTE_BOOTSTRAP_BODY = [
 
 export function buildRemoteBootstrapScript(options: {
   remotePort: number;
-  allowInstall: boolean;
+  installScope: SshInstallScope;
 }): string {
   const port = Math.trunc(options.remotePort);
-  const allowInstall = options.allowInstall ? '1' : '0';
   return [
     'set -eu',
     'umask 077',
     `BELUGA_PORT=${port}`,
-    `BELUGA_ALLOW_INSTALL=${allowInstall}`,
+    `BELUGA_ALLOW_INSTALL=${options.installScope}`,
     `BELUGA_PKG='${BELUGA_REMOTE_PACKAGE}'`,
     REMOTE_BOOTSTRAP_BODY,
     '',
@@ -344,7 +349,7 @@ const bootstrapPayloadSchema = z.discriminatedUnion('outcome', [
   }),
   z.object({
     outcome: z.literal('consent_required'),
-    target: z.enum(['cli', 'service']).optional(),
+    target: sshInstallTargetSchema.default('cli'),
     nodeVersion: z.string(),
     installDir: z.string(),
     packageSpec: z.string(),
@@ -426,18 +431,18 @@ function parseSessionBlock(stdout: string): { token: string; maxAge: number } | 
 export async function runSshBootstrap(options: {
   host: string;
   remotePort: number;
-  allowInstall: boolean;
+  installScope: SshInstallScope;
   signal: AbortSignal;
   onStage?: (stage: SshBootstrapStage, message: string) => void;
   sshBinary?: string;
 }): Promise<SshBootstrapResult> {
-  const { host, remotePort, allowInstall, signal, onStage } = options;
+  const { host, remotePort, installScope, signal, onStage } = options;
   signal.throwIfAborted();
   onStage?.('connecting', `Connecting to ${host} via SSH…`);
 
   const binary = options.sshBinary ?? resolveSshBinary();
   const args = buildSshBootstrapArgs(host);
-  const script = buildRemoteBootstrapScript({ remotePort, allowInstall });
+  const script = buildRemoteBootstrapScript({ remotePort, installScope });
 
   return new Promise((resolve, reject) => {
     const deadline = AbortSignal.timeout(bootstrapTimeoutMs);

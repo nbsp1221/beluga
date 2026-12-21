@@ -48,12 +48,63 @@ function draftFromPreset(preset: AgentPreset): AgentPresetInput {
   return { name, description, instructions, capabilities };
 }
 
-export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
+export interface PresetEditorDraftState {
+  editorOpen: boolean;
+  original?: AgentPreset;
+  draft: AgentPresetInput;
+}
+
+export interface PresetEditorDraftStore {
+  getSnapshot(this: void): PresetEditorDraftState;
+  subscribe(this: void, listener: () => void): () => void;
+  update(updater: (current: PresetEditorDraftState) => PresetEditorDraftState): void;
+}
+
+export function createPresetEditorDraftStore(): PresetEditorDraftStore {
+  let state: PresetEditorDraftState = {
+    editorOpen: false,
+    original: undefined,
+    draft: blankPreset,
+  };
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    update(updater) {
+      const next = updater(state);
+      if (next !== state) {
+        state = next;
+        listeners.forEach((listener) => listener());
+      }
+    },
+  };
+}
+
+export function AgentPresetEditor({
+  client,
+  draftStore,
+}: {
+  client: AgentPresetsClient;
+  draftStore?: PresetEditorDraftStore;
+}) {
   const catalog = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const [fallbackStore] = useState(createPresetEditorDraftStore);
+  const store = draftStore ?? fallbackStore;
+  const { editorOpen, original, draft } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+
+  const setOriginal = (next: AgentPreset | undefined) =>
+    store.update((current) => ({ ...current, original: next }));
+
+  const setDraft = (next: AgentPresetInput) =>
+    store.update((current) => ({ ...current, draft: next }));
+
+  const setEditorOpen = (next: boolean) =>
+    store.update((current) => ({ ...current, editorOpen: next }));
+
   const id = useId();
-  const [original, setOriginal] = useState<AgentPreset>();
-  const [draft, setDraft] = useState(blankPreset);
-  const [editorOpen, setEditorOpen] = useState(false);
   const listButtonRef = useRef<HTMLButtonElement>(null);
   const editorNameRef = useRef<HTMLInputElement>(null);
   const returnFocusIdRef = useRef<string | undefined>(undefined);

@@ -573,6 +573,9 @@ export const sshBootstrapStageSchema = z.enum([
   'tunneling',
 ]);
 
+export const sshInstallScopeSchema = z.enum(['none', 'service', 'cli']);
+export const sshInstallTargetSchema = z.enum(['cli', 'service']);
+
 export const desktopConnectionStreamEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('stage'),
@@ -581,6 +584,7 @@ export const desktopConnectionStreamEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('consent'),
+    target: sshInstallTargetSchema,
     host: z.string(),
     nodeVersion: z.string(),
     installDir: z.string(),
@@ -622,6 +626,8 @@ export type DesktopConnectionsList = z.infer<typeof desktopConnectionsListSchema
 export type DesktopNotificationRequest = z.infer<typeof desktopNotificationRequestSchema>;
 export type DesktopShellEvent = z.infer<typeof desktopShellEventSchema>;
 export type SshBootstrapStage = z.infer<typeof sshBootstrapStageSchema>;
+export type SshInstallScope = z.infer<typeof sshInstallScopeSchema>;
+export type SshInstallTarget = z.infer<typeof sshInstallTargetSchema>;
 export type DesktopConnectionStreamEvent = z.infer<typeof desktopConnectionStreamEventSchema>;
 export type WorkspaceFolders = z.infer<typeof workspaceFoldersSchema>;
 export type WorkspaceFileEntry = z.infer<typeof workspaceFileEntrySchema>;

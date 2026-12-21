@@ -2,6 +2,7 @@ import type { Plugin, Runtime } from '@workspace/runtime';
 import {
   type ConversationActivity,
   DESKTOP_CONNECTIONS_PATH,
+  type SshInstallScope,
   conversationActivitySchema,
 } from '@workspace/protocol/host';
 import { Network } from 'lucide-react';
@@ -224,17 +225,17 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
   async function connectSsh({
     host,
     remotePort,
-    allowInstall,
+    installScope,
     signal,
     onStage,
   }: {
     host: string;
     remotePort: number;
-    allowInstall: boolean;
+    installScope: SshInstallScope;
     signal: AbortSignal;
     onStage: (message: string) => void;
   }): Promise<SshConnectOutcome> {
-    const boot = await runBootstrapStream({ host, remotePort, allowInstall, signal, onStage });
+    const boot = await runBootstrapStream({ host, remotePort, installScope, signal, onStage });
     if (boot.status === 'consent') {
       return boot;
     }
@@ -282,7 +283,7 @@ function createDesktopUiPlugin({
   connectSsh: (options: {
     host: string;
     remotePort: number;
-    allowInstall: boolean;
+    installScope: SshInstallScope;
     signal: AbortSignal;
     onStage: (message: string) => void;
   }) => Promise<SshConnectOutcome>;

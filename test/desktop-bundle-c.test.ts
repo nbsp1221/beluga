@@ -3,6 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import type { SshTunnel } from '../apps/desktop/host/ssh-tunnel.js';
+
+type SshInstallScope = 'none' | 'service' | 'cli';
+
 import {
   type DesktopNotifyMessage,
   createDesktopBridge,
@@ -137,10 +140,10 @@ test('startup auto-reconnect coalesces with manual reconnect via Single-Flight a
 
   const service = createDesktopConnections(desktopOrigin, () => true, {
     dataDir,
-    runSshBootstrap: async ({ host, remotePort, allowInstall, onStage, signal }) => {
+    runSshBootstrap: async ({ host, remotePort, installScope, onStage, signal }) => {
       expect(host).toBe('devbox');
       expect(remotePort).toBe(8917);
-      expect(allowInstall).toBe(false);
+      expect(installScope).toBe('none');
       bootstrapCalls += 1;
       onStage?.('probing', 'Checking version');
       await bootstrapGate;
@@ -220,11 +223,11 @@ test('startup auto-reconnect coalesces with manual reconnect via Single-Flight a
   expect(createSavedConnectionsStore(dataDir).load()).toEqual([]);
 });
 
-function addSsh(allowInstall = false, signal?: AbortSignal) {
+function addSsh(installScope: SshInstallScope = 'none', signal?: AbortSignal) {
   return new Request(desktopOrigin + connectionsBase + '/ssh/bootstrap', {
     method: 'POST',
     headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ host: 'demo', remotePort: 8917, allowInstall }),
+    body: JSON.stringify({ host: 'demo', remotePort: 8917, installScope }),
     signal,
   });
 }
@@ -245,7 +248,7 @@ test('closing a bootstrap stream withdraws only its own request until the last s
   });
   onTestFinished(() => service.stop());
   const first = new AbortController();
-  const a = await service.handle(addSsh(false, first.signal));
+  const a = await service.handle(addSsh('none', first.signal));
   const b = await service.handle(addSsh());
   first.abort();
   expect(await a?.text()).toContain('was cancelled');
@@ -268,17 +271,18 @@ test('an approved installation waits for an unprivileged probe and has its own s
   const gate = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  const intents: boolean[] = [];
+  const intents: SshInstallScope[] = [];
   const service = createDesktopConnections(desktopOrigin, () => true, {
-    runSshBootstrap: async ({ allowInstall, onStage }) => {
-      intents.push(allowInstall);
-      if (allowInstall) {
+    runSshBootstrap: async ({ installScope, onStage }) => {
+      intents.push(installScope);
+      if (installScope === 'cli') {
         onStage?.('installing', 'Installing Beluga');
         return { outcome: 'node_missing' };
       }
       await gate;
       return {
         outcome: 'consent_required',
+        target: 'cli',
         nodeVersion: '24',
         installDir: 'cli',
         packageSpec: 'beluga',
@@ -287,12 +291,12 @@ test('an approved installation waits for an unprivileged probe and has its own s
   });
   onTestFinished(() => service.stop());
   const probe = await service.handle(addSsh());
-  const install = await service.handle(addSsh(true));
-  expect(intents).toEqual([false]);
+  const install = await service.handle(addSsh('cli'));
+  expect(intents).toEqual(['none']);
   finish();
-  expect(await probe?.text()).toContain('"type":"consent"');
+  expect(await probe?.text()).toContain('"target":"cli"');
   expect(await install?.text()).toContain('Installing Beluga');
-  expect(intents).toEqual([false, true]);
+  expect(intents).toEqual(['none', 'cli']);
 });
 
 test('an SSH deadline reports a gateway timeout even during authentication', async ({
@@ -835,11 +839,11 @@ test('startup auto-restore reports service consent diagnostic without installing
   );
 
   createSavedConnectionsStore(dataDir).upsert('devbox', 8917);
-  const allowInstallSeen: boolean[] = [];
+  const installScopesSeen: SshInstallScope[] = [];
   const service = createDesktopConnections(desktopOrigin, () => true, {
     dataDir,
-    runSshBootstrap: ({ allowInstall }) => {
-      allowInstallSeen.push(allowInstall);
+    runSshBootstrap: ({ installScope }) => {
+      installScopesSeen.push(installScope);
       return Promise.resolve({
         outcome: 'consent_required',
         target: 'service',
@@ -859,5 +863,97 @@ test('startup auto-restore reports service consent diagnostic without installing
     expect(rows[0]?.status).toBe('disconnected');
     expect(rows[0]?.disconnectReason).toContain('beluga.service');
   });
-  expect(allowInstallSeen).toEqual([false]);
+  expect(installScopesSeen).toEqual(['none']);
+});
+
+test('overlapping SSH reconnect and connect share one health verification and recovery outcome', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-ssh-concurrent-probe-'));
+  onTestFinished(() =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  let visitCalls = 0;
+  let releaseProbe!: () => void;
+  const probeGate = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  let probePending = false;
+  let bootstrapCalls = 0;
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      visitCalls += 1;
+      if (probePending) {
+        await probeGate;
+        throw new TypeError('connect ECONNREFUSED');
+      }
+      return new Response(null, {
+        status: 204,
+        headers: { 'Set-Cookie': `beluga_session=${validToken}; Max-Age=86400; HttpOnly` },
+      });
+    }),
+  );
+
+  const service = createDesktopConnections(desktopOrigin, () => true, {
+    dataDir,
+    runSshBootstrap: () => {
+      bootstrapCalls += 1;
+      if (bootstrapCalls > 1) {
+        return Promise.reject(new Error('Recovery failed'));
+      }
+      return Promise.resolve({
+        outcome: 'ready',
+        remoteBind: '127.0.0.1',
+        remoteOrigin: 'http://127.0.0.1:8917',
+        sessionToken: validToken,
+        sessionMaxAge: 86400,
+      });
+    },
+    openSshTunnel: () => Promise.resolve(fakeTunnel()),
+  });
+  onTestFinished(() => service.stop());
+
+  const initial = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/ssh/bootstrap`, {
+      method: 'POST',
+      headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'devbox', remotePort: 8917 }),
+    }),
+  );
+  expect(await initial?.text()).toContain('"type":"connected"');
+  const id = readConnections(
+    await (await service.handle(new Request(`${desktopOrigin}${connectionsBase}`)))?.json(),
+  )[0]?.id;
+  expect(id).toBeTruthy();
+
+  // Hold the next health probe and issue overlapping Reconnect + Connect requests.
+  visitCalls = 0;
+  probePending = true;
+  const reconnectPromise = service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${id}/reconnect`, {
+      method: 'POST',
+      headers: { Origin: desktopOrigin },
+    }),
+  );
+  const connectPromise = service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/ssh/bootstrap`, {
+      method: 'POST',
+      headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'devbox', remotePort: 8917 }),
+    }),
+  );
+
+  await vi.waitFor(() => expect(visitCalls).toBe(1));
+  releaseProbe();
+
+  const [reconnectRes, connectRes] = await Promise.all([reconnectPromise, connectPromise]);
+  expect(reconnectRes?.status).toBe(502);
+  const connectText = await connectRes?.text();
+  expect(connectText).toContain('"type":"error"');
+  expect(connectText).not.toContain('"type":"connected"');
+  expect(visitCalls).toBe(1);
+  expect(bootstrapCalls).toBe(2);
 });

@@ -215,14 +215,6 @@ export function createRemoteHosts({
     });
   }
 
-  async function supersedeDuplicates(host: ManagedHost) {
-    for (const other of hosts.values()) {
-      if (other !== host && other.summary.identity === host.summary.identity) {
-        await disconnect(other.id);
-      }
-    }
-  }
-
   async function open(summary: DesktopConnectionSummary, signal: AbortSignal) {
     lifetime.signal.throwIfAborted();
     signal.throwIfAborted();
@@ -231,10 +223,6 @@ export function createRemoteHosts({
     await ensureWorkspace(host, summary);
     signal.throwIfAborted();
     host.lifetime.signal.throwIfAborted();
-    if (!host.runtime) {
-      return;
-    }
-    await supersedeDuplicates(host);
   }
 
   async function reconnect(id: string) {
@@ -270,9 +258,6 @@ export function createRemoteHosts({
         remember(summary);
       }
       await ensureWorkspace(host, summary);
-      if (host.runtime && !host.lifetime.signal.aborted) {
-        await supersedeDuplicates(host);
-      }
     });
   }
 

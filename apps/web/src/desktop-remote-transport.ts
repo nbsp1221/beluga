@@ -5,6 +5,7 @@ import {
   DESKTOP_SSH_BOOTSTRAP_PATH,
   type DesktopConnectionSummary,
   type DesktopShellEvent,
+  type SshInstallScope,
   desktopConnectionStreamEventSchema,
   desktopConnectionSummarySchema,
   desktopShellEventSchema,
@@ -97,13 +98,13 @@ export async function createRemoteRuntime({
 export async function runBootstrapStream({
   host,
   remotePort,
-  allowInstall,
+  installScope,
   signal,
   onStage,
 }: {
   host: string;
   remotePort: number;
-  allowInstall: boolean;
+  installScope: SshInstallScope;
   signal: AbortSignal;
   onStage: (message: string) => void;
 }): Promise<
@@ -113,7 +114,7 @@ export async function runBootstrapStream({
   const bootstrapResponse = await fetch(DESKTOP_SSH_BOOTSTRAP_PATH, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ host, remotePort, allowInstall }),
+    body: JSON.stringify({ host, remotePort, installScope }),
     signal,
   });
   if (!bootstrapResponse.ok) {
@@ -145,6 +146,7 @@ export async function runBootstrapStream({
         return {
           status: 'consent',
           consent: {
+            target: event.target,
             host: event.host,
             remotePort,
             nodeVersion: event.nodeVersion,

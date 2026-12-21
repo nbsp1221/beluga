@@ -141,7 +141,7 @@ test('SSH bootstrap accepts a valid result after malformed progress', async () =
     runBootstrapStream({
       host: 'demo',
       remotePort: 8917,
-      allowInstall: false,
+      installScope: 'none',
       signal: controller.signal,
       onStage: vi.fn(),
     }),
@@ -260,35 +260,38 @@ test('desktop starts silently on historical SSE data and notifies the first new 
   });
 });
 
-test('retrying a failed replacement URL workspace disposes the superseded connection for the same identity', async (context) => {
+test('re-opening an existing URL connection preserves its ready runtime and retries failed workspaces in place', async (context) => {
   const { remote, mount, request, hosts } = setup(context);
-  const urlBase: Omit<DesktopConnectionSummary, 'id'> = {
+  const urlHost: DesktopConnectionSummary = {
+    id: 'url-1',
     identity: 'https://remote.example',
     kind: 'url',
     label: 'https://remote.example',
     address: 'https://remote.example',
     status: 'connected',
   };
-  const previous: DesktopConnectionSummary = { ...urlBase, id: 'url-1' };
-  const replacement: DesktopConnectionSummary = { ...urlBase, id: 'url-2' };
 
-  await remote.open(previous, new AbortController().signal);
-  expect(hosts.get('url-1')?.runtime).toBeDefined();
+  // Initial open mounts one runtime; re-opening the same Host-reused ID preserves it without DELETE.
+  await remote.open(urlHost, new AbortController().signal);
+  const firstRuntime = hosts.get('url-1')?.runtime;
+  expect(firstRuntime).toBeDefined();
 
-  // Replacement fails initial workspace load: previous connection must remain untouched.
-  mount.mockRejectedValueOnce(new Error('Temporary network error'));
-  await remote.open(replacement, new AbortController().signal);
-  expect(hosts.get('url-1')?.runtime).toBeDefined();
-  expect(hosts.get('url-2')?.workspace.state).toBe('failed');
+  await remote.open(urlHost, new AbortController().signal);
+  expect(hosts.get('url-1')?.runtime).toBe(firstRuntime);
   expect(request).not.toHaveBeenCalled();
 
-  // Successful retry on the replacement disposes and deletes the superseded connection.
-  request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  // If initial mount failed, explicit reconnect recovers the same host ID in place.
+  const secondHost: DesktopConnectionSummary = {
+    ...urlHost,
+    id: 'url-2',
+    identity: 'https://other.example',
+    label: 'https://other.example',
+    address: 'https://other.example',
+  };
+  mount.mockRejectedValueOnce(new Error('Temporary network error'));
+  await remote.open(secondHost, new AbortController().signal);
+  expect(hosts.get('url-2')?.workspace.state).toBe('failed');
   await remote.reconnect('url-2');
-  expect(hosts.has('url-1')).toBe(false);
   expect(hosts.get('url-2')?.workspace.state).toBe('ready');
-  expect(request).toHaveBeenCalledWith(
-    '/api/desktop/connections/url-1',
-    expect.objectContaining({ method: 'DELETE' }),
-  );
+  expect(hosts.size).toBe(2);
 });

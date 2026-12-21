@@ -804,3 +804,115 @@ test('explicit notification navigation dismisses open Settings and Command Palet
     expect(screen.queryByPlaceholderText(/search sessions/i)).not.toBeInTheDocument(),
   );
 });
+
+test('notification-driven Settings dismissal preserves unsaved Agent preset instructions', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+
+  const fetchHost: typeof fetch = (input) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+      .pathname;
+    if (path === '/api/conversations') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+          sessions: [
+            {
+              id: 's-1',
+              workspaceId: 'ws-1',
+              title: 'Alpha chat',
+              agentPresetId: 'default',
+              agentPresetName: 'Standard',
+              agentPresetVersion: 1,
+              agentPresetCapabilities: [],
+              runSettings: { model: 'test-model', effort: 'default' },
+              accessMode: 'read-only',
+              createdOrder: 1,
+              updatedAt: '2026-12-20T00:00:00.000Z',
+              pinnedAt: null,
+              archivedAt: null,
+            },
+          ],
+          models: [],
+          defaultModel: null,
+        }),
+      );
+    }
+    if (path === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'default',
+          capabilities: [],
+          presets: [
+            {
+              id: 'default',
+              name: 'Standard',
+              description: 'Default preset',
+              instructions: 'Original instructions.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+        }),
+      );
+    }
+    if (path === '/api/providers') {
+      return Promise.resolve(Response.json({ providers: [] }));
+    }
+    if (path === '/api/conversations/activity') {
+      return Promise.resolve(Response.json({}));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  function NotifyButton({ seq }: { seq: number }) {
+    const navigate = useNavigate();
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          void navigate('/chat/s-1', { replace: true, state: { dismissOverlays: seq } });
+        }}
+      >
+        Notify same chat
+      </button>
+    );
+  }
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/s-1']}>
+          <NotifyButton seq={1} />
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // Open Settings -> Agent presets -> New preset and type unsaved instructions.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'New preset' }));
+  const instructions = await screen.findByLabelText('Instructions');
+  await user.type(instructions, 'Always explain trade-offs first.');
+  expect(instructions).toHaveValue('Always explain trade-offs first.');
+
+  // Same-route notification click dismisses Settings and reveals main.
+  fireEvent.click(screen.getByRole('button', { name: 'Notify same chat', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // Reopening Settings -> Agent presets restores the unsaved preset editor draft intact.
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue(
+    'Always explain trade-offs first.',
+  );
+});

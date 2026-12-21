@@ -100,6 +100,7 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
   const request = desktopFixture(context);
   const login = await request('', 'POST', { address: http, code: 'fixture' });
   expect(login.status).toBe(201);
+  const firstId = await readConnectionId(login);
 
   const cookies = login.headers.getSetCookie();
   expect(cookies[0]).toContain('HttpOnly');
@@ -112,6 +113,7 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
     cookies[0].split(';')[0],
   );
   expect(reconnect.status).toBe(201);
+  expect(await readConnectionId(reconnect)).toBe(firstId);
   const newLogin = await request(
     '',
     'POST',
@@ -119,6 +121,9 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
     cookies[0].split(';')[0],
   );
   expect(newLogin.status).toBe(201);
+  expect(await readConnectionId(newLogin)).toBe(firstId);
+  const listed: unknown = await (await request('')).json();
+  expect(listed).toMatchObject({ connections: [{ id: firstId, identity: http }] });
   const crossOrigin = await request(
     '',
     'POST',
@@ -264,11 +269,12 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
         configPath: '/home/test/.ssh/config',
         hosts: [{ alias: 'devbox-main', hostname: '192.0.2.10', user: 'alice' }],
       }),
-    runSshBootstrap: ({ allowInstall, onStage }) => {
+    runSshBootstrap: ({ installScope, onStage }) => {
       onStage?.('probing', 'Checking remote…');
-      if (!installed && !allowInstall) {
+      if (!installed && installScope !== 'cli') {
         return Promise.resolve({
           outcome: 'consent_required',
+          target: 'cli',
           nodeVersion: '24.2.0',
           installDir: '/home/alice/.local/share/beluga/cli',
           packageSpec: '@retn0/beluga@preview',
@@ -341,7 +347,7 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
   const firstBoot = await req('/ssh/bootstrap', 'POST', {
     host: 'devbox-main',
     remotePort: 8917,
-    allowInstall: false,
+    installScope: 'none',
   });
   const firstEvents = parseNdjsonEvents(await firstBoot.text());
   expect(firstEvents.map((event) => event.type)).toEqual(['stage', 'consent']);
@@ -350,7 +356,7 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
   const secondBoot = await req('/ssh/bootstrap', 'POST', {
     host: 'devbox-main',
     remotePort: 8917,
-    allowInstall: true,
+    installScope: 'cli',
   });
   const secondEvents = parseNdjsonEvents(await secondBoot.text());
   const summary = secondEvents.find((event) => event.type === 'connected')?.connection;
