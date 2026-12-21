@@ -71,6 +71,7 @@ for (const entry of await readdir(runtime, { withFileTypes: true })) {
 await rm(runtime, { recursive: true });
 await mkdir(runtime);
 await cp(join(root, 'LICENSE'), join(runtime, 'LICENSE'));
+await cp(join(desktop, 'icons', 'icon.png'), join(runtime, 'icon.png'));
 await cp(join(root, 'THIRD_PARTY_NOTICES.md'), join(runtime, 'THIRD_PARTY_NOTICES.md'));
 await cp(
   join(root, 'packages/client/node_modules/@flue/sdk/LICENSE'),

@@ -43,6 +43,15 @@ function isApplePlatform() {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 }
 
+function overlayDismissSeq(state: unknown) {
+  return state &&
+    typeof state === 'object' &&
+    'dismissOverlays' in state &&
+    typeof state.dismissOverlays === 'number'
+    ? state.dismissOverlays
+    : undefined;
+}
+
 function hasOpenOverlay() {
   if (typeof document === 'undefined') {
     return false;
@@ -71,6 +80,14 @@ export function CommandPalette({
   const { toggleSidebar, openSettings, closeDrawer } = useLayout();
   const navigate = useNavigate();
   const location = useLocation();
+  const dismissSeq = overlayDismissSeq(location.state);
+  const [handledDismissSeq, setHandledDismissSeq] = useState<number | undefined>(dismissSeq);
+  if (dismissSeq !== undefined && dismissSeq !== handledDismissSeq) {
+    setHandledDismissSeq(dismissSeq);
+    if (open) {
+      setOpen(false);
+    }
+  }
   const lastEscRef = useRef<{ at: number; sessionId: string; submissionId: string } | null>(null);
   const isMac = useMemo(() => isApplePlatform(), []);
 

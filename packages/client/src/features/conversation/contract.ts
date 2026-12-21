@@ -138,7 +138,9 @@ export interface ConversationClient {
   readonly mode: 'demo' | 'connected';
   readonly initialSessionId?: string;
   readonly activity?: ReadStore<ConversationActivity> & {
+    hasSnapshot(this: void): boolean;
     observe(this: void): () => void;
+    reconnect?(this: void): void;
     acknowledge(this: void, sessionId: string, submissionId: string): Promise<void>;
   };
   getSnapshot(this: void): ConversationSnapshot;

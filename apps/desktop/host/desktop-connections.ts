@@ -7,20 +7,23 @@ import {
   type DesktopConnectionStreamEvent,
   type DesktopConnectionSummary,
   MESSAGE_REQUEST_MAX_BYTES,
+  type SshInstallScope,
   productRoutes,
+  sshInstallScopeSchema,
 } from '@workspace/protocol/host';
 import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
+import { type SavedConnectionsStore, createSavedConnectionsStore } from './saved-connections.js';
 import { runSshBootstrap } from './ssh-bootstrap.js';
 import { discoverSshHosts, validateSshTarget } from './ssh-config.js';
 import { SshError, type SshTunnel, isSshAvailable, openSshTunnel } from './ssh-tunnel.js';
 
 const remoteCookie = 'beluga_session';
 const lastAddress = 'beluga_remote_address';
-const bootstrapTtlMs = 60_000;
+
 const cookieOptions = {
   path: DESKTOP_CONNECTIONS_PATH,
   httpOnly: true,
@@ -47,6 +50,22 @@ const apiRoutes = Object.values(productRoutes).map(({ method, path }) => ({
   pattern: productRoutePattern(path),
 }));
 
+type SshOptions = {
+  signal: AbortSignal;
+  installScope?: SshInstallScope;
+  onStage?: Parameters<typeof runSshBootstrap>[0]['onStage'];
+};
+
+type ReconnectOutcome =
+  | { ok: true; summary: DesktopConnectionSummary }
+  | {
+      ok: false;
+      status: 400 | 401 | 404 | 422 | 429 | 500 | 502 | 504;
+      error: string;
+      details?: string;
+      consent?: Extract<DesktopConnectionStreamEvent, { type: 'consent' }>;
+    };
+
 interface Connection {
   id: string;
   kind: 'url' | 'ssh';
@@ -57,28 +76,19 @@ interface Connection {
   transportOrigin: string;
   remoteOrigin: string;
   token: string;
-  status: 'connected' | 'disconnected';
+  status: 'connecting' | 'connected' | 'disconnected';
+  retained: boolean;
   disconnectReason?: string;
   remoteVersion?: string;
   lingerEnabled?: boolean;
   lifecycle: AbortController;
   tunnel?: SshTunnel;
   unsubscribeTunnel?: () => void;
-}
-
-interface PendingBootstrap {
-  host: string;
-  remotePort: number;
-  remoteBind: string;
-  remoteOrigin: string;
-  sessionToken: string;
-  sessionMaxAge: number;
-  remoteVersion?: string;
-  lingerEnabled?: boolean;
-  expiresAt: number;
+  attempt?: ReturnType<typeof startSshAttempt>;
 }
 
 export interface DesktopConnectionsDeps {
+  dataDir?: string;
   discoverSshHosts?: typeof discoverSshHosts;
   isSshAvailable?: typeof isSshAvailable;
   runSshBootstrap?: typeof runSshBootstrap;
@@ -88,15 +98,20 @@ export interface DesktopConnectionsDeps {
 interface ConnectionsState {
   localOrigin: string;
   active: Map<string, Connection>;
-  pendingBootstraps: Map<string, PendingBootstrap>;
+
   lifetime: AbortController;
+  savedStore: SavedConnectionsStore;
   bootstrapSsh: typeof runSshBootstrap;
   openTunnel: typeof openSshTunnel;
 }
 
 function summarize(connection: Connection): DesktopConnectionSummary {
   const status =
-    connection.tunnel && !connection.tunnel.isOpen() ? 'disconnected' : connection.status;
+    connection.status === 'connecting'
+      ? 'connecting'
+      : connection.tunnel && !connection.tunnel.isOpen()
+        ? 'disconnected'
+        : connection.status;
   return {
     id: connection.id,
     kind: connection.kind,
@@ -132,13 +147,36 @@ function remoteCookieName(identity: string) {
   return 'beluga_remote_' + createHash('sha256').update(identity).digest('hex');
 }
 
-function pruneBootstraps(pendingBootstraps: Map<string, PendingBootstrap>) {
-  const now = Date.now();
-  for (const [key, value] of pendingBootstraps) {
-    if (value.expiresAt <= now) {
-      pendingBootstraps.delete(key);
+function sshConnection(
+  state: ConnectionsState,
+  host: string,
+  remotePort: number,
+  retained = false,
+) {
+  const identity = sshIdentity(host, remotePort);
+  const existing = [...state.active.values()].find((item) => item.identity === identity);
+  if (existing) {
+    if (retained) {
+      existing.retained = true;
     }
+    return existing;
   }
+  const connection: Connection = {
+    id: randomUUID(),
+    kind: 'ssh',
+    label: host,
+    address: identity,
+    identity,
+    remotePort,
+    transportOrigin: '',
+    remoteOrigin: '',
+    token: '',
+    status: 'connecting',
+    retained,
+    lifecycle: new AbortController(),
+  };
+  state.active.set(connection.id, connection);
+  return connection;
 }
 
 export function createDesktopConnections(
@@ -151,11 +189,18 @@ export function createDesktopConnections(
   const state: ConnectionsState = {
     localOrigin,
     active: new Map<string, Connection>(),
-    pendingBootstraps: new Map<string, PendingBootstrap>(),
+
     lifetime: new AbortController(),
+    savedStore: createSavedConnectionsStore(deps.dataDir),
     bootstrapSsh: deps.runSshBootstrap ?? runSshBootstrap,
     openTunnel: deps.openSshTunnel ?? openSshTunnel,
   };
+
+  // Seed saved SSH connections as connecting and restore them asynchronously without blocking startup.
+  for (const saved of state.savedStore.load()) {
+    const connection = sshConnection(state, saved.host, saved.remotePort, true);
+    void reconnectSshConnection(connection, state, { signal: AbortSignal.timeout(15_000) });
+  }
 
   const app = new Hono().basePath(DESKTOP_CONNECTIONS_PATH);
   app.use('*', async (c, next) => {
@@ -184,14 +229,26 @@ export function createDesktopConnections(
   );
 
   app.post('/ssh/bootstrap', bodyLimit({ maxSize: 4096 }), (c) => handleSshBootstrap(c, state));
-  app.post('/', bodyLimit({ maxSize: 4096 }), (c) => handleConnect(c, state));
+  app.post('/', bodyLimit({ maxSize: 4096 }), (c) => handleUrlConnect(c, state));
   app.post('/:id/reconnect', bodyLimit({ maxSize: 4096 }), (c) => handleReconnect(c, state));
 
   app.delete('/:id', async (c) => {
     const id = c.req.param('id');
     const connection = state.active.get(id);
-    state.active.delete(id);
     if (connection) {
+      if (connection.kind === 'ssh' && connection.remotePort !== undefined) {
+        try {
+          state.savedStore.remove(connection.label, connection.remotePort);
+        } catch {
+          return c.json(
+            {
+              error: 'Could not forget the saved SSH host. Check storage and try Disconnect again.',
+            },
+            500,
+          );
+        }
+      }
+      state.active.delete(id);
       connection.lifecycle.abort();
       connection.unsubscribeTunnel?.();
       await connection.tunnel?.close();
@@ -236,7 +293,6 @@ export function createDesktopConnections(
         void connection.tunnel?.close();
       }
       state.active.clear();
-      state.pendingBootstraps.clear();
     },
   };
 }
@@ -245,7 +301,7 @@ const sshBootstrapBodySchema = z
   .object({
     host: z.unknown().optional(),
     remotePort: z.unknown().optional(),
-    allowInstall: z.boolean().optional(),
+    installScope: sshInstallScopeSchema.optional(),
   })
   .catch({});
 
@@ -253,7 +309,7 @@ async function handleSshBootstrap(c: Context, state: ConnectionsState) {
   const {
     host: rawHost,
     remotePort: rawPort,
-    allowInstall,
+    installScope,
   } = sshBootstrapBodySchema.parse(await c.req.json().catch(() => null));
   const host = typeof rawHost === 'string' ? validateSshTarget(rawHost) : undefined;
   const remotePort = parseRemotePort(rawPort);
@@ -264,199 +320,40 @@ async function handleSshBootstrap(c: Context, state: ConnectionsState) {
     return c.json({ error: 'Use a remote port between 1 and 65535.' }, 400);
   }
 
-  pruneBootstraps(state.pendingBootstraps);
-  const signal = AbortSignal.any([state.lifetime.signal, c.req.raw.signal]);
-  c.header('Cache-Control', 'no-store');
-  c.header('X-Content-Type-Options', 'nosniff');
-
   return streamSSE(c, async (stream) => {
-    const emit = async (event: DesktopConnectionStreamEvent) => {
-      try {
-        await stream.writeSSE({ data: JSON.stringify(event) });
-      } catch {
-        // Stream already closed.
-      }
-    };
+    const emit = (event: DesktopConnectionStreamEvent) =>
+      stream.writeSSE({ data: JSON.stringify(event) });
 
-    try {
-      const result = await state.bootstrapSsh({
-        host,
-        remotePort,
-        allowInstall: allowInstall === true,
-        signal,
-        onStage: (stage, message) => {
-          void emit({ type: 'stage', stage, message });
+    const connection = sshConnection(state, host, remotePort);
+    const closed = new AbortController();
+    stream.onAbort(() => closed.abort());
+    const outcome = await reconnectSshConnection(connection, state, {
+      installScope,
+      signal: AbortSignal.any([c.req.raw.signal, closed.signal, AbortSignal.timeout(140_000)]),
+      onStage: (stage, message) => {
+        void emit({ type: 'stage', stage, message });
+      },
+    });
+    if (outcome.ok) {
+      await emit({ type: 'connected', connection: outcome.summary });
+    } else {
+      await emit(
+        outcome.consent ?? {
+          type: 'error',
+          status: outcome.status,
+          message: outcome.error,
+          details: outcome.details,
         },
-      });
-      if (result.outcome === 'node_missing') {
-        const detected = result.nodeVersion
-          ? `Found Node.js ${result.nodeVersion} on "${host}", but Beluga requires Node.js 24 or newer.`
-          : `Node.js 24 or newer was not found on "${host}".`;
-        await emit({
-          type: 'error',
-          status: 422,
-          message: `${detected} Install Node.js 24 LTS on the remote host (e.g. via nvm, mise, fnm, or nodejs.org) and try again.`,
-        });
-      } else if (result.outcome === 'consent_required') {
-        await emit({
-          type: 'consent',
-          host,
-          nodeVersion: result.nodeVersion,
-          installDir: result.installDir,
-          packageSpec: result.packageSpec,
-          message: `"${host}" has Node.js ${result.nodeVersion}, but Beluga is not installed yet. Install ${result.packageSpec} into ${result.installDir} and start the Host?`,
-        });
-      } else {
-        const bootstrapId = randomUUID();
-        state.pendingBootstraps.set(bootstrapId, {
-          host,
-          remotePort,
-          remoteBind: result.remoteBind,
-          remoteOrigin: result.remoteOrigin,
-          sessionToken: result.sessionToken,
-          sessionMaxAge: result.sessionMaxAge,
-          remoteVersion: result.remoteVersion,
-          lingerEnabled: result.lingerEnabled,
-          expiresAt: Date.now() + bootstrapTtlMs,
-        });
-        await emit({
-          type: 'ready',
-          bootstrapId,
-          ...(result.remoteVersion ? { remoteVersion: result.remoteVersion } : {}),
-          ...(result.lingerEnabled !== undefined ? { lingerEnabled: result.lingerEnabled } : {}),
-        });
-      }
-    } catch (error) {
-      if (error instanceof SshError) {
-        await emit({
-          type: 'error',
-          status: error.status,
-          message: error.message,
-          ...(error.details ? { details: error.details } : {}),
-        });
-      } else {
-        await emit({
-          type: 'error',
-          status: 502,
-          message: `Could not prepare Beluga on "${host}".`,
-        });
-      }
+      );
     }
   });
 }
 
-async function handleConnect(c: Context, state: ConnectionsState) {
-  const input: unknown = await c.req.json().catch(() => null);
-  const body = (input ?? {}) as {
-    kind?: unknown;
-    address?: unknown;
-    host?: unknown;
-    remotePort?: unknown;
-    code?: unknown;
-    bootstrapId?: unknown;
-  };
-  return body.kind === 'ssh' ? handleSshConnect(c, state, body) : handleUrlConnect(c, state, body);
-}
-
-async function handleSshConnect(
-  c: Context,
-  state: ConnectionsState,
-  body: { host?: unknown; remotePort?: unknown; bootstrapId?: unknown },
-) {
-  const host = typeof body.host === 'string' ? validateSshTarget(body.host) : undefined;
-  const remotePort = parseRemotePort(body.remotePort);
-  const bootstrapId = typeof body.bootstrapId === 'string' ? body.bootstrapId : undefined;
-  if (!host) {
-    return c.json({ error: 'Enter a valid SSH host alias or user@hostname.' }, 400);
-  }
-  if (!remotePort) {
-    return c.json({ error: 'Use a remote port between 1 and 65535.' }, 400);
-  }
-
-  pruneBootstraps(state.pendingBootstraps);
-  const bootstrap = bootstrapId ? state.pendingBootstraps.get(bootstrapId) : undefined;
-  if (
-    !bootstrapId ||
-    !bootstrap ||
-    bootstrap.host !== host ||
-    bootstrap.remotePort !== remotePort
-  ) {
-    return c.json({ error: `SSH session setup for "${host}" expired. Try connecting again.` }, 400);
-  }
-  state.pendingBootstraps.delete(bootstrapId);
-
-  const identity = sshIdentity(host, remotePort);
-  const signal = AbortSignal.any([
-    state.lifetime.signal,
-    c.req.raw.signal,
-    AbortSignal.timeout(20_000),
-  ]);
-
-  let tunnel: SshTunnel | undefined;
-  try {
-    tunnel = await state.openTunnel({
-      host,
-      remotePort,
-      remoteBind: bootstrap.remoteBind,
-      signal,
-    });
-    const authResult = await verifySshSession(
-      tunnel.transportOrigin,
-      bootstrap.remoteOrigin,
-      bootstrap.sessionToken,
-      signal,
-    );
-    if (!authResult.ok) {
-      await tunnel.close();
-      return c.json({ error: authResult.error }, authResult.status);
-    }
-    signal.throwIfAborted();
-
-    const id = randomUUID();
-    const connection: Connection = {
-      id,
-      kind: 'ssh',
-      label: host,
-      address: identity,
-      identity,
-      remotePort,
-      transportOrigin: tunnel.transportOrigin,
-      remoteOrigin: bootstrap.remoteOrigin,
-      token: authResult.session.token,
-      status: 'connected',
-      remoteVersion: bootstrap.remoteVersion,
-      lingerEnabled: bootstrap.lingerEnabled,
-      lifecycle: new AbortController(),
-      tunnel,
-    };
-    connection.unsubscribeTunnel = tunnel.onClose((reason) => {
-      connection.status = 'disconnected';
-      connection.disconnectReason = reason;
-    });
-    state.active.set(id, connection);
-    return c.json(summarize(connection), 201);
-  } catch (error) {
-    await tunnel?.close();
-    if (error instanceof SshError) {
-      return c.json(
-        { error: error.message, ...(error.details ? { details: error.details } : {}) },
-        error.status,
-      );
-    }
-    return c.json(
-      {
-        error: `SSH connected to "${host}", but no Beluga Host responded on remote port ${remotePort}.`,
-      },
-      502,
-    );
-  }
-}
-
-async function handleUrlConnect(
-  c: Context,
-  state: ConnectionsState,
-  body: { address?: unknown; code?: unknown },
-) {
+async function handleUrlConnect(c: Context, state: ConnectionsState) {
+  const body = z
+    .object({ address: z.string(), code: z.string() })
+    .catch({ address: '', code: '' })
+    .parse(await c.req.json().catch(() => null));
   const origin = typeof body.address === 'string' ? serverOrigin(body.address) : undefined;
   if (!origin || typeof body.code !== 'string') {
     return c.json({ error: 'Enter an HTTP or HTTPS server address without a path.' }, 400);
@@ -489,20 +386,32 @@ async function handleUrlConnect(
       return c.json({ error: authResult.error }, authResult.status);
     }
     signal.throwIfAborted();
-    const id = randomUUID();
-    const connection: Connection = {
-      id,
-      kind: 'url',
-      label: origin,
-      address: origin,
-      identity: origin,
-      transportOrigin: origin,
-      remoteOrigin: origin,
-      token: authResult.session.token,
-      status: 'connected',
-      lifecycle: new AbortController(),
-    };
-    state.active.set(id, connection);
+    const existing = [...state.active.values()].find(
+      (item) => item.kind === 'url' && item.identity === origin,
+    );
+    let connection: Connection;
+    if (existing) {
+      existing.token = authResult.session.token;
+      existing.status = 'connected';
+      existing.disconnectReason = undefined;
+      connection = existing;
+    } else {
+      const id = randomUUID();
+      connection = {
+        id,
+        kind: 'url',
+        label: origin,
+        address: origin,
+        identity: origin,
+        transportOrigin: origin,
+        remoteOrigin: origin,
+        token: authResult.session.token,
+        status: 'connected',
+        retained: true,
+        lifecycle: new AbortController(),
+      };
+      state.active.set(id, connection);
+    }
     setCookie(c, cookieName, authResult.session.token, {
       ...cookieOptions,
       maxAge: authResult.session.maxAge,
@@ -514,40 +423,199 @@ async function handleUrlConnect(
   }
 }
 
-async function handleReconnect(c: Context, state: ConnectionsState) {
-  const id = c.req.param('id');
-  const connection = id ? state.active.get(id) : undefined;
-  if (!connection) {
-    return c.json({ error: 'Connection is no longer available.' }, 404);
+function interrupted(host: string, signal: AbortSignal): ReconnectOutcome {
+  return signal.reason instanceof Error && signal.reason.name === 'TimeoutError'
+    ? { ok: false, status: 504, error: `SSH connection to "${host}" timed out.` }
+    : { ok: false, status: 502, error: `SSH connection to "${host}" was cancelled.` };
+}
+
+async function reconnectSshConnection(
+  connection: Connection,
+  state: ConnectionsState,
+  options: SshOptions,
+): Promise<ReconnectOutcome> {
+  const remotePort = connection.remotePort;
+  if (connection.kind !== 'ssh' || !remotePort) {
+    return { ok: false, status: 400, error: 'Only SSH connections can be reconnected here.' };
   }
-  if (connection.kind !== 'ssh' || !connection.remotePort) {
-    return c.json({ error: 'Only SSH connections can be reconnected here.' }, 400);
+  const installScope = options.installScope ?? 'none';
+  const current = connection.attempt;
+  // A different permission cannot join or keep an installation alive. Serialize it
+  // behind the existing work and reuse a successful connection.
+  if (current && (current.installScope !== installScope || current.signal.aborted)) {
+    const outcome = await current.wait(options, false);
+    if (outcome.ok || options.signal.aborted || connection.lifecycle.signal.aborted) {
+      return outcome;
+    }
+    return reconnectSshConnection(
+      sshConnection(state, connection.label, remotePort),
+      state,
+      options,
+    );
+  }
+  connection.attempt ??= startSshAttempt(connection, state, remotePort, installScope);
+  return connection.attempt.wait(options, true);
+}
+
+type StageListener = NonNullable<SshOptions['onStage']>;
+
+function startSshAttempt(
+  connection: Connection,
+  state: ConnectionsState,
+  remotePort: number,
+  installScope: SshInstallScope,
+) {
+  const wasConnected = summarize(connection).status === 'connected';
+  if (!wasConnected) {
+    connection.status = 'connecting';
+    connection.disconnectReason = undefined;
+  }
+  const controller = new AbortController();
+  const signal = AbortSignal.any([connection.lifecycle.signal, controller.signal]);
+  const callers = new Set<SshOptions>();
+  let lastStage: Parameters<StageListener> | undefined;
+
+  const publish: StageListener = (...stage) => {
+    lastStage = stage;
+    for (const caller of callers) {
+      caller.onStage?.(...stage);
+    }
+  };
+
+  const result = runSshAttempt(
+    connection,
+    state,
+    remotePort,
+    installScope,
+    wasConnected,
+    signal,
+    publish,
+  ).then((outcome) => {
+    connection.attempt = undefined;
+    if (connection.lifecycle.signal.aborted) {
+      return { ok: false, status: 404, error: 'Connection is no longer available.' } as const;
+    }
+    if (!outcome.ok && !(wasConnected && connection.status === 'connected')) {
+      connection.status = 'disconnected';
+      connection.disconnectReason = outcome.error;
+      if (!connection.retained) {
+        state.active.delete(connection.id);
+      }
+    }
+    return outcome;
+  });
+
+  // Request deadlines belong to their subscribers. Only the last departure
+  // cancels the underlying SSH process. Disconnect always aborts the lifetime.
+  function wait(caller: SshOptions, join: boolean): Promise<ReconnectOutcome> {
+    if (join) {
+      callers.add(caller);
+      if (lastStage) {
+        caller.onStage?.(...lastStage);
+      }
+    }
+    return new Promise((resolve) => {
+      const cancel = () => {
+        if (callers.delete(caller) && callers.size === 0) {
+          controller.abort(caller.signal.reason);
+        } else {
+          resolve(interrupted(connection.label, caller.signal));
+        }
+      };
+
+      if (caller.signal.aborted) {
+        cancel();
+      } else {
+        caller.signal.addEventListener('abort', cancel, { once: true });
+      }
+      void result.then((outcome) => {
+        caller.signal.removeEventListener('abort', cancel);
+        resolve(outcome);
+      });
+    });
   }
 
-  const signal = AbortSignal.any([
-    state.lifetime.signal,
-    connection.lifecycle.signal,
-    c.req.raw.signal,
-    AbortSignal.timeout(30_000),
-  ]);
+  return { installScope, signal, wait };
+}
 
+async function runSshAttempt(
+  connection: Connection,
+  state: ConnectionsState,
+  remotePort: number,
+  installScope: SshInstallScope,
+  wasConnected: boolean,
+  signal: AbortSignal,
+  onStage: StageListener,
+): Promise<ReconnectOutcome> {
   let tunnel: SshTunnel | undefined;
   try {
+    if (wasConnected) {
+      const checkedToken = connection.token;
+      const probeDeadline = AbortSignal.timeout(3_000);
+      let verified: AuthOutcome | undefined;
+      try {
+        verified = await verifySshSession(
+          connection.transportOrigin,
+          connection.remoteOrigin,
+          checkedToken,
+          AbortSignal.any([signal, probeDeadline]),
+        );
+      } catch {
+        verified = undefined;
+      }
+      if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
+        return { ok: false, status: 404, error: 'Connection is no longer available.' };
+      }
+      if (signal.aborted) {
+        return interrupted(connection.label, signal);
+      }
+      if (verified?.ok && summarize(connection).status === 'connected') {
+        if (connection.token === checkedToken) {
+          connection.token = verified.session.token;
+        }
+        return { ok: true, summary: summarize(connection) };
+      }
+      connection.status = 'connecting';
+      connection.disconnectReason = undefined;
+    }
+
     const bootstrap = await state.bootstrapSsh({
       host: connection.label,
-      remotePort: connection.remotePort,
-      allowInstall: false,
+      remotePort,
+      installScope,
+      onStage,
       signal,
     });
     if (bootstrap.outcome !== 'ready') {
-      return c.json(
-        { error: `Beluga Host on "${connection.label}" is not ready to reconnect.` },
-        502,
-      );
+      if (bootstrap.outcome === 'node_missing') {
+        throw new SshError(
+          `Install Node.js 24 or newer on "${connection.label}" before connecting.`,
+          422,
+        );
+      }
+      const message =
+        bootstrap.target === 'service'
+          ? `Install the remote beluga.service systemd unit on "${connection.label}" and start the Host?`
+          : `Install ${bootstrap.packageSpec} into ${bootstrap.installDir} on "${connection.label}" and start the Host?`;
+      return {
+        ok: false,
+        status: 422,
+        error: message,
+        consent: {
+          type: 'consent',
+          target: bootstrap.target,
+          host: connection.label,
+          nodeVersion: bootstrap.nodeVersion,
+          packageSpec: bootstrap.packageSpec,
+          installDir: bootstrap.installDir,
+          message,
+        },
+      };
     }
+    onStage('tunneling', `Opening secure tunnel to ${connection.label}…`);
     tunnel = await state.openTunnel({
       host: connection.label,
-      remotePort: connection.remotePort,
+      remotePort,
       remoteBind: bootstrap.remoteBind,
       signal,
     });
@@ -559,14 +627,14 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
     );
     if (!authResult.ok) {
       await tunnel.close();
-      return c.json({ error: authResult.error }, authResult.status);
+      return { ok: false, status: authResult.status, error: authResult.error };
     }
     signal.throwIfAborted();
-    if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
-      await tunnel.close();
-      return c.json({ error: 'Connection is no longer available.' }, 404);
+    try {
+      state.savedStore.upsert(connection.label, remotePort);
+    } catch {
+      throw new SshError('Could not save the SSH connection. Check storage and try again.', 502);
     }
-
     const oldTunnel = connection.tunnel;
     connection.unsubscribeTunnel?.();
     connection.tunnel = tunnel;
@@ -576,6 +644,7 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
     connection.remoteVersion = bootstrap.remoteVersion ?? connection.remoteVersion;
     connection.lingerEnabled = bootstrap.lingerEnabled ?? connection.lingerEnabled;
     connection.status = 'connected';
+    connection.retained = true;
     connection.disconnectReason = undefined;
     connection.unsubscribeTunnel = tunnel.onClose((reason) => {
       if (connection.tunnel === tunnel) {
@@ -583,21 +652,40 @@ async function handleReconnect(c: Context, state: ConnectionsState) {
         connection.disconnectReason = reason;
       }
     });
+
     await oldTunnel?.close();
-    return c.json(summarize(connection), 200);
+    return { ok: true, summary: summarize(connection) };
   } catch (error) {
     await tunnel?.close();
     if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
-      return c.json({ error: 'Connection is no longer available.' }, 404);
+      return { ok: false, status: 404, error: 'Connection is no longer available.' };
+    }
+    if (signal.aborted) {
+      return interrupted(connection.label, signal);
     }
     if (error instanceof SshError) {
-      return c.json(
-        { error: error.message, ...(error.details ? { details: error.details } : {}) },
-        error.status,
-      );
+      return { ok: false, status: error.status, error: error.message, details: error.details };
     }
-    return c.json({ error: `Could not reconnect to "${connection.label}".` }, 502);
+    return { ok: false, status: 502, error: `Could not reconnect to "${connection.label}".` };
   }
+}
+
+async function handleReconnect(c: Context, state: ConnectionsState) {
+  const id = c.req.param('id');
+  const connection = id ? state.active.get(id) : undefined;
+  if (!connection) {
+    return c.json({ error: 'Connection is no longer available.' }, 404);
+  }
+  const outcome = await reconnectSshConnection(connection, state, {
+    signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(30_000)]),
+  });
+  if (outcome.ok) {
+    return c.json(outcome.summary, 200);
+  }
+  return c.json(
+    { error: outcome.error, ...(outcome.details ? { details: outcome.details } : {}) },
+    outcome.status,
+  );
 }
 
 async function handleProxyRequest(c: Context, state: ConnectionsState) {
@@ -614,10 +702,18 @@ async function handleProxyRequest(c: Context, state: ConnectionsState) {
   ) {
     return c.json({ error: 'Unknown Beluga API route.' }, 404);
   }
-  if (connection.status === 'disconnected' || (connection.tunnel && !connection.tunnel.isOpen())) {
+  if (
+    connection.status !== 'connected' ||
+    !connection.transportOrigin ||
+    !connection.token ||
+    (connection.tunnel && !connection.tunnel.isOpen())
+  ) {
     return c.json(
       {
-        error: `SSH tunnel to "${connection.label}" disconnected. Reconnect to resume.`,
+        error:
+          connection.status === 'connecting'
+            ? `Connecting to "${connection.label}". Try again in a moment.`
+            : `SSH tunnel to "${connection.label}" disconnected. Reconnect to resume.`,
       },
       503,
     );

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  conversationActivitySchema,
   conversationCatalogSchema,
   sessionSummarySchema,
   workspaceSchema,
@@ -354,4 +355,55 @@ test('rejects session creation when the workspace is removed during async folder
   );
   expect(listed.workspaces).toEqual([]);
   expect(listed.sessions).toEqual([]);
+});
+
+test('archiving and restoring a previously failed session clears its stale failure activity', async (context) => {
+  const { prepareWorkspace, createPreset, create, fetch, sdk } = await setupHarness(
+    context,
+    [fileReadCapability],
+    () => Promise.reject(new Error('Simulated failure')),
+  );
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read']);
+  const session = await create(workspace.id, preset.id);
+
+  const client = sdk(session.id);
+  const receipt = await client.send({
+    message: { kind: 'user', body: JSON.stringify({ path: 'README.md' }) },
+    idempotencyKey: crypto.randomUUID(),
+    signal: context.signal,
+  });
+  await client.wait(receipt, { signal: context.signal }).catch(() => undefined);
+
+  const readActivity = async () => {
+    const res = await fetch(`${origin}/api/conversations/activity`, {
+      headers: { Accept: 'application/json' },
+    });
+    expect(res.status).toBe(200);
+    return conversationActivitySchema.parse(await res.json());
+  };
+
+  expect((await readActivity())[session.id]?.lastFailure).toBeTruthy();
+
+  expect(
+    (
+      await fetch(`${origin}/api/conversations/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      })
+    ).status,
+  ).toBe(200);
+  expect((await readActivity())[session.id]).toBeUndefined();
+
+  expect(
+    (
+      await fetch(`${origin}/api/conversations/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      })
+    ).status,
+  ).toBe(200);
+  expect((await readActivity())[session.id]?.lastFailure).toBeUndefined();
 });

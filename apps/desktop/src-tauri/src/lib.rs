@@ -1,7 +1,9 @@
 mod host;
+mod notifications;
 mod process;
 
 use host::{LocalHost, Ready, StartupFailure};
+use notifications::{NotificationTarget, NotificationTargets, register_windows_aumid};
 use std::{
     io,
     sync::{
@@ -19,6 +21,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{Color, Cookie, NewWindowResponse},
 };
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
@@ -36,12 +39,14 @@ fn window_state_flags() -> StateFlags {
 struct Desktop {
     host: Mutex<Option<LocalHost>>,
     allowed_origin: Arc<Mutex<Option<Url>>>,
+    notification_targets: Mutex<NotificationTargets>,
     exiting: AtomicBool,
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -51,6 +56,27 @@ pub fn run() {
         )
         .manage(Desktop::default())
         .setup(|app| {
+            let icon_path = app.path().resolve("icon.png", BaseDirectory::Resource).ok();
+            register_windows_aumid(icon_path.as_deref());
+
+            let action_app = app.handle().clone();
+            let _ = app.notification().on_action(move |event| {
+                show(&action_app);
+                let state = action_app.state::<Desktop>();
+                let target = event.notification().and_then(|notification| {
+                    state
+                        .notification_targets
+                        .lock()
+                        .unwrap()
+                        .take(notification.id())
+                });
+                if let Some(target) = target
+                    && let Some(host) = state.host.lock().unwrap().as_mut()
+                {
+                    let _ = host.send_open(&target.host_id, &target.session_id);
+                }
+            });
+
             let open = MenuItem::with_id(app, "open", "Open Beluga", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &exit])?;
@@ -143,7 +169,27 @@ fn start(app: &AppHandle, window_ready: &mpsc::Receiver<()>) -> Result<(), Start
         .app_local_data_dir()
         .map_err(|_| StartupFailure::Resources)?
         .join("host");
-    let host = LocalHost::start(&node, &entry, &data, &web)?;
+    let notify_app = app.clone();
+    let host = LocalHost::start(&node, &entry, &data, &web, move |notif| {
+        let state = notify_app.state::<Desktop>();
+        if state.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        state.notification_targets.lock().unwrap().insert(
+            notif.id,
+            NotificationTarget {
+                host_id: notif.host_id,
+                session_id: notif.session_id,
+            },
+        );
+        let _ = notify_app
+            .notification()
+            .builder()
+            .id(notif.id)
+            .title(&notif.title)
+            .body(&notif.body)
+            .show();
+    })?;
     let waiter = host.waiter().map_err(|_| StartupFailure::Process)?;
     let ready = host.ready.clone();
     let state = app.state::<Desktop>();

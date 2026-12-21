@@ -243,15 +243,26 @@ test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminato
   expect(bootstrapArgs.slice(-4)).toEqual(['--', 'devbox-main', 'sh', '-s']);
   expect(bootstrapArgs.join(' ')).not.toContain('StrictHostKeyChecking=no');
 
-  const script = buildRemoteBootstrapScript({ remotePort: 8917, allowInstall: false });
+  const script = buildRemoteBootstrapScript({ remotePort: 8917, installScope: 'none' });
   expect(script).toContain('umask 077');
   expect(script).toContain('mkdir -m 700 -p "$BELUGA_DATA_DIR"');
   expect(script).toContain('BELUGA_PORT=8917');
-  expect(script).toContain('BELUGA_ALLOW_INSTALL=0');
+  expect(script).toContain('BELUGA_ALLOW_INSTALL=none');
   expect(script).toContain('"$BELUGA_BIN" auth ssh-session');
   expect(script).toContain('systemctl --user start beluga.service');
+  expect(script).toContain('"target\\":\\"cli\\"');
+  expect(script).toContain('"target\\":\\"service\\"');
   expect(script).toContain('__BELUGA_SESSION_BEGIN__');
   expect(script).not.toContain('"$RAW_SESSION" 2>/dev/null');
+  // CLI install requires "cli" scope; service-only scope still requests CLI consent if CLI is missing.
+  expect(script).toContain('if [ "$BELUGA_ALLOW_INSTALL" != "cli" ]; then');
+  expect(script).toContain('if [ "$BELUGA_ALLOW_INSTALL" = "none" ]; then');
+  const serviceScript = buildRemoteBootstrapScript({ remotePort: 8917, installScope: 'service' });
+  expect(serviceScript).toContain('BELUGA_ALLOW_INSTALL=service');
+  const serviceConsentIndex = script.indexOf('"target\\":\\"service\\"');
+  const serviceInstallIndex = script.indexOf('"$BELUGA_BIN" service install');
+  expect(serviceConsentIndex).toBeGreaterThan(-1);
+  expect(serviceInstallIndex).toBeGreaterThan(serviceConsentIndex);
 });
 
 test('parseBootstrapStdout ignores MOTD noise and parses ready, consent_required, and node_missing payloads', () => {
@@ -282,6 +293,20 @@ __BELUGA_BOOTSTRAP_END__
 `);
   expect(consent).toEqual({
     outcome: 'consent_required',
+    target: 'cli',
+    nodeVersion: '24.2.0',
+    installDir: '/home/alice/.local/share/beluga/cli',
+    packageSpec: '@retn0/beluga@preview',
+  });
+
+  const serviceConsent = parseBootstrapStdout(`
+__BELUGA_BOOTSTRAP_BEGIN__
+{"outcome":"consent_required","target":"service","nodeVersion":"24.2.0","installDir":"/home/alice/.local/share/beluga/cli","packageSpec":"@retn0/beluga@preview"}
+__BELUGA_BOOTSTRAP_END__
+`);
+  expect(serviceConsent).toEqual({
+    outcome: 'consent_required',
+    target: 'service',
     nodeVersion: '24.2.0',
     installDir: '/home/alice/.local/share/beluga/cli',
     packageSpec: '@retn0/beluga@preview',
@@ -313,6 +338,9 @@ __BELUGA_BOOTSTRAP_END__
 
 test('classifySshStderr maps common OpenSSH failure classes to actionable messages', () => {
   expect(classifySshStderr('devbox', '', 'ENOENT').message).toMatch(/OpenSSH client/i);
+  const timeout = classifySshStderr('devbox', 'Connection timed out during banner exchange');
+  expect(timeout.status).toBe(504);
+  expect(timeout.message).toMatch(/timed out/i);
   expect(classifySshStderr('devbox', 'Host key verification failed.').message).toContain(
     'Run "ssh devbox" once in a terminal',
   );

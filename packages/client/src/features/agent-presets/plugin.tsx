@@ -1,6 +1,7 @@
 import type { Plugin } from '@workspace/runtime';
 import { Bot, Wrench } from 'lucide-react';
 import { BuiltInTools } from './built-in-tools.js';
+import { createPresetEditorDraftStore } from './draft-store.js';
 import { AgentPresetEditor } from './editor.js';
 
 export const agentPresetsClient: Plugin = {
@@ -9,6 +10,7 @@ export const agentPresetsClient: Plugin = {
   setup(context) {
     const client = context.get('agentPresets');
     const destinations = context.get('destinations');
+    const draftStore = createPresetEditorDraftStore();
     context.onDispose(
       destinations.registerSetting({
         id: 'built-in-tools',
@@ -26,7 +28,7 @@ export const agentPresetsClient: Plugin = {
         icon: Bot,
         description:
           'Combine instructions with capabilities. Saved changes apply to new conversations.',
-        component: () => <AgentPresetEditor client={client} />,
+        component: () => <AgentPresetEditor client={client} draftStore={draftStore} />,
       }),
     );
   },

@@ -2,6 +2,8 @@ import {
   DEFAULT_REMOTE_PORT,
   DESKTOP_SSH_HOSTS_PATH,
   type SshHostEntry,
+  type SshInstallScope,
+  type SshInstallTarget,
   sshHostsResponseSchema,
 } from '@workspace/protocol/host';
 import { Button } from '@workspace/ui/components/button';
@@ -40,6 +42,7 @@ export class ConnectionError extends Error {
 }
 
 export interface SshInstallConsent {
+  target: SshInstallTarget;
   host: string;
   remotePort: number;
   nodeVersion: string;
@@ -55,34 +58,30 @@ export type SshConnectOutcome =
 export type ConnectSshFn = (options: {
   host: string;
   remotePort: number;
-  allowInstall: boolean;
+  installScope: SshInstallScope;
   signal: AbortSignal;
   onStage: (message: string) => void;
 }) => Promise<SshConnectOutcome>;
 
-interface SshFeedbackState {
-  target: string;
-  busy: boolean;
-  stage: string;
-  error: string;
-  details: string;
-  consent: SshInstallConsent | null;
-}
+export type SshFeedback = { target: string; remotePort?: number } & (
+  | { state: 'progress'; stage: string }
+  | { state: 'error'; error: string; details?: string }
+  | { state: 'consent'; consent: SshInstallConsent }
+);
 
-function errorFeedback(target: string, error: string, details = ''): SshFeedbackState {
-  return {
-    target,
-    busy: false,
-    stage: '',
-    error,
-    details,
-    consent: null,
-  };
+export function matchesSshHost(host: DesktopHostView, target: string, port: number) {
+  return (
+    host.kind === 'ssh' &&
+    host.label === target &&
+    (host.remotePort ?? DEFAULT_REMOTE_PORT) === port
+  );
 }
 
 export function SshConnectionTab({
   activeId,
   remoteHosts,
+  feedback,
+  setFeedback,
   anyBusy,
   operationRef,
   trackOperation,
@@ -91,6 +90,8 @@ export function SshConnectionTab({
   selectHost,
 }: {
   activeId: string;
+  feedback: SshFeedback | null;
+  setFeedback: (value: SshFeedback | null) => void;
   remoteHosts: readonly DesktopHostView[];
   anyBusy: boolean;
   operationRef: RefObject<AbortController | null>;
@@ -110,8 +111,6 @@ export function SshConnectionTab({
   const [directHost, setDirectHost] = useState('');
   const [sshPort, setSshPort] = useState(String(DEFAULT_REMOTE_PORT));
   const [advancedOpen, setAdvancedOpen] = useState(false);
-
-  const [feedback, setFeedback] = useState<SshFeedbackState | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -140,68 +139,57 @@ export function SshConnectionTab({
     return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined;
   };
 
-  async function runConnect(targetHost: string, remotePort: number, allowInstall: boolean) {
+  async function runConnect(targetHost: string, remotePort: number, installScope: SshInstallScope) {
     if (operationRef.current) {
       return;
     }
     const trimmed = targetHost.trim();
     if (!trimmed) {
-      setFeedback(errorFeedback('', 'Enter an SSH host alias or user@hostname.'));
+      setFeedback({
+        target: '',
+        state: 'error',
+        error: 'Enter an SSH host alias or user@hostname.',
+      });
       return;
     }
 
     const controller = new AbortController();
     const release = trackOperation(controller);
     onBusyChange(true);
-    setFeedback({
-      target: trimmed,
-      busy: true,
-      stage: `Connecting to ${trimmed} via SSH…`,
-      error: '',
-      details: '',
-      consent: null,
-    });
+    const target = { target: trimmed, remotePort };
+
+    const progress = (stage: string) => setFeedback({ ...target, state: 'progress', stage });
+
+    progress(`Connecting to ${trimmed} via SSH…`);
 
     try {
       const outcome = await connectSsh({
         host: trimmed,
         remotePort,
-        allowInstall,
+        installScope,
         signal: controller.signal,
         onStage: (message) => {
           if (!controller.signal.aborted) {
-            setFeedback((current) =>
-              current && current.target === trimmed ? { ...current, stage: message } : current,
-            );
+            progress(message);
           }
         },
       });
       if (controller.signal.aborted) {
         return;
       }
-      if (outcome.status === 'consent') {
-        setFeedback({
-          target: trimmed,
-          busy: false,
-          stage: '',
-          error: '',
-          details: '',
-          consent: outcome.consent,
-        });
-      } else {
-        setFeedback(null);
-      }
-    } catch (cause) {
-      if (controller.signal.aborted) {
-        return;
-      }
       setFeedback(
-        errorFeedback(
-          trimmed,
-          cause instanceof ConnectionError ? cause.message : `Could not connect to "${trimmed}".`,
-          cause instanceof ConnectionError ? (cause.details ?? '') : '',
-        ),
+        outcome.status === 'consent'
+          ? { ...target, state: 'consent', consent: outcome.consent }
+          : null,
       );
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        const error =
+          cause instanceof ConnectionError
+            ? cause
+            : new ConnectionError(`Could not connect to "${trimmed}".`);
+        setFeedback({ ...target, state: 'error', error: error.message, details: error.details });
+      }
     } finally {
       release();
       onBusyChange(false);
@@ -212,10 +200,14 @@ export function SshConnectionTab({
     event.preventDefault();
     const port = parsedRemotePort();
     if (!port) {
-      setFeedback(errorFeedback(directHost.trim(), 'Use a remote port between 1 and 65535.'));
+      setFeedback({
+        target: directHost.trim(),
+        state: 'error',
+        error: 'Use a remote port between 1 and 65535.',
+      });
       return;
     }
-    void runConnect(directHost, port, false);
+    void runConnect(directHost, port, 'none');
   }
 
   const isTargetInConfig = Boolean(
@@ -229,6 +221,7 @@ export function SshConnectionTab({
       <SshConfigHostList
         activeId={activeId}
         remoteHosts={remoteHosts}
+        remotePort={activePort}
         sshHosts={sshHosts}
         sshAvailable={sshAvailable}
         hostsLoaded={hostsLoaded}
@@ -238,9 +231,11 @@ export function SshConnectionTab({
           setHostsLoaded(false);
           setRefreshTick((tick) => tick + 1);
         }}
-        onConnect={(alias) => void runConnect(alias, activePort, false)}
+        onConnect={(alias) => void runConnect(alias, activePort, 'none')}
         onSelectHost={selectHost}
-        onConsentInstall={(consent) => void runConnect(consent.host, consent.remotePort, true)}
+        onConsentInstall={(consent) =>
+          void runConnect(consent.host, consent.remotePort, consent.target)
+        }
         onDismiss={() => setFeedback(null)}
       />
 
@@ -272,7 +267,9 @@ export function SshConnectionTab({
                 className="touch-target shrink-0"
                 disabled={anyBusy || !sshAvailable}
               >
-                {directFeedback?.busy && <Spinner data-icon="inline-start" aria-hidden="true" />}
+                {directFeedback?.state === 'progress' && (
+                  <Spinner data-icon="inline-start" aria-hidden="true" />
+                )}
                 Connect
               </Button>
             </div>
@@ -281,7 +278,7 @@ export function SshConnectionTab({
                 feedback={directFeedback}
                 anyBusy={anyBusy}
                 onConsentInstall={(consent) =>
-                  void runConnect(consent.host, consent.remotePort, true)
+                  void runConnect(consent.host, consent.remotePort, consent.target)
                 }
                 onDismiss={() => setFeedback(null)}
               />
@@ -343,6 +340,7 @@ function SshConfigHostList({
   activeId,
   remoteHosts,
   sshHosts,
+  remotePort,
   sshAvailable,
   hostsLoaded,
   anyBusy,
@@ -355,11 +353,12 @@ function SshConfigHostList({
 }: {
   activeId: string;
   remoteHosts: readonly DesktopHostView[];
+  remotePort: number;
   sshHosts: readonly SshHostEntry[];
   sshAvailable: boolean;
   hostsLoaded: boolean;
   anyBusy: boolean;
-  feedback: SshFeedbackState | null;
+  feedback: SshFeedback | null;
   onRefresh: () => void;
   onConnect: (alias: string) => void;
   onSelectHost?: (id: string) => void;
@@ -393,8 +392,8 @@ function SshConfigHostList({
         ) : (
           <ul className="flex min-w-0 flex-col divide-y">
             {sshHosts.map((entry) => {
-              const existing = remoteHosts.find(
-                (host) => host.kind === 'ssh' && host.label === entry.alias,
+              const existing = remoteHosts.find((host) =>
+                matchesSshHost(host, entry.alias, remotePort),
               );
               const detail = formatSshHostDetail(entry);
               const rowFeedback = feedback?.target === entry.alias ? feedback : null;
@@ -437,7 +436,7 @@ function SshConfigHostList({
                         disabled={anyBusy}
                         onClick={() => onConnect(entry.alias)}
                       >
-                        {rowFeedback?.busy && (
+                        {rowFeedback?.state === 'progress' && (
                           <Spinner data-icon="inline-start" aria-hidden="true" />
                         )}
                         Connect
@@ -468,7 +467,7 @@ function SshInlineFeedback({
   onConsentInstall,
   onDismiss,
 }: {
-  feedback: SshFeedbackState;
+  feedback: SshFeedback;
   anyBusy: boolean;
   onConsentInstall: (consent: SshInstallConsent) => void;
   onDismiss: () => void;
@@ -476,7 +475,7 @@ function SshInlineFeedback({
   const errorId = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
 
-  if (feedback.busy) {
+  if (feedback.state === 'progress') {
     return (
       <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
         <Spinner className="size-3 shrink-0" aria-hidden="true" />
@@ -485,7 +484,7 @@ function SshInlineFeedback({
     );
   }
 
-  if (feedback.consent) {
+  if (feedback.state === 'consent') {
     const consent = feedback.consent;
     return (
       <div className="flex flex-col gap-2.5 rounded-lg border bg-muted/40 px-3 py-2.5 text-sm">
@@ -513,10 +512,6 @@ function SshInlineFeedback({
         </div>
       </div>
     );
-  }
-
-  if (!feedback.error) {
-    return null;
   }
 
   return (

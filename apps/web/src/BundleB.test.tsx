@@ -6,7 +6,7 @@ import { workbenchClient } from '@workspace/client/workbench';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { ThemeProvider } from '@workspace/ui/components/theme-provider';
 import { TooltipProvider } from '@workspace/ui/components/tooltip';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, useNavigate } from 'react-router';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { App } from './App.tsx';
 import { createProduct } from './product.ts';
@@ -97,6 +97,7 @@ function createHarness({
         mode,
         initialSessionId: sessions[0]?.id,
         activity: {
+          hasSnapshot: () => true,
           getSnapshot: () => activity,
           subscribe: (listener) => {
             activityListeners.add(listener);
@@ -730,4 +731,379 @@ test('disables Send with progress across remounts during a delayed first receipt
   );
   await waitFor(() => expect(remountedBox).not.toHaveAttribute('readonly'));
   expect(remountedBox).toHaveValue('');
+});
+
+test('explicit notification navigation dismisses open Settings and Command Palette even on the same route', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const product = await createProduct(false);
+  onTestFinished(() => product.dispose());
+  const sessions = product.get('conversation').getSnapshot().sessions;
+  const firstId = sessions[0]?.id ?? 's-1';
+  const secondId = sessions[1]?.id ?? firstId;
+
+  function Navigator({ target }: { target?: { path: string; seq: number } }) {
+    const navigate = useNavigate();
+    if (!target) {
+      return null;
+    }
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          void navigate(target.path, { state: { dismissOverlays: target.seq } });
+        }}
+      >
+        Notify open
+      </button>
+    );
+  }
+
+  const renderTree = (target?: { path: string; seq: number }) => (
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`/chat/${firstId}`]}>
+          <Navigator target={target} />
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>
+  );
+
+  const { rerender } = render(renderTree({ path: `/chat/${secondId}`, seq: 1 }));
+
+  // 1. Open Settings, then navigate via notification click to another chat on the same host.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  expect(await screen.findByRole('dialog', { name: 'Settings' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // 2. Open Settings again on the target route and click a notification for the exact same route.
+  rerender(renderTree({ path: `/chat/${secondId}`, seq: 2 }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  expect(await screen.findByRole('dialog', { name: 'Settings' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // 3. Open Command Palette and verify notification navigation also dismisses it.
+  rerender(renderTree({ path: `/chat/${firstId}`, seq: 3 }));
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  expect(await screen.findByPlaceholderText(/search sessions/i)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByPlaceholderText(/search sessions/i)).not.toBeInTheDocument(),
+  );
+});
+
+test('notification-driven Settings dismissal preserves unsaved Agent preset instructions', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+
+  const fetchHost: typeof fetch = (input) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+      .pathname;
+    if (path === '/api/conversations') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+          sessions: [
+            {
+              id: 's-1',
+              workspaceId: 'ws-1',
+              title: 'Alpha chat',
+              agentPresetId: 'default',
+              agentPresetName: 'Standard',
+              agentPresetVersion: 1,
+              agentPresetCapabilities: [],
+              runSettings: { model: 'test-model', effort: 'default' },
+              accessMode: 'read-only',
+              createdOrder: 1,
+              updatedAt: '2026-12-20T00:00:00.000Z',
+              pinnedAt: null,
+              archivedAt: null,
+            },
+          ],
+          models: [],
+          defaultModel: null,
+        }),
+      );
+    }
+    if (path === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'default',
+          capabilities: [],
+          presets: [
+            {
+              id: 'default',
+              name: 'Standard',
+              description: 'Default preset',
+              instructions: 'Original instructions.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+        }),
+      );
+    }
+    if (path === '/api/providers') {
+      return Promise.resolve(Response.json({ providers: [] }));
+    }
+    if (path === '/api/conversations/activity') {
+      return Promise.resolve(Response.json({}));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  function NotifyButton({ seq }: { seq: number }) {
+    const navigate = useNavigate();
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          void navigate('/chat/s-1', { replace: true, state: { dismissOverlays: seq } });
+        }}
+      >
+        Notify same chat
+      </button>
+    );
+  }
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/s-1']}>
+          <NotifyButton seq={1} />
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // Open Settings -> Agent presets -> New preset and type unsaved instructions.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'New preset' }));
+  const instructions = await screen.findByLabelText('Instructions');
+  await user.type(instructions, 'Always explain trade-offs first.');
+  expect(instructions).toHaveValue('Always explain trade-offs first.');
+
+  // Same-route notification click dismisses Settings and reveals main.
+  fireEvent.click(screen.getByRole('button', { name: 'Notify same chat', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // Reopening Settings -> Agent presets restores the unsaved preset editor draft intact.
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue(
+    'Always explain trade-offs first.',
+  );
+});
+
+test('Agent presets store keeps saving locked across remounts and recovers from 409 conflicts on reopen', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let presetVersion = 1;
+  let releaseDelayedSave: ((response: Response) => void) | undefined;
+  let holdNextPut = true;
+  const submittedPuts: Array<{ id: string; version: number; instructions: string }> = [];
+
+  const fetchHost: typeof fetch = async (input, init) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+      .pathname;
+    if (path === '/api/conversations') {
+      return Response.json({
+        workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+        sessions: [
+          {
+            id: 's-1',
+            workspaceId: 'ws-1',
+            title: 'Alpha chat',
+            agentPresetId: 'alpha',
+            agentPresetName: 'Alpha',
+            agentPresetVersion: presetVersion,
+            agentPresetCapabilities: [],
+            runSettings: { model: 'test-model', effort: 'default' },
+            accessMode: 'read-only',
+            createdOrder: 1,
+            updatedAt: '2026-12-20T00:00:00.000Z',
+            pinnedAt: null,
+            archivedAt: null,
+          },
+        ],
+        models: [],
+        defaultModel: null,
+      });
+    }
+    if (path === '/api/agent-presets') {
+      return Response.json({
+        defaultPresetId: 'alpha',
+        capabilities: [],
+        presets: [
+          {
+            id: 'alpha',
+            name: 'Alpha',
+            description: 'First preset',
+            instructions: `Alpha v${presetVersion}`,
+            capabilities: [],
+            version: presetVersion,
+          },
+          {
+            id: 'beta',
+            name: 'Beta',
+            description: 'Second preset',
+            instructions: 'Beta v1',
+            capabilities: [],
+            version: 1,
+          },
+        ],
+      });
+    }
+    if (path.startsWith('/api/agent-presets/') && init?.method === 'PUT') {
+      const id = path.slice('/api/agent-presets/'.length);
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      const record =
+        typeof parsed === 'object' && parsed !== null
+          ? Object.fromEntries(Object.entries(parsed))
+          : {};
+      const name = typeof record.name === 'string' ? record.name : '';
+      const description = typeof record.description === 'string' ? record.description : '';
+      const instructionsText = typeof record.instructions === 'string' ? record.instructions : '';
+      const capabilities = Array.isArray(record.capabilities)
+        ? record.capabilities.filter((item): item is string => typeof item === 'string')
+        : [];
+      const version = typeof record.version === 'number' ? record.version : 0;
+      submittedPuts.push({ id, version, instructions: instructionsText });
+      if (holdNextPut) {
+        holdNextPut = false;
+        return new Promise<Response>((resolve) => {
+          releaseDelayedSave = resolve;
+        });
+      }
+      if (id === 'alpha' && version !== presetVersion) {
+        return Response.json(
+          { error: 'This preset has changed. Reopen it before saving.' },
+          { status: 409 },
+        );
+      }
+      presetVersion += 1;
+      return Response.json({
+        id,
+        name,
+        description,
+        instructions: instructionsText,
+        capabilities,
+        version: presetVersion,
+      });
+    }
+    if (path === '/api/providers') {
+      return Response.json({ providers: [] });
+    }
+    if (path === '/api/conversations/activity') {
+      return Response.json({});
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/s-1']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // 1. Start saving Alpha, close & reopen Settings mid-flight: saving lock must persist across remount.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  const instructions = await screen.findByLabelText('Instructions');
+  await user.clear(instructions);
+  await user.type(instructions, 'Updated alpha');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  expect(screen.getByRole('button', { name: /Save preset/i })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  expect(await screen.findByRole('button', { name: /Save preset/i })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
+
+  // Finish the delayed save (advances Alpha to version 2).
+  presetVersion = 2;
+  releaseDelayedSave?.(
+    Response.json({
+      id: 'alpha',
+      name: 'Alpha',
+      description: 'First preset',
+      instructions: 'Updated alpha',
+      capabilities: [],
+      version: 2,
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Save preset' })).not.toHaveAttribute(
+      'aria-disabled',
+      'true',
+    ),
+  );
+
+  // 2. Another client advances Alpha to version 3: saving version 2 receives 409 Conflict.
+  presetVersion = 3;
+  const field = await screen.findByLabelText('Instructions');
+  await user.type(field, ' conflicting edit');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  expect(
+    await screen.findByText('This preset has changed. Reopen it before saving.'),
+  ).toBeInTheDocument();
+  expect(await screen.findByRole('button', { name: 'Reload latest' })).toBeInTheDocument();
+
+  // Closing Settings and reopening follows the Host's prescribed workflow and submits version 3.
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue('Alpha v3');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  await waitFor(() => expect(submittedPuts.at(-1)).toMatchObject({ id: 'alpha', version: 3 }));
+
+  // 3. Unsaved non-conflicted edit survives a remote version bump when returning via All presets.
+  const latestField = await screen.findByLabelText('Instructions');
+  await user.type(latestField, ' local draft');
+  await user.click(screen.getByRole('button', { name: /All presets/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  presetVersion = 5;
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue('Alpha v3 local draft');
+  expect(await screen.findByRole('button', { name: 'Reload latest' })).toBeInTheDocument();
 });

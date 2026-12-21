@@ -100,6 +100,7 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
   const request = desktopFixture(context);
   const login = await request('', 'POST', { address: http, code: 'fixture' });
   expect(login.status).toBe(201);
+  const firstId = await readConnectionId(login);
 
   const cookies = login.headers.getSetCookie();
   expect(cookies[0]).toContain('HttpOnly');
@@ -112,6 +113,7 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
     cookies[0].split(';')[0],
   );
   expect(reconnect.status).toBe(201);
+  expect(await readConnectionId(reconnect)).toBe(firstId);
   const newLogin = await request(
     '',
     'POST',
@@ -119,6 +121,9 @@ test('reuses a saved desktop session only for the same Host origin', async (cont
     cookies[0].split(';')[0],
   );
   expect(newLogin.status).toBe(201);
+  expect(await readConnectionId(newLogin)).toBe(firstId);
+  const listed: unknown = await (await request('')).json();
+  expect(listed).toMatchObject({ connections: [{ id: firstId, identity: http }] });
   const crossOrigin = await request(
     '',
     'POST',
@@ -264,11 +269,12 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
         configPath: '/home/test/.ssh/config',
         hosts: [{ alias: 'devbox-main', hostname: '192.0.2.10', user: 'alice' }],
       }),
-    runSshBootstrap: ({ allowInstall, onStage }) => {
+    runSshBootstrap: ({ installScope, onStage }) => {
       onStage?.('probing', 'Checking remote…');
-      if (!installed && !allowInstall) {
+      if (!installed && installScope !== 'cli') {
         return Promise.resolve({
           outcome: 'consent_required',
+          target: 'cli',
           nodeVersion: '24.2.0',
           installDir: '/home/alice/.local/share/beluga/cli',
           packageSpec: '@retn0/beluga@preview',
@@ -341,32 +347,20 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
   const firstBoot = await req('/ssh/bootstrap', 'POST', {
     host: 'devbox-main',
     remotePort: 8917,
-    allowInstall: false,
+    installScope: 'none',
   });
   const firstEvents = parseNdjsonEvents(await firstBoot.text());
   expect(firstEvents.map((event) => event.type)).toEqual(['stage', 'consent']);
 
-  // 3. Bootstrap with install consent returns ready + bootstrapId.
+  // Explicit consent opens the tunnel and returns only the public connection.
   const secondBoot = await req('/ssh/bootstrap', 'POST', {
     host: 'devbox-main',
     remotePort: 8917,
-    allowInstall: true,
+    installScope: 'cli',
   });
   const secondEvents = parseNdjsonEvents(await secondBoot.text());
-  const readyEvent = secondEvents.find((event) => event.type === 'ready');
-  const bootstrapId =
-    readyEvent && typeof readyEvent.bootstrapId === 'string' ? readyEvent.bootstrapId : '';
-  expect(bootstrapId).toBeTruthy();
-
-  // 4. Connect with bootstrapId (zero access code) and verify forwarding.
-  const connectRes = await req('', 'POST', {
-    kind: 'ssh',
-    host: 'devbox-main',
-    remotePort: 8917,
-    bootstrapId,
-  });
-  expect(connectRes.status).toBe(201);
-  const summary: unknown = await connectRes.json();
+  const summary = secondEvents.find((event) => event.type === 'connected')?.connection;
+  expect(JSON.stringify(summary)).not.toContain(mintedToken);
   expect(summary).toMatchObject({
     label: 'devbox-main',
     kind: 'ssh',
@@ -377,6 +371,13 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
   const id = readIdField(summary);
   const proxied: unknown = await (await req(`/${id}${conversation}`)).json();
   expect(proxied).toEqual({ forwardedPort: '45101' });
+
+  // Workspace retries revalidate the live tunnel at the Host without replacing it.
+  expect(await (await req(`/${id}/reconnect`, 'POST', {})).json()).toMatchObject({
+    id,
+    status: 'connected',
+  });
+  expect(await (await req(`/${id}${conversation}`)).json()).toEqual({ forwardedPort: '45101' });
 
   // 5. Simulate SSH tunnel drop -> proxy returns 503 and list reports disconnected.
   closeListeners[0]('SSH tunnel closed unexpectedly.');
@@ -406,6 +407,7 @@ test('discovers SSH hosts, streams bootstrap consent, connects via SSH tunnel wi
 });
 
 test('DELETE during an in-flight SSH reconnect closes the replacement tunnel and returns 404', async (context) => {
+  let dropped = false;
   let openCalls = 0;
   let closedTunnels = 0;
   let releaseSecondTunnel!: (tunnel: SshTunnel) => void;
@@ -420,7 +422,7 @@ test('DELETE during an in-flight SSH reconnect closes the replacement tunnel and
     return {
       localPort,
       transportOrigin: `http://127.0.0.1:${localPort}`,
-      isOpen: () => open,
+      isOpen: () => open && !dropped,
       onClose: () => () => undefined,
       close: () => {
         if (open) {
@@ -484,14 +486,10 @@ test('DELETE during an in-flight SSH reconnect closes the replacement tunnel and
   const boot = parseNdjsonEvents(
     await (await req('/ssh/bootstrap', 'POST', { host: 'devbox-main', remotePort: 8917 })).text(),
   );
-  const bootstrapId = boot.find((event) => event.type === 'ready')?.bootstrapId ?? '';
-  const id = readIdField(
-    await (
-      await req('', 'POST', { kind: 'ssh', host: 'devbox-main', remotePort: 8917, bootstrapId })
-    ).json(),
-  );
+  const id = readIdField(boot.find((event) => event.type === 'connected')?.connection);
 
   // Start reconnect, delete connection while openSshTunnel is pending, then resolve the tunnel.
+  dropped = true;
   const reconnectPromise = req(`/${id}/reconnect`, 'POST', {});
   await vi.waitFor(() => expect(openCalls).toBe(2));
   expect((await req(`/${id}`, 'DELETE')).status).toBe(204);
@@ -579,12 +577,7 @@ test('remote 401 marks an SSH connection disconnected and forwards Accept for ac
   const boot = parseNdjsonEvents(
     await (await req('/ssh/bootstrap', 'POST', { host: 'devbox-main', remotePort: 8917 })).text(),
   );
-  const bootstrapId = boot.find((event) => event.type === 'ready')?.bootstrapId ?? '';
-  const id = readIdField(
-    await (
-      await req('', 'POST', { kind: 'ssh', host: 'devbox-main', remotePort: 8917, bootstrapId })
-    ).json(),
-  );
+  const id = readIdField(boot.find((event) => event.type === 'connected')?.connection);
 
   // Activity JSON negotiation forwards Accept header.
   const activity = await req(`/${id}/api/conversations/activity`, 'GET', undefined, {
@@ -629,7 +622,7 @@ test('proxies session lifecycle PATCH and workspace DELETE routes to remote Host
   expect((await request(`/${id}/api/workspaces/ws-1`, 'DELETE')).status).toBe(200);
 });
 
-function parseNdjsonEvents(body: string): Array<{ type: string; bootstrapId?: string }> {
+function parseNdjsonEvents(body: string): Array<{ type: string; connection?: unknown }> {
   return body
     .split(/\r?\n\r?\n/)
     .map((block) =>
@@ -651,11 +644,7 @@ function parseNdjsonEvents(body: string): Array<{ type: string; bootstrapId?: st
       ) {
         throw new Error('Expected JSON object event.');
       }
-      const bootstrapId =
-        'bootstrapId' in value && typeof value.bootstrapId === 'string'
-          ? value.bootstrapId
-          : undefined;
-      return { type: value.type, bootstrapId };
+      return { type: value.type, connection: 'connection' in value ? value.connection : undefined };
     });
 }
 

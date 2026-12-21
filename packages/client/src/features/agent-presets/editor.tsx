@@ -1,4 +1,4 @@
-import type { AgentPreset, AgentPresetInput } from '@workspace/protocol/host';
+import type { AgentPreset } from '@workspace/protocol/host';
 import { Badge } from '@workspace/ui/components/badge';
 import { Button } from '@workspace/ui/components/button';
 import {
@@ -35,38 +35,40 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { AgentPresetsClient } from './contract.js';
+import {
+  type PresetEditorDraftStore,
+  createPresetEditorDraftStore,
+  isPresetDraftDirty,
+} from './draft-store.js';
 
-const blankPreset: AgentPresetInput = {
-  name: '',
-  description: '',
-  instructions: '',
-  capabilities: [],
-};
-
-function draftFromPreset(preset: AgentPreset): AgentPresetInput {
-  const { name, description, instructions, capabilities } = preset;
-  return { name, description, instructions, capabilities };
-}
-
-export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
+export function AgentPresetEditor({
+  client,
+  draftStore,
+}: {
+  client: AgentPresetsClient;
+  draftStore?: PresetEditorDraftStore;
+}) {
   const catalog = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const [fallbackStore] = useState(createPresetEditorDraftStore);
+  const store = draftStore ?? fallbackStore;
+  const { editorOpen, original, draft, saving, conflict, error, status } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+  );
+
   const id = useId();
-  const [original, setOriginal] = useState<AgentPreset>();
-  const [draft, setDraft] = useState(blankPreset);
-  const [editorOpen, setEditorOpen] = useState(false);
   const listButtonRef = useRef<HTMLButtonElement>(null);
   const editorNameRef = useRef<HTMLInputElement>(null);
   const returnFocusIdRef = useRef<string | undefined>(undefined);
   const moveFocusRef = useRef(false);
   const [query, setQuery] = useState('');
-  const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
-  const [saving, setSaving] = useState(false);
   const [settingDefault, setSettingDefault] = useState(false);
 
   useEffect(() => {
-    void client.refresh().catch(() => setError('Could not refresh agent presets.'));
-  }, [client]);
+    void client.refresh().catch(() => store.setError('Could not refresh agent presets.'));
+  }, [client, store]);
+
+  useEffect(() => () => store.onUnmount(), [store]);
 
   useLayoutEffect(() => {
     if (!moveFocusRef.current) {
@@ -82,90 +84,74 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
   }, [editorOpen]);
 
   function edit(preset?: AgentPreset) {
-    returnFocusIdRef.current = preset && id + '-edit-' + preset.id;
-    moveFocusRef.current = true;
-    setEditorOpen(true);
-    if (preset?.id === original?.id) {
+    if (saving) {
       return;
     }
-    setOriginal(preset);
-    setDraft(preset ? draftFromPreset(preset) : blankPreset);
-    setQuery('');
-    setError('');
-    setStatus('');
+    returnFocusIdRef.current = preset && id + '-edit-' + preset.id;
+    moveFocusRef.current = true;
+    const changing =
+      preset?.id !== original?.id || preset?.version !== original?.version || conflict;
+    store.openPreset(preset);
+    if (changing) {
+      setQuery('');
+    }
   }
 
   function duplicatePreset() {
-    setOriginal(undefined);
-    setDraft({ ...draft, name: `Copy of ${draft.name}`.slice(0, 80) });
-    setError('');
-    setStatus('');
+    store.duplicate();
   }
 
-  function toggleCapability(id: string) {
-    const selected = draft.capabilities.includes(id);
+  function toggleCapability(capabilityId: string) {
+    const selected = draft.capabilities.includes(capabilityId);
     const capabilities = selected
-      ? draft.capabilities.filter((item) => item !== id)
-      : [...draft.capabilities, id];
-    setStatus('');
-    setDraft({ ...draft, capabilities });
+      ? draft.capabilities.filter((item) => item !== capabilityId)
+      : [...draft.capabilities, capabilityId];
+    store.setDraft({ ...draft, capabilities });
   }
 
   const capabilities = [
     ...catalog.capabilities,
     ...draft.capabilities
-      .filter((id) => !catalog.capabilities.some((item) => item.id === id))
-      .map((id) => ({
-        id,
-        name: id,
+      .filter((capabilityId) => !catalog.capabilities.some((item) => item.id === capabilityId))
+      .map((capabilityId) => ({
+        id: capabilityId,
+        name: capabilityId,
         description: 'Unavailable. Remove to save this preset.',
       })),
   ];
-  const selectedCapabilities = capabilities.filter(({ id }) => draft.capabilities.includes(id));
+  const selectedCapabilities = capabilities.filter(({ id: capabilityId }) =>
+    draft.capabilities.includes(capabilityId),
+  );
   const searchTerm = query.trim().toLowerCase();
   const availableCapabilities = capabilities.filter(
-    ({ id, name, description }) =>
-      !draft.capabilities.includes(id) &&
-      `${name} ${description} ${id}`.toLowerCase().includes(searchTerm),
+    ({ id: capabilityId, name, description }) =>
+      !draft.capabilities.includes(capabilityId) &&
+      `${name} ${description} ${capabilityId}`.toLowerCase().includes(searchTerm),
   );
   const visible = [...selectedCapabilities, ...availableCapabilities];
-
-  async function save() {
-    if (saving) {
-      return;
-    }
-    setSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      const saved = await client.save(draft, original);
-      setOriginal(saved);
-      setStatus('Preset saved.');
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Could not save the agent preset.');
-    } finally {
-      setSaving(false);
-    }
-  }
+  const latestCatalogPreset = original
+    ? catalog.presets.find((preset) => preset.id === original.id)
+    : undefined;
+  const hasNewerVersion = Boolean(
+    original && latestCatalogPreset && latestCatalogPreset.version !== original.version,
+  );
 
   async function setDefault(presetId: string) {
     setSettingDefault(true);
-    setError('');
-    setStatus('');
+    store.setError('');
+    store.setStatus('');
     try {
       await client.setDefault(presetId);
-      setStatus('Default agent preset saved.');
+      store.setStatus('Default agent preset saved.');
     } catch {
-      setError('Could not save the default agent preset.');
+      store.setError('Could not save the default agent preset.');
     } finally {
       setSettingDefault(false);
     }
   }
 
   if (!editorOpen) {
-    const newDraft =
-      !original &&
-      Boolean(draft.name || draft.description || draft.instructions || draft.capabilities.length);
+    const newDraft = !original && isPresetDraftDirty(undefined, draft);
     return (
       <AgentPresetList
         id={id}
@@ -185,10 +171,10 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
   return (
     <form
       className="flex min-w-0 flex-col gap-5"
-      onChange={() => setStatus('')}
+      onChange={() => store.setStatus('')}
       onSubmit={(event) => {
         event.preventDefault();
-        void save();
+        void store.save(client);
       }}
     >
       <fieldset disabled={saving} className="min-w-0">
@@ -200,7 +186,7 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
               className="touch-target"
               onClick={() => {
                 moveFocusRef.current = true;
-                setEditorOpen(false);
+                store.closeEditor();
               }}
             >
               <ArrowLeft data-icon="inline-start" /> All presets
@@ -225,7 +211,7 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
               required
               maxLength={80}
               value={draft.name}
-              onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+              onChange={(event) => store.setDraft({ ...draft, name: event.target.value })}
             />
           </Field>
           <Field>
@@ -234,7 +220,7 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
               id={id + '-description'}
               maxLength={240}
               value={draft.description}
-              onChange={(event) => setDraft({ ...draft, description: event.target.value })}
+              onChange={(event) => store.setDraft({ ...draft, description: event.target.value })}
             />
           </Field>
           <Field>
@@ -244,7 +230,7 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
               required
               maxLength={12000}
               value={draft.instructions}
-              onChange={(event) => setDraft({ ...draft, instructions: event.target.value })}
+              onChange={(event) => store.setDraft({ ...draft, instructions: event.target.value })}
             />
           </Field>
           <FieldSet className="min-w-0 gap-2">
@@ -289,13 +275,31 @@ export function AgentPresetEditor({ client }: { client: AgentPresetsClient }) {
         <FieldSeparator />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <FieldError>{error}</FieldError>
+            <FieldError>
+              {error ||
+                (hasNewerVersion
+                  ? 'This preset changed on the Host. Reload latest before saving.'
+                  : '')}
+            </FieldError>
             <FieldDescription role="status">{saving ? 'Saving preset…' : status}</FieldDescription>
           </div>
-          <Button type="submit" className="touch-target" disabled={saving} focusableWhenDisabled>
-            {saving && <Spinner data-icon="inline-start" />}
-            Save preset
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {hasNewerVersion && latestCatalogPreset && (
+              <Button
+                type="button"
+                variant="outline"
+                className="touch-target"
+                disabled={saving}
+                onClick={() => store.reloadPreset(latestCatalogPreset)}
+              >
+                Reload latest
+              </Button>
+            )}
+            <Button type="submit" className="touch-target" disabled={saving} focusableWhenDisabled>
+              {saving && <Spinner data-icon="inline-start" />}
+              Save preset
+            </Button>
+          </div>
         </div>
       </FieldGroup>
     </form>

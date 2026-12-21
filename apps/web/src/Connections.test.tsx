@@ -77,11 +77,12 @@ test('discovers SSH hosts, handles install consent, and reveals collapsible erro
     }),
   );
 
-  const connectSsh = vi.fn(({ allowInstall }: { allowInstall: boolean }) => {
-    if (!allowInstall) {
+  const connectSsh = vi.fn(({ installScope }: { installScope: string }) => {
+    if (installScope === 'none') {
       return Promise.resolve({
         status: 'consent' as const,
         consent: {
+          target: 'cli' as const,
           host: 'devbox-main',
           remotePort: 8917,
           nodeVersion: '24.2.0',
@@ -160,7 +161,7 @@ test('allows direct SSH connections with an overridden remote port inside Advanc
       expect.objectContaining({
         host: 'ops@devbox',
         remotePort: 18997,
-        allowInstall: false,
+        installScope: 'none',
       }),
     ),
   );

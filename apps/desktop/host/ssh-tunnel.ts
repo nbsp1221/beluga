@@ -106,8 +106,11 @@ export function classifySshStderr(host: string, stderr: string, errorCode?: stri
       details,
     );
   }
+  if (/connection timed out|connection timeout|timed out during banner exchange/i.test(stderr)) {
+    return new SshError(`SSH connection to "${host}" timed out.`, 504, details);
+  }
   if (
-    /could not resolve hostname|connection timed out|no route to host|connection refused|network is unreachable|temporary failure in name resolution/i.test(
+    /could not resolve hostname|no route to host|connection refused|network is unreachable|temporary failure in name resolution/i.test(
       stderr,
     )
   ) {
@@ -231,9 +234,8 @@ export async function openSshTunnel(options: {
     if (error instanceof SshError) {
       throw error;
     }
-    throw signal.aborted
-      ? new SshError(`SSH connection to "${host}" was cancelled.`, 502)
-      : classifySshStderr(host, stderr, spawnErrorCode);
+    signal.throwIfAborted();
+    throw classifySshStderr(host, stderr, spawnErrorCode);
   }
 
   return {
@@ -299,7 +301,7 @@ async function waitForTunnelReady({
   if (isClosed()) {
     throw getFailure();
   }
-  throw new SshError('Timed out waiting for the SSH tunnel to open.', 502);
+  throw new SshError('Timed out waiting for the SSH tunnel to open.', 504);
 }
 
 function probeLoopbackPort(port: number): Promise<boolean> {

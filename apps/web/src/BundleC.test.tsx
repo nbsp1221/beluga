@@ -1,0 +1,282 @@
+import type { DesktopNotificationMode, DesktopNotificationRequest } from '@workspace/protocol/host';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createRuntime } from '@workspace/runtime';
+import { expect, test, vi } from 'vitest';
+import { ConnectionError, Connections } from './Connections.tsx';
+import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
+import { ManagedHost, createRemoteHosts, toHostView } from './desktop-hosts.ts';
+import {
+  DesktopNotificationsSettingsField,
+  createDesktopNotifier,
+  createNotificationSettings,
+} from './desktop-notifications.tsx';
+
+vi.mock('@workspace/client/workbench', () => ({
+  useLayout: () => ({
+    closeDrawer: vi.fn(),
+    openSettings: vi.fn(),
+  }),
+}));
+
+const host = { id: 'remote-1', kind: 'ssh' as const, label: 'devbox' };
+const idle = { running: false, lastActivityAt: '2026-12-20T00:00:00.000Z' };
+
+function notifications(mode: DesktopNotificationMode, focused = false) {
+  const sent: DesktopNotificationRequest[] = [];
+  let time = 10000;
+  const notifier = createDesktopNotifier({
+    send: (payload) => {
+      sent.push(payload);
+    },
+    isFocused: () => focused,
+    getMode: () => mode,
+    now: () => time,
+  });
+
+  const observe = (
+    item: { running?: boolean; unreadCompletion?: string; lastFailure?: string },
+    elapsed = 3000,
+  ) => {
+    time += elapsed;
+    void notifier.observe(host, { session: { ...idle, ...item } }, () => 'Fix login bug');
+  };
+
+  observe({ unreadCompletion: 'historical' });
+  return { sent, observe };
+}
+
+test('only new completions and failures notify, once per turn and outside the host cooldown', () => {
+  const { sent, observe } = notifications('unfocused');
+  observe({ running: true });
+  observe({});
+  expect(sent).toEqual([]);
+  observe({ unreadCompletion: 'new' });
+  observe({ lastFailure: 'too-soon' }, 500);
+  observe({ unreadCompletion: 'new' });
+  observe({ lastFailure: 'failed' });
+  expect(sent).toEqual(
+    ['Response ready', 'Response failed'].map((body) => ({
+      title: 'Fix login bug · devbox',
+      body,
+      hostId: host.id,
+      sessionId: 'session',
+    })),
+  );
+});
+
+test.each([
+  ['always', true, 1],
+  ['unfocused', true, 0],
+  ['off', false, 0],
+] as const)('mode %s respects window focus (%s)', (mode, focused, count) => {
+  const { sent, observe } = notifications(mode, focused);
+  observe({ unreadCompletion: 'new' });
+  expect(sent).toHaveLength(count);
+});
+
+test('DesktopNotificationsSettingsField persists 3-option mode selection', async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal('fetch', (_input: unknown, init?: RequestInit) =>
+    Promise.resolve(
+      new Response(typeof init?.body === 'string' ? init.body : JSON.stringify('unfocused')),
+    ),
+  );
+  const settings = createNotificationSettings();
+  render(<DesktopNotificationsSettingsField settings={settings} />);
+
+  const select = screen.getByRole('combobox', { name: 'Desktop notifications' });
+  await waitFor(() => expect(select).toHaveTextContent('Only when unfocused'));
+
+  await user.click(select);
+  await user.click(await screen.findByRole('option', { name: 'Always' }));
+  expect(settings.getMode()).toBe('always');
+
+  await user.click(select);
+  await user.click(await screen.findByRole('option', { name: 'Off' }));
+  expect(settings.getMode()).toBe('off');
+});
+
+test('an unknown notification mode never shows Off and can be repaired from the field', async () => {
+  const user = userEvent.setup();
+  let read!: (value: Response) => void;
+  const reading = new Promise<Response>((resolve) => {
+    read = resolve;
+  });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockReturnValueOnce(reading).mockResolvedValueOnce(Response.json('off')),
+  );
+  const settings = createNotificationSettings();
+  render(<DesktopNotificationsSettingsField settings={settings} />);
+  const select = screen.getByRole('combobox', { name: 'Desktop notifications' });
+  expect(select).toHaveTextContent('Loading');
+  read(Response.json(null));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/notification settings/i);
+  expect(select).not.toHaveTextContent('Off');
+  await user.click(select);
+  await user.click(await screen.findByRole('option', { name: 'Off' }));
+  await waitFor(() => expect(select).toHaveTextContent('Off'));
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+test('a connecting host is disabled and a failed inactive retry stays visible after the menu closes', async () => {
+  const user = userEvent.setup();
+  const onReconnect = vi.fn(() => Promise.resolve());
+  const hosts: DesktopHostView[] = [
+    {
+      id: 'local',
+      kind: 'local',
+      label: 'This computer',
+      address: 'local',
+      status: 'connected',
+      ready: true,
+      runningCount: 0,
+      unreadCount: 0,
+    },
+    {
+      id: 'ssh-connecting',
+      kind: 'ssh',
+      label: 'buildbox',
+      address: 'ssh://buildbox:8917',
+      remotePort: 8917,
+      status: 'connecting',
+      ready: false,
+      runningCount: 0,
+      unreadCount: 0,
+    },
+    {
+      id: 'ssh-offline',
+      kind: 'ssh',
+      label: 'labbox',
+      address: 'ssh://labbox:8917',
+      remotePort: 8917,
+      status: 'disconnected',
+      ready: false,
+      disconnectReason: 'Could not reach "labbox".',
+      runningCount: 0,
+      unreadCount: 0,
+    },
+  ];
+
+  render(
+    <HostSwitcher activeId="local" hosts={hosts} onSelect={vi.fn()} onReconnect={onReconnect} />,
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Active host: This computer' }));
+  const connectingItem = await screen.findByRole('menuitem', { name: /buildbox/i });
+  expect(connectingItem).toHaveAttribute('aria-disabled', 'true');
+  expect(connectingItem).toHaveTextContent('Connecting…');
+
+  const offlineItem = screen.getByRole('menuitem', { name: /labbox/i });
+  expect(offlineItem).toHaveTextContent('Reconnect');
+  await user.click(offlineItem);
+  await waitFor(() => expect(onReconnect).toHaveBeenCalledWith('ssh-offline'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not reach "labbox".');
+});
+
+test.for(['settings', 'sidebar'])(
+  '%s shows one copy of the active host failure after reconnect',
+  async (view, { onTestFinished }) => {
+    const user = userEvent.setup();
+    const local: DesktopHostView = {
+      id: 'local',
+      label: 'Local',
+      kind: 'local',
+      address: 'local',
+      status: 'connected',
+      runningCount: 0,
+      unreadCount: 0,
+    };
+    const reason = 'SSH connection timed out.';
+    const address = 'ssh://devbox:8917';
+    const active = new ManagedHost(
+      {
+        ...host,
+        identity: address,
+        address,
+        status: 'disconnected',
+        disconnectReason: 'Connection lost',
+      },
+      await createRuntime([]),
+    );
+    const hosts = new Map([[active.id, active]]);
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(Response.json({ error: reason }, { status: 504 })),
+    );
+    const actions = createRemoteHosts({
+      hosts,
+      mount: vi.fn(),
+      removed: vi.fn(),
+      reset: vi.fn(),
+      changed: () => rerender(panel()),
+    });
+    onTestFinished(() => actions.dispose());
+
+    function panel() {
+      const rows = [local, toHostView(active)];
+      return view === 'settings' ? (
+        <Connections
+          activeId={active.id}
+          hosts={rows}
+          remoteAddress="http://localhost"
+          connect={vi.fn()}
+          selectLocal={vi.fn()}
+          reconnectHost={actions.reconnect}
+        />
+      ) : (
+        <HostSwitcher
+          activeId={active.id}
+          hosts={rows}
+          onSelect={vi.fn()}
+          onReconnect={actions.reconnect}
+        />
+      );
+    }
+
+    const { rerender } = render(panel());
+    await user.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(await screen.findAllByText(reason)).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(reason);
+  },
+);
+
+test('adding a saved SSH target keeps one diagnostic with details and clears it on retry', async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ sshAvailable: true, hosts: [] })));
+  const reason = 'SSH unavailable';
+  const offline: DesktopHostView = {
+    ...host,
+    address: 'ssh://devbox:8917',
+    remotePort: 8917,
+    status: 'disconnected',
+    disconnectReason: reason,
+    runningCount: 0,
+    unreadCount: 0,
+  };
+  const connectSsh = vi.fn(() =>
+    Promise.reject(new ConnectionError(reason, false, 'Connection refused')),
+  );
+  const onRetry = vi.fn(() => Promise.resolve());
+
+  const panel = (row: DesktopHostView) => (
+    <Connections
+      hosts={[row]}
+      connect={vi.fn()}
+      selectLocal={vi.fn()}
+      connectSsh={connectSsh}
+      reconnectHost={onRetry}
+    />
+  );
+
+  const { rerender } = render(panel(offline));
+  await user.type(screen.getByLabelText('SSH host'), host.label);
+  await user.click(screen.getByRole('button', { name: 'Connect' }));
+  await user.click(await screen.findByRole('button', { name: 'Show details' }));
+  expect(screen.getByText('Connection refused')).toBeInTheDocument();
+  expect(screen.getAllByText(reason)).toHaveLength(1);
+  await user.click(screen.getByRole('button', { name: 'Reconnect' }));
+  expect(onRetry).toHaveBeenCalledWith(host.id);
+  rerender(panel({ ...offline, status: 'connected', disconnectReason: undefined }));
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
