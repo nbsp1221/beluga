@@ -284,7 +284,7 @@ export function AgentPresetEditor({
             <FieldDescription role="status">{saving ? 'Saving preset…' : status}</FieldDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {(conflict || hasNewerVersion) && latestCatalogPreset && (
+            {hasNewerVersion && latestCatalogPreset && (
               <Button
                 type="button"
                 variant="outline"

@@ -267,8 +267,24 @@ export function createRemoteHosts({
         remember(summary);
       }
       await ensureWorkspace(host, summary);
-      if (wasMounted && host.runtime && !host.lifetime.signal.aborted) {
-        await resync?.(host);
+
+      const isHostActive = () => !host.lifetime.signal.aborted;
+
+      if (wasMounted && host.runtime && isHostActive()) {
+        try {
+          await resync?.(host);
+        } catch (error) {
+          if (isHostActive()) {
+            remember({
+              ...summary,
+              status: 'disconnected',
+              disconnectReason:
+                error instanceof Error
+                  ? error.message
+                  : `Could not refresh workspace on "${host.label}".`,
+            });
+          }
+        }
       }
     });
   }

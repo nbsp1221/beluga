@@ -87,8 +87,9 @@ export function createPresetEditorDraftStore(): PresetEditorDraftStore {
       }
       if (
         preset?.id === state.original?.id &&
-        preset?.version === state.original?.version &&
-        !state.conflict
+        !state.conflict &&
+        (preset?.version === state.original?.version ||
+          isPresetDraftDirty(state.original, state.draft))
       ) {
         publish({ ...state, editorOpen: true });
         return;

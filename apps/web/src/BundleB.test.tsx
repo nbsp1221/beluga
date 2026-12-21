@@ -1094,4 +1094,16 @@ test('Agent presets store keeps saving locked across remounts and recovers from 
   expect(await screen.findByLabelText('Instructions')).toHaveValue('Alpha v3');
   await user.click(screen.getByRole('button', { name: 'Save preset' }));
   await waitFor(() => expect(submittedPuts.at(-1)).toMatchObject({ id: 'alpha', version: 3 }));
+
+  // 3. Unsaved non-conflicted edit survives a remote version bump when returning via All presets.
+  const latestField = await screen.findByLabelText('Instructions');
+  await user.type(latestField, ' local draft');
+  await user.click(screen.getByRole('button', { name: /All presets/i }));
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  presetVersion = 5;
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue('Alpha v3 local draft');
+  expect(await screen.findByRole('button', { name: 'Reload latest' })).toBeInTheDocument();
 });

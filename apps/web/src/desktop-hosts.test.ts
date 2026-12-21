@@ -468,3 +468,30 @@ test('URL reauthentication refreshes lowered defaultAccessMode and restarts a 40
   await vi.waitFor(() => expect(activity.getSnapshot()['s-live']?.running).toBe(true));
   expect(remoteActivityAttempts).toBe(2);
 });
+
+test('reconnect catches resync failures without rejecting and retains runtime for retry', async (context) => {
+  const hosts = new Map<string, ManagedHost>();
+  const mount = vi.fn(() => createRuntime([]));
+  const resync = vi.fn(() => Promise.reject(new Error('Catalog 502')));
+  const request = vi.fn(() => Promise.resolve(Response.json(ssh)));
+  vi.stubGlobal('fetch', request);
+  const remote = createRemoteHosts({
+    hosts,
+    mount,
+    resync,
+    changed: vi.fn(),
+    removed: vi.fn(),
+    reset: vi.fn(),
+  });
+  context.onTestFinished(() => remote.dispose());
+
+  await remote.open(ssh, new AbortController().signal);
+  const runtime = hosts.get(ssh.id)?.runtime;
+  expect(runtime).toBeDefined();
+
+  // Reconnect resolves cleanly (no unhandled rejection), retains runtime, and surfaces retryable disconnected state.
+  await expect(remote.reconnect(ssh.id)).resolves.toBeUndefined();
+  expect(hosts.get(ssh.id)?.runtime).toBe(runtime);
+  expect(hosts.get(ssh.id)?.status).toBe('disconnected');
+  expect(hosts.get(ssh.id)?.disconnectReason).toBe('Catalog 502');
+});

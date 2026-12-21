@@ -124,22 +124,31 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
         return;
       }
       const conversation = host.runtime.get('conversation');
-      await Promise.all([
-        conversation.refreshCatalog?.(),
-        host.runtime
-          .get('agentPresets')
-          .refresh()
-          .catch(() => undefined),
-        host.runtime
-          .get('modelProviders')
-          .refresh()
-          .catch(() => undefined),
-      ]);
-      if (host.lifetime.signal.aborted) {
-        return;
-      }
       notifier.resetHost(host.id);
       conversation.activity?.reconnect?.();
+      void host.runtime
+        .get('agentPresets')
+        .refresh()
+        .catch(() => undefined);
+      void host.runtime
+        .get('modelProviders')
+        .refresh()
+        .catch(() => undefined);
+      const refresh = conversation.refreshCatalog?.();
+      if (!refresh) {
+        return;
+      }
+      const deadline = AbortSignal.any([host.lifetime.signal, AbortSignal.timeout(10_000)]);
+      await Promise.race([
+        refresh,
+        new Promise<never>((_, reject) => {
+          deadline.addEventListener(
+            'abort',
+            () => reject(new Error(`Could not refresh workspace on "${host.label}".`)),
+            { once: true },
+          );
+        }),
+      ]);
     },
     changed: () => {
       syncActiveActivity();
