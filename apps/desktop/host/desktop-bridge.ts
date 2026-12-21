@@ -114,17 +114,22 @@ export function createDesktopBridge({
       return c.json({ error: 'Could not read desktop preferences.' }, 500);
     }
   });
-  app.patch(DESKTOP_PREFERENCES_PATH, bodyLimit({ maxSize: 2048 }), async (c) => {
+  app.patch(DESKTOP_PREFERENCES_PATH, bodyLimit({ maxSize: 64 * 1024 }), async (c) => {
     const patch = desktopPreferencePatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!patch.success) {
       return c.json({ error: 'Invalid preference update.' }, 400);
     }
     try {
       const current = readClientPreferencesOrEmpty();
-      const { key, value } = patch.data;
-      current.delete(key);
-      current.set(key, value);
-      if (key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
+      let touchedDynamic = false;
+      for (const { key, value } of patch.data.entries) {
+        current.delete(key);
+        current.set(key, value);
+        if (key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
+          touchedDynamic = true;
+        }
+      }
+      if (touchedDynamic) {
         const dynamicKeys = [...current.keys()].filter((item) =>
           item.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX),
         );
@@ -136,7 +141,7 @@ export function createDesktopBridge({
         }
       }
       writeDesktopJson(dataDir, clientPreferencesFile, Object.fromEntries(current));
-      return c.json({ key, value });
+      return c.json(patch.data);
     } catch {
       return c.json({ error: 'Could not save desktop preferences.' }, 500);
     }

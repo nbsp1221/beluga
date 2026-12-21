@@ -1,13 +1,14 @@
 import {
   DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX,
+  DESKTOP_MAX_WORKSPACE_PREFERENCES,
   DESKTOP_PREFERENCES_PATH,
+  type DesktopPreferenceEntry,
   isValidDesktopPreferenceEntry,
 } from '@workspace/protocol/host';
 import { configurePreferenceStorage } from '@workspace/ui/lib/browser-storage';
 
 export async function hydrateDesktopPreferences(): Promise<() => void> {
   const cache = new Map<string, string>();
-  const synced = new Map<string, string>();
   try {
     const response = await fetch(DESKTOP_PREFERENCES_PATH, {
       signal: AbortSignal.timeout(3_000),
@@ -18,7 +19,6 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
         for (const [key, value] of Object.entries(data)) {
           if (typeof value === 'string' && isValidDesktopPreferenceEntry(key, value)) {
             cache.set(key, value);
-            synced.set(key, value);
           }
         }
       }
@@ -27,21 +27,54 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
     // Fall back to empty in-memory cache so startup never blocks on preferences I/O.
   }
 
-  const dirty = new Map<string, string>();
-  const failed = new Map<string, string>();
+  const pending = new Set<string>();
+  const failed = new Set<string>();
   const lifetime = new AbortController();
   let flushing = false;
 
   const isDisposed = () => lifetime.signal.aborted;
+  const isDynamicKey = (key: string) => key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX);
 
   const isMostRecentDynamicKey = (targetKey: string) => {
     let lastDynamic: string | undefined;
     for (const entryKey of cache.keys()) {
-      if (entryKey.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
+      if (isDynamicKey(entryKey)) {
         lastDynamic = entryKey;
       }
     }
     return lastDynamic === targetKey;
+  };
+
+  const evictDynamicOverflow = () => {
+    const dynamicKeys = [...cache.keys()].filter(isDynamicKey);
+    while (dynamicKeys.length > DESKTOP_MAX_WORKSPACE_PREFERENCES) {
+      const oldest = dynamicKeys.shift();
+      if (oldest) {
+        cache.delete(oldest);
+        pending.delete(oldest);
+        failed.delete(oldest);
+      }
+    }
+  };
+
+  evictDynamicOverflow();
+
+  const buildBatch = (keys: Set<string>): DesktopPreferenceEntry[] => {
+    const entries: DesktopPreferenceEntry[] = [];
+    let includeRemainingDynamic = false;
+    for (const [key, value] of cache) {
+      if (isDynamicKey(key)) {
+        if (keys.has(key)) {
+          includeRemainingDynamic = true;
+        }
+        if (includeRemainingDynamic) {
+          entries.push({ key, value });
+        }
+      } else if (keys.has(key)) {
+        entries.push({ key, value });
+      }
+    }
+    return entries;
   };
 
   const flush = async () => {
@@ -50,19 +83,19 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
     }
     flushing = true;
     try {
-      while (!isDisposed() && dirty.size > 0) {
-        const entry = dirty.entries().next().value;
-        if (!entry) {
-          break;
+      while (!isDisposed() && pending.size > 0) {
+        const batchKeys = new Set(pending);
+        pending.clear();
+        const entries = buildBatch(batchKeys);
+        if (entries.length === 0) {
+          continue;
         }
-        const [key, value] = entry;
-        dirty.delete(key);
         let saved = false;
         try {
           const response = await fetch(DESKTOP_PREFERENCES_PATH, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ key, value }),
+            body: JSON.stringify({ entries }),
             signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]),
           });
           saved = response.ok;
@@ -73,16 +106,23 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
           break;
         }
         if (saved) {
-          synced.set(key, value);
-          failed.delete(key);
-        } else if (!dirty.has(key)) {
-          // Retain failed writes for the next flush without spinning in a retry loop.
-          failed.set(key, value);
+          for (const entry of entries) {
+            if (!pending.has(entry.key) && cache.get(entry.key) === entry.value) {
+              failed.delete(entry.key);
+            }
+          }
+        } else {
+          // Retain only keys still in cache that were not superseded by a newer write.
+          for (const key of batchKeys) {
+            if (cache.has(key) && !pending.has(key)) {
+              failed.add(key);
+            }
+          }
         }
       }
     } finally {
       flushing = false;
-      if (!isDisposed() && dirty.size > 0) {
+      if (!isDisposed() && pending.size > 0) {
         void flush();
       }
     }
@@ -96,29 +136,28 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
       if (!isValidDesktopPreferenceEntry(key, value)) {
         return;
       }
-      const isDynamic = key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX);
-      const alreadySynced =
-        cache.get(key) === value && synced.get(key) === value && !failed.has(key);
-      if (alreadySynced && (!isDynamic || isMostRecentDynamicKey(key))) {
+      const isDynamic = isDynamicKey(key);
+      const alreadyCurrent = cache.get(key) === value && !failed.has(key);
+      if (alreadyCurrent && (!isDynamic || isMostRecentDynamicKey(key))) {
         return;
       }
       cache.delete(key);
       cache.set(key, value);
-      for (const [failedKey, failedValue] of failed) {
-        if (failedKey !== key && !dirty.has(failedKey)) {
-          dirty.set(failedKey, failedValue);
+      evictDynamicOverflow();
+      for (const failedKey of failed) {
+        if (cache.has(failedKey)) {
+          pending.add(failedKey);
         }
       }
       failed.clear();
-      dirty.delete(key);
-      dirty.set(key, value);
+      pending.add(key);
       void flush();
     },
   });
 
   return () => {
     lifetime.abort();
-    dirty.clear();
+    pending.clear();
     failed.clear();
     configurePreferenceStorage(undefined);
   };

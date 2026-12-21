@@ -648,7 +648,7 @@ export function isValidDesktopPreferenceEntry(key: string, value: string): boole
   return value.length > 0;
 }
 
-export const desktopPreferencePatchSchema = z
+export const desktopPreferenceEntrySchema = z
   .strictObject({
     key: desktopPreferenceKeySchema,
     value: desktopPreferenceValueSchema,
@@ -657,7 +657,15 @@ export const desktopPreferencePatchSchema = z
     message: 'Invalid preference value.',
   });
 
+export const desktopPreferencePatchSchema = z.strictObject({
+  entries: z
+    .array(desktopPreferenceEntrySchema)
+    .min(1)
+    .max(DESKTOP_MAX_WORKSPACE_PREFERENCES + 4),
+});
+
 export type DesktopPreferenceKey = z.infer<typeof desktopPreferenceKeySchema>;
+export type DesktopPreferenceEntry = z.infer<typeof desktopPreferenceEntrySchema>;
 export type DesktopPreferencePatch = z.infer<typeof desktopPreferencePatchSchema>;
 
 export type HostStatus = z.infer<typeof hostStatusSchema>;

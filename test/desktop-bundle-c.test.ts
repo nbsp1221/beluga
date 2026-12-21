@@ -983,13 +983,26 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
   expect(initialRes?.status).toBe(200);
   expect(await initialRes?.json()).toEqual({});
 
-  // Reject unknown keys, invalid values, and prototype keys.
+  // Reject empty batches, oversized batches, unknown keys, invalid values, and prototype keys.
   for (const invalid of [
-    { key: 'unknown-key', value: 'x' },
-    { key: '__proto__', value: 'polluted' },
-    { key: 'theme', value: 'neon' },
-    { key: 'beluga:busy-send-behavior', value: 'drop' },
-    { key: 'beluga.trajectory.duration', value: 'yes' },
+    { entries: [] },
+    { entries: [{ key: 'unknown-key', value: 'x' }] },
+    { entries: [{ key: '__proto__', value: 'polluted' }] },
+    {
+      entries: [
+        { key: 'theme', value: 'dark' },
+        { key: '__proto__', value: 'polluted' },
+      ],
+    },
+    { entries: [{ key: 'theme', value: 'neon' }] },
+    { entries: [{ key: 'beluga:busy-send-behavior', value: 'drop' }] },
+    { entries: [{ key: 'beluga.trajectory.duration', value: 'yes' }] },
+    {
+      entries: Array.from({ length: 37 }, (_, index) => ({
+        key: `beluga:last-workspace:ssh://overflow-${index}:8917`,
+        value: `ws-${index}`,
+      })),
+    },
   ]) {
     const res = await bridge1.handle(
       new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
@@ -1001,22 +1014,22 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
     expect(res?.status).toBe(400);
   }
 
-  // Persist valid preferences.
-  for (const entry of [
-    { key: 'theme', value: 'dark' },
-    { key: 'beluga:busy-send-behavior', value: 'stop-and-send' },
-    { key: 'beluga.trajectory.duration', value: 'true' },
-    { key: 'beluga:last-workspace', value: 'ws-local-1' },
-  ]) {
-    const res = await bridge1.handle(
-      new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
-        method: 'PATCH',
-        headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
-        body: JSON.stringify(entry),
+  // Persist valid preferences in a single ordered batch.
+  const fixedRes = await bridge1.handle(
+    new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
+      method: 'PATCH',
+      headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        entries: [
+          { key: 'theme', value: 'dark' },
+          { key: 'beluga:busy-send-behavior', value: 'stop-and-send' },
+          { key: 'beluga.trajectory.duration', value: 'true' },
+          { key: 'beluga:last-workspace', value: 'ws-local-1' },
+        ],
       }),
-    );
-    expect(res?.status).toBe(200);
-  }
+    }),
+  );
+  expect(fixedRes?.status).toBe(200);
 
   // Dynamic remote workspace keys are bounded to 32 LRU entries.
   for (let i = 1; i <= 35; i += 1) {
@@ -1025,8 +1038,12 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
         method: 'PATCH',
         headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          key: `beluga:last-workspace:ssh://host-${i}:8917`,
-          value: `ws-${i}`,
+          entries: [
+            {
+              key: `beluga:last-workspace:ssh://host-${i}:8917`,
+              value: `ws-${i}`,
+            },
+          ],
         }),
       }),
     );
@@ -1077,32 +1094,46 @@ test('desktop preferences accept 255-char SSH remote identities and preserve tou
   const patch = async (
     bridge: ReturnType<typeof makeBridge>,
     origin: string,
-    key: string,
-    value: string,
+    entries: { key: string; value: string }[],
   ) =>
     bridge.handle(
       new Request(`${origin}${DESKTOP_PREFERENCES_PATH}`, {
         method: 'PATCH',
         headers: { 'Origin': origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key, value }),
+        body: JSON.stringify({ entries }),
       }),
     );
 
   // Fill 32 dynamic remote keys, including a maximum-length 255-char SSH host alias (267-char identity).
   const longRemoteKey = `beluga:last-workspace:ssh://${'a'.repeat(255)}:8917`;
-  expect((await patch(bridge1, desktopOrigin, longRemoteKey, 'ws-long'))?.status).toBe(200);
-  for (let i = 2; i <= 32; i += 1) {
-    const key = `beluga:last-workspace:ssh://host-${i}:8917`;
-    expect((await patch(bridge1, desktopOrigin, key, `ws-${i}`))?.status).toBe(200);
-  }
+  expect(
+    (await patch(bridge1, desktopOrigin, [{ key: longRemoteKey, value: 'ws-long' }]))?.status,
+  ).toBe(200);
+  expect(
+    (
+      await patch(
+        bridge1,
+        desktopOrigin,
+        Array.from({ length: 31 }, (_, index) => ({
+          key: `beluga:last-workspace:ssh://host-${index + 2}:8917`,
+          value: `ws-${index + 2}`,
+        })),
+      )
+    )?.status,
+  ).toBe(200);
 
   // Touch the oldest long-identity key with its unchanged workspace ID so it moves to the LRU tail.
-  expect((await patch(bridge1, desktopOrigin, longRemoteKey, 'ws-long'))?.status).toBe(200);
+  expect(
+    (await patch(bridge1, desktopOrigin, [{ key: longRemoteKey, value: 'ws-long' }]))?.status,
+  ).toBe(200);
 
   // Add a 33rd dynamic key: host-2 (now oldest) is evicted while the touched long-identity key survives.
   expect(
-    (await patch(bridge1, desktopOrigin, 'beluga:last-workspace:ssh://host-33:8917', 'ws-33'))
-      ?.status,
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'beluga:last-workspace:ssh://host-33:8917', value: 'ws-33' },
+      ])
+    )?.status,
   ).toBe(200);
 
   const newOrigin = 'http://127.0.0.1:45679';
