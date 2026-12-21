@@ -1,4 +1,8 @@
-import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
+import {
+  readPreference,
+  subscribePreferenceStorage,
+  writePreference,
+} from '@workspace/ui/lib/browser-storage';
 import { useSyncExternalStore } from 'react';
 
 export type BusySendBehavior = 'queue' | 'stop-and-send';
@@ -13,6 +17,20 @@ function parseBusySendBehavior(value: string | null): BusySendBehavior {
 
 let current: BusySendBehavior = parseBusySendBehavior(readPreference(STORAGE_KEY));
 
+function notify() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+subscribePreferenceStorage(() => {
+  const next = parseBusySendBehavior(readPreference(STORAGE_KEY));
+  if (next !== current) {
+    current = next;
+    notify();
+  }
+});
+
 export function getBusySendBehavior(): BusySendBehavior {
   return current;
 }
@@ -23,9 +41,7 @@ export function setBusySendBehavior(next: BusySendBehavior) {
   }
   current = next;
   writePreference(STORAGE_KEY, next);
-  for (const listener of listeners) {
-    listener();
-  }
+  notify();
 }
 
 export function subscribeBusySendBehavior(listener: () => void) {

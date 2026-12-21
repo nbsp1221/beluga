@@ -1,16 +1,23 @@
-import type { DesktopNotificationMode, DesktopNotificationRequest } from '@workspace/protocol/host';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import {
+  DESKTOP_PREFERENCES_PATH,
+  type DesktopNotificationMode,
+  type DesktopNotificationRequest,
+  desktopPreferencePatchSchema,
+} from '@workspace/protocol/host';
 import { createRuntime } from '@workspace/runtime';
+import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
 import { expect, test, vi } from 'vitest';
-import { ConnectionError, Connections } from './Connections.tsx';
-import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
-import { ManagedHost, createRemoteHosts, toHostView } from './desktop-hosts.ts';
+import { ConnectionError, Connections } from './desktop/Connections.tsx';
+import { type DesktopHostView, HostSwitcher } from './desktop/HostSwitcher.tsx';
+import { ManagedHost, createRemoteHosts, toHostView } from './desktop/desktop-hosts.ts';
 import {
   DesktopNotificationsSettingsField,
   createDesktopNotifier,
   createNotificationSettings,
-} from './desktop-notifications.tsx';
+} from './desktop/desktop-notifications.tsx';
+import { hydrateDesktopPreferences } from './desktop/desktop-preferences.ts';
 
 vi.mock('@workspace/client/workbench', () => ({
   useLayout: () => ({
@@ -279,4 +286,59 @@ test('adding a saved SSH target keeps one diagnostic with details and clears it 
   expect(onRetry).toHaveBeenCalledWith(host.id);
   rerender(panel({ ...offline, status: 'connected', disconnectReason: undefined }));
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+test('hydrateDesktopPreferences loads saved desktop values and coalesces sequential PATCH writes', async () => {
+  const patches: { key: string; value: string }[] = [];
+  let releaseFirstPatch!: () => void;
+  const firstPatchGate = new Promise<void>((resolve) => {
+    releaseFirstPatch = resolve;
+  });
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          'theme': 'dark',
+          'beluga:busy-send-behavior': 'stop-and-send',
+          'invalid-ignored': 'nope',
+        });
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patches.push(body);
+        if (patches.length === 1) {
+          await firstPatchGate;
+        }
+        return Response.json(body);
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    expect(readPreference('theme')).toBe('dark');
+    expect(readPreference('beluga:busy-send-behavior')).toBe('stop-and-send');
+    expect(readPreference('invalid-ignored')).toBeNull();
+
+    // Rapid updates to the same key coalesce while the first PATCH is in flight.
+    writePreference('theme', 'light');
+    writePreference('theme', 'system');
+    writePreference('theme', 'dark');
+    expect(readPreference('theme')).toBe('dark');
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({ key: 'theme', value: 'light' });
+
+    releaseFirstPatch();
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toEqual({ key: 'theme', value: 'dark' });
+  } finally {
+    dispose();
+  }
+  expect(readPreference('theme')).toBeNull();
 });

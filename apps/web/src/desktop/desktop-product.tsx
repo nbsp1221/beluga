@@ -8,6 +8,7 @@ import {
 import { Network } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import { createStore } from 'zustand/vanilla';
+import { createProduct } from '../product.ts';
 import { Connections, type SshConnectOutcome } from './Connections.tsx';
 import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
 import { ManagedHost, createRemoteHosts, toHostView } from './desktop-hosts.ts';
@@ -22,7 +23,8 @@ import {
   runBootstrapStream,
   subscribeDesktopEvents,
 } from './desktop-remote-transport.ts';
-import { createProduct } from './product.ts';
+
+export { hydrateDesktopPreferences } from './desktop-preferences.ts';
 
 export interface DesktopTarget {
   id: string;

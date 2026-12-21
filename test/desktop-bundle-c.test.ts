@@ -18,6 +18,7 @@ const desktopOrigin = 'http://127.0.0.1:32199';
 const connectionsBase = '/api/desktop/connections';
 const DESKTOP_NOTIFY_PATH = '/api/desktop/notify';
 const DESKTOP_EVENTS_PATH = '/api/desktop/events';
+const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
 const validToken = '00112233-4455-6677-8899-aabbccddeeff';
 
 interface ConnectionRow {
@@ -956,4 +957,100 @@ test('overlapping SSH reconnect and connect share one health verification and re
   expect(connectText).not.toContain('"type":"connected"');
   expect(visitCalls).toBe(1);
   expect(bootstrapCalls).toBe(2);
+});
+
+test('desktop preferences persist across bridge restarts, validate inputs, and cap dynamic workspace keys', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-prefs-'));
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+  const controller1 = new AbortController();
+  onTestFinished(() => controller1.abort());
+
+  const makeBridge = (origin: string, signal: AbortSignal) =>
+    createDesktopBridge({
+      dataDir,
+      localOrigin: origin,
+      authenticate: () => true,
+      emitNotify: () => Promise.resolve(),
+      signal,
+    });
+
+  const bridge1 = makeBridge(desktopOrigin, controller1.signal);
+  const initialRes = await bridge1.handle(
+    new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`),
+  );
+  expect(initialRes?.status).toBe(200);
+  expect(await initialRes?.json()).toEqual({});
+
+  // Reject unknown keys, invalid values, and prototype keys.
+  for (const invalid of [
+    { key: 'unknown-key', value: 'x' },
+    { key: '__proto__', value: 'polluted' },
+    { key: 'theme', value: 'neon' },
+    { key: 'beluga:busy-send-behavior', value: 'drop' },
+    { key: 'beluga.trajectory.duration', value: 'yes' },
+  ]) {
+    const res = await bridge1.handle(
+      new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
+        method: 'PATCH',
+        headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(invalid),
+      }),
+    );
+    expect(res?.status).toBe(400);
+  }
+
+  // Persist valid preferences.
+  for (const entry of [
+    { key: 'theme', value: 'dark' },
+    { key: 'beluga:busy-send-behavior', value: 'stop-and-send' },
+    { key: 'beluga.trajectory.duration', value: 'true' },
+    { key: 'beluga:last-workspace', value: 'ws-local-1' },
+  ]) {
+    const res = await bridge1.handle(
+      new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
+        method: 'PATCH',
+        headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(entry),
+      }),
+    );
+    expect(res?.status).toBe(200);
+  }
+
+  // Dynamic remote workspace keys are bounded to 32 LRU entries.
+  for (let i = 1; i <= 35; i += 1) {
+    const res = await bridge1.handle(
+      new Request(`${desktopOrigin}${DESKTOP_PREFERENCES_PATH}`, {
+        method: 'PATCH',
+        headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `beluga:last-workspace:ssh://host-${i}:8917`,
+          value: `ws-${i}`,
+        }),
+      }),
+    );
+    expect(res?.status).toBe(200);
+  }
+
+  // Simulate desktop restart on a new random port: all saved preferences survive.
+  const newOrigin = 'http://127.0.0.1:45678';
+  const controller2 = new AbortController();
+  onTestFinished(() => controller2.abort());
+  const bridge2 = makeBridge(newOrigin, controller2.signal);
+  const reloadedRes = await bridge2.handle(new Request(`${newOrigin}${DESKTOP_PREFERENCES_PATH}`));
+  expect(reloadedRes?.status).toBe(200);
+  const reloaded = readJsonRecord(await reloadedRes?.json());
+  expect(reloaded.theme).toBe('dark');
+  expect(reloaded['beluga:busy-send-behavior']).toBe('stop-and-send');
+  expect(reloaded['beluga.trajectory.duration']).toBe('true');
+  expect(reloaded['beluga:last-workspace']).toBe('ws-local-1');
+  expect(reloaded['beluga:last-workspace:ssh://host-1:8917']).toBeUndefined();
+  expect(reloaded['beluga:last-workspace:ssh://host-35:8917']).toBe('ws-35');
+
+  // Corrupt preferences JSON recovers cleanly to {} without failing GET or blocking future PATCH.
+  await writeFile(join(dataDir, 'desktop-preferences.json'), '{broken', 'utf8');
+  const corruptRes = await bridge2.handle(new Request(`${newOrigin}${DESKTOP_PREFERENCES_PATH}`));
+  expect(corruptRes?.status).toBe(200);
+  expect(await corruptRes?.json()).toEqual({});
 });

@@ -11,8 +11,8 @@ import {
   desktopShellEventSchema,
 } from '@workspace/protocol/host';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
+import { createProduct } from '../product.ts';
 import { ConnectionError, type SshInstallConsent } from './Connections.tsx';
-import { createProduct } from './product.ts';
 
 function eventData(data: string): unknown {
   try {

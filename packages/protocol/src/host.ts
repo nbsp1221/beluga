@@ -60,6 +60,7 @@ export const PROVIDERS_PATH = '/api/providers';
 export const AUTH_PATH = '/api/auth';
 export const DESKTOP_CONNECTIONS_PATH = '/api/desktop/connections';
 export const DESKTOP_NOTIFICATION_MODE_PATH = '/api/desktop/notification-mode';
+export const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
 export const desktopNotificationModeSchema = z.enum(['unfocused', 'always', 'off']);
 
 export type DesktopNotificationMode = z.infer<typeof desktopNotificationModeSchema>;
@@ -617,6 +618,46 @@ export const desktopShellEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string().min(1).max(128),
   }),
 ]);
+
+export const DESKTOP_MAX_WORKSPACE_PREFERENCES = 32;
+export const desktopPreferenceKeySchema = z.union([
+  z.enum([
+    'theme',
+    'beluga:busy-send-behavior',
+    'beluga.trajectory.duration',
+    'beluga:last-workspace',
+  ]),
+  z.string().regex(/^beluga:last-workspace:[^\s\0]{1,180}$/),
+]);
+export const desktopPreferenceValueSchema = z.string().max(256);
+
+export function isValidDesktopPreferenceEntry(key: string, value: string): boolean {
+  if (!desktopPreferenceKeySchema.safeParse(key).success || value.length > 256) {
+    return false;
+  }
+  if (key === 'theme') {
+    return value === 'dark' || value === 'light' || value === 'system';
+  }
+  if (key === 'beluga:busy-send-behavior') {
+    return value === 'queue' || value === 'stop-and-send';
+  }
+  if (key === 'beluga.trajectory.duration') {
+    return value === 'true' || value === 'false';
+  }
+  return value.length > 0;
+}
+
+export const desktopPreferencePatchSchema = z
+  .strictObject({
+    key: desktopPreferenceKeySchema,
+    value: desktopPreferenceValueSchema,
+  })
+  .refine((entry) => isValidDesktopPreferenceEntry(entry.key, entry.value), {
+    message: 'Invalid preference value.',
+  });
+
+export type DesktopPreferenceKey = z.infer<typeof desktopPreferenceKeySchema>;
+export type DesktopPreferencePatch = z.infer<typeof desktopPreferencePatchSchema>;
 
 export type HostStatus = z.infer<typeof hostStatusSchema>;
 export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
