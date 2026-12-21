@@ -1,8 +1,13 @@
-import { DESKTOP_PREFERENCES_PATH, isValidDesktopPreferenceEntry } from '@workspace/protocol/host';
+import {
+  DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX,
+  DESKTOP_PREFERENCES_PATH,
+  isValidDesktopPreferenceEntry,
+} from '@workspace/protocol/host';
 import { configurePreferenceStorage } from '@workspace/ui/lib/browser-storage';
 
 export async function hydrateDesktopPreferences(): Promise<() => void> {
   const cache = new Map<string, string>();
+  const synced = new Map<string, string>();
   try {
     const response = await fetch(DESKTOP_PREFERENCES_PATH, {
       signal: AbortSignal.timeout(3_000),
@@ -13,6 +18,7 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
         for (const [key, value] of Object.entries(data)) {
           if (typeof value === 'string' && isValidDesktopPreferenceEntry(key, value)) {
             cache.set(key, value);
+            synced.set(key, value);
           }
         }
       }
@@ -22,10 +28,21 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
   }
 
   const dirty = new Map<string, string>();
+  const failed = new Map<string, string>();
   const lifetime = new AbortController();
   let flushing = false;
 
   const isDisposed = () => lifetime.signal.aborted;
+
+  const isMostRecentDynamicKey = (targetKey: string) => {
+    let lastDynamic: string | undefined;
+    for (const entryKey of cache.keys()) {
+      if (entryKey.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
+        lastDynamic = entryKey;
+      }
+    }
+    return lastDynamic === targetKey;
+  };
 
   const flush = async () => {
     if (flushing || isDisposed()) {
@@ -40,15 +57,27 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
         }
         const [key, value] = entry;
         dirty.delete(key);
+        let saved = false;
         try {
-          await fetch(DESKTOP_PREFERENCES_PATH, {
+          const response = await fetch(DESKTOP_PREFERENCES_PATH, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ key, value }),
             signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]),
           });
+          saved = response.ok;
         } catch {
-          // Keep the value in memory when persistence is temporarily unavailable.
+          saved = false;
+        }
+        if (isDisposed()) {
+          break;
+        }
+        if (saved) {
+          synced.set(key, value);
+          failed.delete(key);
+        } else if (!dirty.has(key)) {
+          // Retain failed writes for the next flush without spinning in a retry loop.
+          failed.set(key, value);
         }
       }
     } finally {
@@ -67,10 +96,21 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
       if (!isValidDesktopPreferenceEntry(key, value)) {
         return;
       }
-      if (cache.get(key) === value) {
+      const isDynamic = key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX);
+      const alreadySynced =
+        cache.get(key) === value && synced.get(key) === value && !failed.has(key);
+      if (alreadySynced && (!isDynamic || isMostRecentDynamicKey(key))) {
         return;
       }
+      cache.delete(key);
       cache.set(key, value);
+      for (const [failedKey, failedValue] of failed) {
+        if (failedKey !== key && !dirty.has(failedKey)) {
+          dirty.set(failedKey, failedValue);
+        }
+      }
+      failed.clear();
+      dirty.delete(key);
       dirty.set(key, value);
       void flush();
     },
@@ -79,6 +119,7 @@ export async function hydrateDesktopPreferences(): Promise<() => void> {
   return () => {
     lifetime.abort();
     dirty.clear();
+    failed.clear();
     configurePreferenceStorage(undefined);
   };
 }

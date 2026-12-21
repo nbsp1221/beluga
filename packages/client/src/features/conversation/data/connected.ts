@@ -69,7 +69,7 @@ export function createConnectedConversation({
   let lastWorkspaceId = readPreference(workspaceStorageKey);
 
   const rememberWorkspace = (id: string | null) => {
-    if (!id || id === lastWorkspaceId) {
+    if (!id) {
       return;
     }
     lastWorkspaceId = id;

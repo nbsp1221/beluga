@@ -1054,3 +1054,65 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
   expect(corruptRes?.status).toBe(200);
   expect(await corruptRes?.json()).toEqual({});
 });
+
+test('desktop preferences accept 255-char SSH remote identities and preserve touched LRU workspaces', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-prefs-lru-'));
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+  const controller1 = new AbortController();
+  onTestFinished(() => controller1.abort());
+
+  const makeBridge = (origin: string, signal: AbortSignal) =>
+    createDesktopBridge({
+      dataDir,
+      localOrigin: origin,
+      authenticate: () => true,
+      emitNotify: () => Promise.resolve(),
+      signal,
+    });
+
+  const bridge1 = makeBridge(desktopOrigin, controller1.signal);
+
+  const patch = async (
+    bridge: ReturnType<typeof makeBridge>,
+    origin: string,
+    key: string,
+    value: string,
+  ) =>
+    bridge.handle(
+      new Request(`${origin}${DESKTOP_PREFERENCES_PATH}`, {
+        method: 'PATCH',
+        headers: { 'Origin': origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, value }),
+      }),
+    );
+
+  // Fill 32 dynamic remote keys, including a maximum-length 255-char SSH host alias (267-char identity).
+  const longRemoteKey = `beluga:last-workspace:ssh://${'a'.repeat(255)}:8917`;
+  expect((await patch(bridge1, desktopOrigin, longRemoteKey, 'ws-long'))?.status).toBe(200);
+  for (let i = 2; i <= 32; i += 1) {
+    const key = `beluga:last-workspace:ssh://host-${i}:8917`;
+    expect((await patch(bridge1, desktopOrigin, key, `ws-${i}`))?.status).toBe(200);
+  }
+
+  // Touch the oldest long-identity key with its unchanged workspace ID so it moves to the LRU tail.
+  expect((await patch(bridge1, desktopOrigin, longRemoteKey, 'ws-long'))?.status).toBe(200);
+
+  // Add a 33rd dynamic key: host-2 (now oldest) is evicted while the touched long-identity key survives.
+  expect(
+    (await patch(bridge1, desktopOrigin, 'beluga:last-workspace:ssh://host-33:8917', 'ws-33'))
+      ?.status,
+  ).toBe(200);
+
+  const newOrigin = 'http://127.0.0.1:45679';
+  const controller2 = new AbortController();
+  onTestFinished(() => controller2.abort());
+  const bridge2 = makeBridge(newOrigin, controller2.signal);
+  const reloadedRes = await bridge2.handle(new Request(`${newOrigin}${DESKTOP_PREFERENCES_PATH}`));
+  expect(reloadedRes?.status).toBe(200);
+  const reloaded = readJsonRecord(await reloadedRes?.json());
+  expect(reloaded[longRemoteKey]).toBe('ws-long');
+  expect(reloaded['beluga:last-workspace:ssh://host-2:8917']).toBeUndefined();
+  expect(reloaded['beluga:last-workspace:ssh://host-33:8917']).toBe('ws-33');
+});

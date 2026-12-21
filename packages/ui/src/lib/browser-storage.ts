@@ -37,6 +37,9 @@ export function writePreference(key: string, value: string): void {
     return;
   }
   try {
+    if (window.localStorage.getItem(key) === value) {
+      return;
+    }
     window.localStorage.setItem(key, value);
   } catch {
     // Preferences remain available in memory when storage is blocked or full.

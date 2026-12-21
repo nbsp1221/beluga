@@ -620,6 +620,7 @@ export const desktopShellEventSchema = z.discriminatedUnion('type', [
 ]);
 
 export const DESKTOP_MAX_WORKSPACE_PREFERENCES = 32;
+export const DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX = 'beluga:last-workspace:';
 export const desktopPreferenceKeySchema = z.union([
   z.enum([
     'theme',
@@ -627,7 +628,7 @@ export const desktopPreferenceKeySchema = z.union([
     'beluga.trajectory.duration',
     'beluga:last-workspace',
   ]),
-  z.string().regex(/^beluga:last-workspace:[^\s\0]{1,180}$/),
+  z.string().regex(/^beluga:last-workspace:[^\s\0]{1,512}$/),
 ]);
 export const desktopPreferenceValueSchema = z.string().max(256);
 

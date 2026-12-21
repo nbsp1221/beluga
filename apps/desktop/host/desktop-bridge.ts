@@ -2,6 +2,7 @@ import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX,
   DESKTOP_EVENTS_PATH,
   DESKTOP_MAX_WORKSPACE_PREFERENCES,
   DESKTOP_NOTIFICATION_MODE_PATH,
@@ -78,7 +79,6 @@ export function createDesktopBridge({
 
   const preferenceFile = 'desktop-notifications.json';
   const clientPreferencesFile = 'desktop-preferences.json';
-  const dynamicWorkspacePrefix = 'beluga:last-workspace:';
 
   function loadClientPreferences(): Map<string, string> {
     const raw: unknown = JSON.parse(readFileSync(join(dataDir, clientPreferencesFile), 'utf8'));
@@ -114,7 +114,7 @@ export function createDesktopBridge({
       return c.json({ error: 'Could not read desktop preferences.' }, 500);
     }
   });
-  app.patch(DESKTOP_PREFERENCES_PATH, bodyLimit({ maxSize: 1024 }), async (c) => {
+  app.patch(DESKTOP_PREFERENCES_PATH, bodyLimit({ maxSize: 2048 }), async (c) => {
     const patch = desktopPreferencePatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!patch.success) {
       return c.json({ error: 'Invalid preference update.' }, 400);
@@ -124,9 +124,9 @@ export function createDesktopBridge({
       const { key, value } = patch.data;
       current.delete(key);
       current.set(key, value);
-      if (key.startsWith(dynamicWorkspacePrefix)) {
+      if (key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
         const dynamicKeys = [...current.keys()].filter((item) =>
-          item.startsWith(dynamicWorkspacePrefix),
+          item.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX),
         );
         while (dynamicKeys.length > DESKTOP_MAX_WORKSPACE_PREFERENCES) {
           const oldest = dynamicKeys.shift();
