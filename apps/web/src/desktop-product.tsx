@@ -119,6 +119,28 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
         signal,
         onUnavailable: () => void syncConnectionStatuses(),
       }),
+    resync: async (host) => {
+      if (!host.runtime) {
+        return;
+      }
+      const conversation = host.runtime.get('conversation');
+      await Promise.all([
+        conversation.refreshCatalog?.(),
+        host.runtime
+          .get('agentPresets')
+          .refresh()
+          .catch(() => undefined),
+        host.runtime
+          .get('modelProviders')
+          .refresh()
+          .catch(() => undefined),
+      ]);
+      if (host.lifetime.signal.aborted) {
+        return;
+      }
+      notifier.resetHost(host.id);
+      conversation.activity?.reconnect?.();
+    },
     changed: () => {
       syncActiveActivity();
       rebuildSnapshot();

@@ -916,3 +916,182 @@ test('notification-driven Settings dismissal preserves unsaved Agent preset inst
     'Always explain trade-offs first.',
   );
 });
+
+test('Agent presets store keeps saving locked across remounts and recovers from 409 conflicts on reopen', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let presetVersion = 1;
+  let releaseDelayedSave: ((response: Response) => void) | undefined;
+  let holdNextPut = true;
+  const submittedPuts: Array<{ id: string; version: number; instructions: string }> = [];
+
+  const fetchHost: typeof fetch = async (input, init) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+      .pathname;
+    if (path === '/api/conversations') {
+      return Response.json({
+        workspaces: [{ id: 'ws-1', name: 'Repo', path: '/repo' }],
+        sessions: [
+          {
+            id: 's-1',
+            workspaceId: 'ws-1',
+            title: 'Alpha chat',
+            agentPresetId: 'alpha',
+            agentPresetName: 'Alpha',
+            agentPresetVersion: presetVersion,
+            agentPresetCapabilities: [],
+            runSettings: { model: 'test-model', effort: 'default' },
+            accessMode: 'read-only',
+            createdOrder: 1,
+            updatedAt: '2026-12-20T00:00:00.000Z',
+            pinnedAt: null,
+            archivedAt: null,
+          },
+        ],
+        models: [],
+        defaultModel: null,
+      });
+    }
+    if (path === '/api/agent-presets') {
+      return Response.json({
+        defaultPresetId: 'alpha',
+        capabilities: [],
+        presets: [
+          {
+            id: 'alpha',
+            name: 'Alpha',
+            description: 'First preset',
+            instructions: `Alpha v${presetVersion}`,
+            capabilities: [],
+            version: presetVersion,
+          },
+          {
+            id: 'beta',
+            name: 'Beta',
+            description: 'Second preset',
+            instructions: 'Beta v1',
+            capabilities: [],
+            version: 1,
+          },
+        ],
+      });
+    }
+    if (path.startsWith('/api/agent-presets/') && init?.method === 'PUT') {
+      const id = path.slice('/api/agent-presets/'.length);
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      const record =
+        typeof parsed === 'object' && parsed !== null
+          ? Object.fromEntries(Object.entries(parsed))
+          : {};
+      const name = typeof record.name === 'string' ? record.name : '';
+      const description = typeof record.description === 'string' ? record.description : '';
+      const instructionsText = typeof record.instructions === 'string' ? record.instructions : '';
+      const capabilities = Array.isArray(record.capabilities)
+        ? record.capabilities.filter((item): item is string => typeof item === 'string')
+        : [];
+      const version = typeof record.version === 'number' ? record.version : 0;
+      submittedPuts.push({ id, version, instructions: instructionsText });
+      if (holdNextPut) {
+        holdNextPut = false;
+        return new Promise<Response>((resolve) => {
+          releaseDelayedSave = resolve;
+        });
+      }
+      if (id === 'alpha' && version !== presetVersion) {
+        return Response.json(
+          { error: 'This preset has changed. Reopen it before saving.' },
+          { status: 409 },
+        );
+      }
+      presetVersion += 1;
+      return Response.json({
+        id,
+        name,
+        description,
+        instructions: instructionsText,
+        capabilities,
+        version: presetVersion,
+      });
+    }
+    if (path === '/api/providers') {
+      return Response.json({ providers: [] });
+    }
+    if (path === '/api/conversations/activity') {
+      return Response.json({});
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/s-1']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  // 1. Start saving Alpha, close & reopen Settings mid-flight: saving lock must persist across remount.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  const instructions = await screen.findByLabelText('Instructions');
+  await user.clear(instructions);
+  await user.type(instructions, 'Updated alpha');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  expect(screen.getByRole('button', { name: /Save preset/i })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  expect(await screen.findByRole('button', { name: /Save preset/i })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
+
+  // Finish the delayed save (advances Alpha to version 2).
+  presetVersion = 2;
+  releaseDelayedSave?.(
+    Response.json({
+      id: 'alpha',
+      name: 'Alpha',
+      description: 'First preset',
+      instructions: 'Updated alpha',
+      capabilities: [],
+      version: 2,
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Save preset' })).not.toHaveAttribute(
+      'aria-disabled',
+      'true',
+    ),
+  );
+
+  // 2. Another client advances Alpha to version 3: saving version 2 receives 409 Conflict.
+  presetVersion = 3;
+  const field = await screen.findByLabelText('Instructions');
+  await user.type(field, ' conflicting edit');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  expect(
+    await screen.findByText('This preset has changed. Reopen it before saving.'),
+  ).toBeInTheDocument();
+  expect(await screen.findByRole('button', { name: 'Reload latest' })).toBeInTheDocument();
+
+  // Closing Settings and reopening follows the Host's prescribed workflow and submits version 3.
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Agent presets' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Alpha' }));
+  expect(await screen.findByLabelText('Instructions')).toHaveValue('Alpha v3');
+  await user.click(screen.getByRole('button', { name: 'Save preset' }));
+  await waitFor(() => expect(submittedPuts.at(-1)).toMatchObject({ id: 'alpha', version: 3 }));
+});

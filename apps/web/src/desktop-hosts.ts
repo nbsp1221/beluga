@@ -85,12 +85,14 @@ export function toHostView(host: ManagedHost): DesktopHostView {
 export function createRemoteHosts({
   hosts,
   mount,
+  resync,
   changed,
   removed,
   reset,
 }: {
   hosts: Map<string, ManagedHost>;
   mount: (summary: DesktopConnectionSummary, signal: AbortSignal) => Promise<Runtime>;
+  resync?: (host: ManagedHost) => Promise<void>;
   changed: () => void;
   removed: (id: string) => void;
   reset: (id: string) => void;
@@ -219,10 +221,16 @@ export function createRemoteHosts({
     lifetime.signal.throwIfAborted();
     signal.throwIfAborted();
     revision++;
+    const wasMounted = Boolean(hosts.get(summary.id)?.runtime);
     const host = remember(summary);
     await ensureWorkspace(host, summary);
     signal.throwIfAborted();
     host.lifetime.signal.throwIfAborted();
+    if (wasMounted && host.runtime) {
+      await resync?.(host);
+      signal.throwIfAborted();
+      host.lifetime.signal.throwIfAborted();
+    }
   }
 
   async function reconnect(id: string) {
@@ -233,6 +241,7 @@ export function createRemoteHosts({
     const current = host.summary;
     await mutate(host, 'reconnect', async () => {
       // Only the Host knows if an SSH tunnel is still live. URL retries reuse the session.
+      const wasMounted = Boolean(host.runtime);
       let summary = current;
       if (current.kind === 'ssh') {
         try {
@@ -258,6 +267,9 @@ export function createRemoteHosts({
         remember(summary);
       }
       await ensureWorkspace(host, summary);
+      if (wasMounted && host.runtime && !host.lifetime.signal.aborted) {
+        await resync?.(host);
+      }
     });
   }
 

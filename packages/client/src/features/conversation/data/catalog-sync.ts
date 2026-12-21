@@ -272,8 +272,10 @@ export function createCatalogSync({
     }
   }
 
+  const hasPendingRefresh = () => pending && !signal.aborted;
+
   async function runRefreshLoop() {
-    while (pending && !signal.aborted) {
+    while (hasPendingRefresh()) {
       pending = false;
       const startedEpoch = mutationEpoch;
       let catalog: Awaited<ReturnType<typeof loadConversationCatalog>>;
@@ -288,6 +290,9 @@ export function createCatalogSync({
         if (isCancelledError(error)) {
           signal.throwIfAborted();
           pending = true;
+          continue;
+        }
+        if (hasPendingRefresh()) {
           continue;
         }
         throw error;

@@ -84,6 +84,12 @@ export function createConversationActivity(
         }
       };
     },
+    reconnect() {
+      stopStream?.();
+      if (observers > 0 && !signal.aborted) {
+        openStream();
+      }
+    },
     async acknowledge(id: string, submissionId: string) {
       await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}/read`, { submissionId }, 'PUT');
     },

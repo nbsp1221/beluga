@@ -3,7 +3,11 @@ import { type Runtime, createRuntime } from '@workspace/runtime';
 import { type TestContext, expect, test, vi } from 'vitest';
 import { type ManagedHost, createRemoteHosts } from './desktop-hosts.ts';
 import { createDesktopProduct } from './desktop-product.tsx';
-import { runBootstrapStream, subscribeDesktopEvents } from './desktop-remote-transport.ts';
+import {
+  createRemoteRuntime,
+  runBootstrapStream,
+  subscribeDesktopEvents,
+} from './desktop-remote-transport.ts';
 
 const ssh: DesktopConnectionSummary = {
   id: 'remote',
@@ -271,13 +275,26 @@ test('re-opening an existing URL connection preserves its ready runtime and retr
     status: 'connected',
   };
 
-  // Initial open mounts one runtime; re-opening the same Host-reused ID preserves it without DELETE.
-  await remote.open(urlHost, new AbortController().signal);
-  const firstRuntime = hosts.get('url-1')?.runtime;
+  // Initial open mounts one runtime; re-opening the same Host-reused ID preserves it and resyncs.
+  const resync = vi.fn(() => Promise.resolve());
+  const hostsWithResync = new Map<string, ManagedHost>();
+  const remoteWithResync = createRemoteHosts({
+    hosts: hostsWithResync,
+    mount,
+    resync,
+    changed: vi.fn(),
+    removed: vi.fn(),
+    reset: vi.fn(),
+  });
+  context.onTestFinished(() => remoteWithResync.dispose());
+  await remoteWithResync.open(urlHost, new AbortController().signal);
+  const firstRuntime = hostsWithResync.get('url-1')?.runtime;
   expect(firstRuntime).toBeDefined();
+  expect(resync).not.toHaveBeenCalled();
 
-  await remote.open(urlHost, new AbortController().signal);
-  expect(hosts.get('url-1')?.runtime).toBe(firstRuntime);
+  await remoteWithResync.open(urlHost, new AbortController().signal);
+  expect(hostsWithResync.get('url-1')?.runtime).toBe(firstRuntime);
+  expect(resync).toHaveBeenCalledOnce();
   expect(request).not.toHaveBeenCalled();
 
   // If initial mount failed, explicit reconnect recovers the same host ID in place.
@@ -293,5 +310,161 @@ test('re-opening an existing URL connection preserves its ready runtime and retr
   expect(hosts.get('url-2')?.workspace.state).toBe('failed');
   await remote.reconnect('url-2');
   expect(hosts.get('url-2')?.workspace.state).toBe('ready');
-  expect(hosts.size).toBe(2);
+  expect(hosts.size).toBe(1);
+});
+
+test('URL reauthentication refreshes lowered defaultAccessMode and restarts a 401-closed activity stream while preserving drafts', async ({
+  onTestFinished,
+}) => {
+  const remoteUrlSummary: DesktopConnectionSummary = {
+    id: 'url-1',
+    identity: 'https://remote.example',
+    kind: 'url',
+    label: 'https://remote.example',
+    address: 'https://remote.example',
+    status: 'connected',
+  };
+  let remoteDefaultAccessMode: 'full-access' | 'read-only' = 'full-access';
+  let remoteActivityAttempts = 0;
+  let remoteActivityStatus = 200;
+
+  const openSse = (payload: string) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`data: ${payload}\n\n`));
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+
+  vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+    const path = new URL(input instanceof Request ? input.url : input, window.location.origin)
+      .pathname;
+    if (path === '/api/desktop/connections/url-1/api/conversations') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-r', name: 'Remote', path: '/srv/repo' }],
+          sessions: [],
+          models: [],
+          defaultModel: null,
+          defaultAccessMode: remoteDefaultAccessMode,
+        }),
+      );
+    }
+    if (path === '/api/desktop/connections/url-1/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'default',
+          capabilities: [{ id: 'shell', name: 'Shell', description: 'Run shell', access: 'shell' }],
+          presets: [
+            {
+              id: 'default',
+              name: 'Standard',
+              description: 'Default',
+              instructions: 'Help',
+              capabilities: ['shell'],
+              version: 1,
+            },
+          ],
+        }),
+      );
+    }
+    if (path === '/api/desktop/connections/url-1/api/providers') {
+      return Promise.resolve(Response.json({ providers: [] }));
+    }
+    if (path === '/api/desktop/connections/url-1/api/conversations/activity') {
+      remoteActivityAttempts += 1;
+      if (remoteActivityStatus === 401) {
+        return Promise.resolve(Response.json({ error: 'Expired' }, { status: 401 }));
+      }
+      return Promise.resolve(
+        openSse(
+          JSON.stringify({
+            's-live': {
+              running: true,
+              lastActivityAt: '2026-12-21T00:00:00.000Z',
+            },
+          }),
+        ),
+      );
+    }
+    throw new Error(`Unexpected fetch: ${path}`);
+  });
+
+  const hosts = new Map<string, ManagedHost>();
+  const reset = vi.fn();
+  const remote = createRemoteHosts({
+    hosts,
+    mount: (summary, signal) =>
+      createRemoteRuntime({
+        summary,
+        desktopPlugin: { id: 'test-desktop', setup() {} },
+        signal,
+        onUnavailable: vi.fn(),
+      }),
+    resync: async (host) => {
+      if (!host.runtime) {
+        return;
+      }
+      const conversation = host.runtime.get('conversation');
+      await Promise.all([
+        conversation.refreshCatalog?.(),
+        host.runtime
+          .get('agentPresets')
+          .refresh()
+          .catch(() => undefined),
+        host.runtime
+          .get('modelProviders')
+          .refresh()
+          .catch(() => undefined),
+      ]);
+      reset(host.id);
+      conversation.activity?.reconnect?.();
+    },
+    changed: vi.fn(),
+    removed: vi.fn(),
+    reset,
+  });
+  onTestFinished(() => remote.dispose());
+
+  // 1. Mount remote URL runtime with full-access default and an active activity observer that hits 401.
+  await remote.open(remoteUrlSummary, new AbortController().signal);
+  const host = hosts.get('url-1');
+  const runtime = host?.runtime;
+  if (!runtime) {
+    throw new Error('Expected mounted remote runtime');
+  }
+  const conversation = runtime.get('conversation');
+  expect(conversation.getSnapshot().defaultAccessMode).toBe('full-access');
+
+  const draftId = conversation.initialSessionId;
+  if (!draftId) {
+    throw new Error('Expected initial draft session');
+  }
+  conversation.setDraft(draftId, 'Unsent remote draft');
+
+  const activity = conversation.activity;
+  if (!activity) {
+    throw new Error('Expected activity client');
+  }
+  remoteActivityStatus = 401;
+  const stopObserving = activity.observe();
+  onTestFinished(stopObserving);
+  await vi.waitFor(() => expect(remoteActivityAttempts).toBe(1));
+  await vi.waitFor(() => expect(activity.hasSnapshot()).toBe(false));
+
+  // 2. Remote Host lowers defaultAccessMode to read-only and session is reauthenticated in place.
+  remoteDefaultAccessMode = 'read-only';
+  remoteActivityStatus = 200;
+  await remote.open(remoteUrlSummary, new AbortController().signal);
+
+  expect(hosts.get('url-1')?.runtime).toBe(runtime);
+  expect(conversation.getSnapshot().sessions.find((s) => s.id === draftId)?.draft).toBe(
+    'Unsent remote draft',
+  );
+  expect(conversation.getSnapshot().defaultAccessMode).toBe('read-only');
+  expect(reset).toHaveBeenCalledWith('url-1');
+  await vi.waitFor(() => expect(activity.getSnapshot()['s-live']?.running).toBe(true));
+  expect(remoteActivityAttempts).toBe(2);
 });

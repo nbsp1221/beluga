@@ -1,7 +1,8 @@
 import type { Plugin } from '@workspace/runtime';
 import { Bot, Wrench } from 'lucide-react';
 import { BuiltInTools } from './built-in-tools.js';
-import { AgentPresetEditor, createPresetEditorDraftStore } from './editor.js';
+import { createPresetEditorDraftStore } from './draft-store.js';
+import { AgentPresetEditor } from './editor.js';
 
 export const agentPresetsClient: Plugin = {
   id: 'agent-presets',

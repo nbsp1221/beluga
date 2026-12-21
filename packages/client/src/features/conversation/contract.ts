@@ -140,6 +140,7 @@ export interface ConversationClient {
   readonly activity?: ReadStore<ConversationActivity> & {
     hasSnapshot(this: void): boolean;
     observe(this: void): () => void;
+    reconnect?(this: void): void;
     acknowledge(this: void, sessionId: string, submissionId: string): Promise<void>;
   };
   getSnapshot(this: void): ConversationSnapshot;
