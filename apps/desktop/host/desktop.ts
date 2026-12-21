@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { serve } from '@hono/node-server';
 import { createDesktopAuth, desktopSessionCookie } from '@workspace/host-plugins/auth/host';
 import { connectedHostOptions, createHost } from '@workspace/host-server';
+import { createDesktopBridge, parseShellCommand } from './desktop-bridge.js';
 import { createDesktopConnections } from './desktop-connections.js';
 
 export async function startDesktopHost(dataDir: string, webDir: string) {
@@ -15,11 +16,12 @@ export async function startDesktopHost(dataDir: string, webDir: string) {
   if ((await input.next()).value !== 'start') {
     throw new Error('Desktop Host did not receive its start command.');
   }
-  const shutdown = input.next();
   const token = randomBytes(32).toString('base64url');
   const mutations = new Set<Promise<Response>>();
+  const bridgeLifetime = new AbortController();
   let host: Awaited<ReturnType<typeof createHost>> | undefined;
   let connections: ReturnType<typeof createDesktopConnections> | undefined;
+  let bridge: ReturnType<typeof createDesktopBridge> | undefined;
   let stopping = false;
   const server = serve({
     hostname: '127.0.0.1',
@@ -27,6 +29,10 @@ export async function startDesktopHost(dataDir: string, webDir: string) {
     fetch(request) {
       if (!host || stopping) {
         return new Response(null, { status: 503 });
+      }
+      const desktopBridge = bridge?.handle(request);
+      if (desktopBridge) {
+        return desktopBridge;
       }
       const remote = connections?.handle(request);
       if (remote) {
@@ -53,11 +59,28 @@ export async function startDesktopHost(dataDir: string, webDir: string) {
     host = await createHost(
       await connectedHostOptions(dataDir, webDir, origin, createDesktopAuth(origin, token), true),
     );
-    connections = createDesktopConnections(origin, host.authenticate);
+    connections = createDesktopConnections(origin, host.authenticate, { dataDir });
+    bridge = createDesktopBridge({
+      dataDir,
+      localOrigin: origin,
+      authenticate: host.authenticate,
+      emitNotify: (message) => announce(message),
+      signal: bridgeLifetime.signal,
+    });
     await announce({ type: 'ready', origin, cookie: desktopSessionCookie, token });
     startupStage = undefined;
-    await shutdown;
+    for (;;) {
+      const next = await input.next();
+      if (next.done || next.value === 'shutdown') {
+        break;
+      }
+      const command = parseShellCommand(next.value);
+      if (command) {
+        bridge.dispatchShellEvent(command);
+      }
+    }
     stopping = true;
+    bridgeLifetime.abort();
     connections.stop();
     await Promise.allSettled(mutations);
     await host.abortConversations();
@@ -68,6 +91,7 @@ export async function startDesktopHost(dataDir: string, webDir: string) {
     throw error;
   } finally {
     stopping = true;
+    bridgeLifetime.abort();
     const closed = new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
@@ -82,7 +106,7 @@ export async function startDesktopHost(dataDir: string, webDir: string) {
   await announce({ type: 'stopped' });
 }
 
-function announce(message: Record<string, string>) {
+function announce(message: object) {
   return new Promise<void>((resolve, reject) => {
     process.stdout.write(`${JSON.stringify(message)}\n`, (error) =>
       error ? reject(error) : resolve(),

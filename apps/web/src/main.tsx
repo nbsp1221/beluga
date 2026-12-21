@@ -2,9 +2,9 @@ import type { Runtime } from '@workspace/runtime';
 import { Login, visitSite } from '@workspace/client/auth';
 import { ThemeProvider } from '@workspace/ui/components/theme-provider';
 import { TooltipProvider } from '@workspace/ui/components/tooltip';
-import { StrictMode, useLayoutEffect } from 'react';
+import { StrictMode, useEffect, useLayoutEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, MemoryRouter, useLocation } from 'react-router';
+import { BrowserRouter, MemoryRouter, useLocation, useNavigate } from 'react-router';
 import { App } from './App.tsx';
 import './index.css';
 
@@ -26,7 +26,10 @@ async function start() {
   }
   const root = createRoot(container);
 
-  const render = (product?: Runtime, desktop?: { id: string; path: string }) => {
+  const render = (
+    product?: Runtime,
+    desktop?: { id: string; path: string; navigationSeq?: number },
+  ) => {
     const content = product ? <App views={product.get('views')} /> : <Login />;
 
     root.render(
@@ -35,7 +38,14 @@ async function start() {
           <TooltipProvider delay={500}>
             {desktop ? (
               <MemoryRouter key={desktop.id} initialEntries={[desktop.path]}>
-                {trackRoute && <DesktopRoute id={desktop.id} track={trackRoute} />}
+                {trackRoute && (
+                  <DesktopRoute
+                    id={desktop.id}
+                    targetPath={desktop.path}
+                    navigationSeq={desktop.navigationSeq}
+                    track={trackRoute}
+                  />
+                )}
                 {content}
               </MemoryRouter>
             ) : (
@@ -51,14 +61,20 @@ async function start() {
   const product = desktopModule
     ? await (
         await desktopModule
-      ).createDesktopProduct(({ id, runtime, path }) => render(runtime, { id, path }))
+      ).createDesktopProduct(({ id, runtime, path, navigationSeq }) =>
+        render(runtime, { id, path, navigationSeq }),
+      )
     : login
       ? undefined
       : await (await import('./product.ts')).createProduct(connected);
 
   if (product && 'initial' in product) {
     trackRoute = product.trackRoute;
-    render(product.initial.runtime, { id: product.initial.id, path: product.initial.path });
+    render(product.initial.runtime, {
+      id: product.initial.id,
+      path: product.initial.path,
+      navigationSeq: product.initial.navigationSeq,
+    });
   } else {
     render(product);
   }
@@ -72,8 +88,30 @@ async function start() {
   });
 }
 
-function DesktopRoute({ id, track }: { id: string; track: (id: string, path: string) => void }) {
+function DesktopRoute({
+  id,
+  targetPath,
+  navigationSeq,
+  track,
+}: {
+  id: string;
+  targetPath: string;
+  navigationSeq?: number;
+  track: (id: string, path: string) => void;
+}) {
   const { pathname, search, hash } = useLocation();
+  const navigate = useNavigate();
+  const handledSeqRef = useRef(navigationSeq ?? 0);
+
+  useEffect(() => {
+    if (navigationSeq !== undefined && navigationSeq !== handledSeqRef.current) {
+      handledSeqRef.current = navigationSeq;
+      if (pathname + search + hash !== targetPath) {
+        void navigate(targetPath);
+      }
+    }
+  }, [hash, navigate, navigationSeq, pathname, search, targetPath]);
+
   useLayoutEffect(() => track(id, pathname + search + hash), [id, pathname, search, hash, track]);
   return null;
 }

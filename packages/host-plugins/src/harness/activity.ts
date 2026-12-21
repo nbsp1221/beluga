@@ -15,18 +15,39 @@ const recentIdleLimit = 20;
 
 export function observeConversationActivity(catalog: WorkspaceCatalog) {
   const running = new Map<string, { lastActivityAt: string; submissions: Set<string> }>();
+  const recentFailures = new Map<string, string>();
   const changes = new EventEmitter().setMaxListeners(0);
   const lifetime = new AbortController();
   let current = JSON.stringify(snapshot());
+
+  function recordFailure(sessionId: string, submissionId: string) {
+    recentFailures.delete(sessionId);
+    recentFailures.set(sessionId, submissionId);
+    while (recentFailures.size > recentIdleLimit) {
+      const oldest = recentFailures.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      recentFailures.delete(oldest);
+    }
+  }
 
   function snapshot(): ConversationActivity {
     const activity: ConversationActivity = Object.fromEntries(
       catalog
         .listActivity([...running.keys()], recentIdleLimit)
-        .map(({ sessionId, lastActivityAt, unreadCompletion }) => [
-          sessionId,
-          { running: false, lastActivityAt, unreadCompletion },
-        ]),
+        .map(({ sessionId, lastActivityAt, unreadCompletion }) => {
+          const lastFailure = recentFailures.get(sessionId);
+          return [
+            sessionId,
+            {
+              running: false,
+              lastActivityAt,
+              unreadCompletion,
+              ...(lastFailure ? { lastFailure } : {}),
+            },
+          ];
+        }),
     );
     for (const [id, { lastActivityAt }] of running) {
       activity[id] = { ...activity[id], running: true, lastActivityAt };
@@ -57,6 +78,7 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
     }
 
     if (event.type === 'submission_running') {
+      recentFailures.delete(id);
       const submissions = running.get(id)?.submissions ?? new Set<string>();
       submissions.add(event.submissionId);
       running.set(id, { lastActivityAt: event.timestamp, submissions });
@@ -66,6 +88,11 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
       active?.submissions.delete(event.submissionId);
       if (active?.submissions.size === 0) {
         running.delete(id);
+      }
+      if (event.outcome === 'failed') {
+        recordFailure(id, event.submissionId);
+      } else if (event.outcome === 'completed') {
+        recentFailures.delete(id);
       }
       catalog.recordActivity(
         id,

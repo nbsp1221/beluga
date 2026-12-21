@@ -1,5 +1,5 @@
 use crate::process::{self, HostProcess};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, BufReader, Write},
     os::windows::io::OwnedHandle,
@@ -22,12 +22,32 @@ pub struct Ready {
     pub token: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostNotification {
+    pub id: i32,
+    pub title: String,
+    pub body: String,
+    pub host_id: String,
+    pub session_id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Message {
     Ready(Ready),
     Failed { stage: StartupFailure },
+    Notify(HostNotification),
     Stopped,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCommand<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    host_id: &'a str,
+    session_id: &'a str,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -58,6 +78,7 @@ impl LocalHost {
         entry: &Path,
         data: &Path,
         web: &Path,
+        on_notify: impl Fn(HostNotification) + Send + 'static,
     ) -> Result<Self, StartupFailure> {
         let (mut process, output, mut diagnostics) =
             process::spawn(node, entry, data, web).map_err(|_| StartupFailure::Process)?;
@@ -66,13 +87,21 @@ impl LocalHost {
             // Stdout contains the local session credential. Never log or replay it.
             let mut sender = Some(sender);
             for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let report = match serde_json::from_str(&line) {
-                    Ok(Message::Ready(ready)) => Ok(ready),
-                    Ok(Message::Failed { stage }) => Err(stage),
-                    _ => continue,
-                };
-                if let Some(sender) = sender.take() {
-                    let _ = sender.send(report);
+                match serde_json::from_str::<Message>(&line) {
+                    Ok(Message::Ready(ready)) => {
+                        if let Some(sender) = sender.take() {
+                            let _ = sender.send(Ok(ready));
+                        }
+                    }
+                    Ok(Message::Failed { stage }) => {
+                        if let Some(sender) = sender.take() {
+                            let _ = sender.send(Err(stage));
+                        }
+                    }
+                    Ok(Message::Notify(notification)) => {
+                        on_notify(notification);
+                    }
+                    Ok(Message::Stopped) | Err(_) => continue,
                 }
             }
         });
@@ -95,6 +124,16 @@ impl LocalHost {
 
     pub fn waiter(&self) -> io::Result<OwnedHandle> {
         self.process.waiter()
+    }
+
+    pub fn send_open(&mut self, host_id: &str, session_id: &str) -> io::Result<()> {
+        let payload = serde_json::to_string(&OpenCommand {
+            kind: "open",
+            host_id,
+            session_id,
+        })
+        .map_err(io::Error::other)?;
+        writeln!(self.process.input, "{payload}")
     }
 
     pub fn stop(mut self) -> io::Result<()> {
@@ -132,5 +171,44 @@ impl Ready {
                 .token
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_notify_message_and_serializes_open_command() {
+        let parsed: Message = serde_json::from_str(
+            r#"{"type":"notify","id":7,"title":"Chat","body":"Response ready","hostId":"local","sessionId":"s-1"}"#,
+        )
+        .expect("valid notify json");
+        match parsed {
+            Message::Notify(notif) => {
+                assert_eq!(
+                    notif,
+                    HostNotification {
+                        id: 7,
+                        title: "Chat".into(),
+                        body: "Response ready".into(),
+                        host_id: "local".into(),
+                        session_id: "s-1".into(),
+                    }
+                );
+            }
+            _ => panic!("expected notify variant"),
+        }
+
+        let command = serde_json::to_string(&OpenCommand {
+            kind: "open",
+            host_id: "remote-1",
+            session_id: "sess-9",
+        })
+        .expect("valid open json");
+        assert_eq!(
+            command,
+            r#"{"type":"open","hostId":"remote-1","sessionId":"sess-9"}"#
+        );
     }
 }

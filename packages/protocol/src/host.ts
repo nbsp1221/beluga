@@ -59,6 +59,13 @@ export const AGENT_PRESETS_PATH = '/api/agent-presets';
 export const PROVIDERS_PATH = '/api/providers';
 export const AUTH_PATH = '/api/auth';
 export const DESKTOP_CONNECTIONS_PATH = '/api/desktop/connections';
+export const DESKTOP_NOTIFICATION_MODE_PATH = '/api/desktop/notification-mode';
+export const desktopNotificationModeSchema = z.enum(['unfocused', 'always', 'off']);
+
+export type DesktopNotificationMode = z.infer<typeof desktopNotificationModeSchema>;
+
+export const DESKTOP_NOTIFY_PATH = '/api/desktop/notify';
+export const DESKTOP_EVENTS_PATH = '/api/desktop/events';
 export const DESKTOP_SSH_HOSTS_PATH = `${DESKTOP_CONNECTIONS_PATH}/ssh-hosts`;
 export const DESKTOP_SSH_BOOTSTRAP_PATH = `${DESKTOP_CONNECTIONS_PATH}/ssh/bootstrap`;
 export const DEFAULT_REMOTE_PORT = 8917;
@@ -150,6 +157,7 @@ export const conversationActivitySchema = z.record(
     running: z.boolean(),
     lastActivityAt: z.iso.datetime(),
     unreadCompletion: z.string().optional(),
+    lastFailure: z.string().optional(),
   }),
 );
 
@@ -545,7 +553,7 @@ export const desktopConnectionSummarySchema = z.object({
   address: z.string().min(1),
   identity: z.string().min(1),
   remotePort: z.number().int().min(1).max(65535).optional(),
-  status: z.enum(['connected', 'disconnected']),
+  status: z.enum(['connecting', 'connected', 'disconnected']),
   disconnectReason: z.string().optional(),
   remoteVersion: z.string().optional(),
   lingerEnabled: z.boolean().optional(),
@@ -580,12 +588,6 @@ export const desktopConnectionStreamEventSchema = z.discriminatedUnion('type', [
     message: z.string(),
   }),
   z.object({
-    type: z.literal('ready'),
-    bootstrapId: z.string(),
-    remoteVersion: z.string().optional(),
-    lingerEnabled: z.boolean().optional(),
-  }),
-  z.object({
     type: z.literal('connected'),
     connection: desktopConnectionSummarySchema,
   }),
@@ -597,11 +599,28 @@ export const desktopConnectionStreamEventSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+export const desktopNotificationRequestSchema = z.strictObject({
+  title: z.string().trim().min(1).max(120),
+  body: z.string().trim().min(1).max(240),
+  hostId: z.string().min(1).max(128),
+  sessionId: z.string().min(1).max(128),
+});
+
+export const desktopShellEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('open'),
+    hostId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(128),
+  }),
+]);
+
 export type HostStatus = z.infer<typeof hostStatusSchema>;
 export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
 export type SshHostsResponse = z.infer<typeof sshHostsResponseSchema>;
 export type DesktopConnectionSummary = z.infer<typeof desktopConnectionSummarySchema>;
 export type DesktopConnectionsList = z.infer<typeof desktopConnectionsListSchema>;
+export type DesktopNotificationRequest = z.infer<typeof desktopNotificationRequestSchema>;
+export type DesktopShellEvent = z.infer<typeof desktopShellEventSchema>;
 export type SshBootstrapStage = z.infer<typeof sshBootstrapStageSchema>;
 export type DesktopConnectionStreamEvent = z.infer<typeof desktopConnectionStreamEventSchema>;
 export type WorkspaceFolders = z.infer<typeof workspaceFoldersSchema>;

@@ -434,7 +434,9 @@ export async function runSshBootstrap(options: {
   const script = buildRemoteBootstrapScript({ remotePort, allowInstall });
 
   return new Promise((resolve, reject) => {
+    const deadline = AbortSignal.timeout(bootstrapTimeoutMs);
     const child = spawn(binary, args, {
+      signal: AbortSignal.any([signal, deadline]),
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -443,57 +445,6 @@ export async function runSshBootstrap(options: {
     let stdout = '';
     let stderr = '';
     let lineBuffer = '';
-    let settled = false;
-
-    const timeout = setTimeout(() => {
-      if (!settled) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Ignore.
-        }
-        finishError(
-          new SshError(`Remote bootstrap on "${host}" timed out.`, 504, stderr.trim() || undefined),
-        );
-      }
-    }, bootstrapTimeoutMs);
-
-    const onAbort = () => {
-      if (!settled) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Ignore.
-        }
-        finishError(new SshError(`SSH connection to "${host}" was cancelled.`, 502));
-      }
-    };
-
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    const cleanup = () => {
-      clearTimeout(timeout);
-      signal.removeEventListener('abort', onAbort);
-    };
-
-    const finishError = (error: SshError) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    const finishSuccess = (result: SshBootstrapResult) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(result);
-    };
-
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length < maxOutputBytes) {
@@ -527,27 +478,30 @@ export async function runSshBootstrap(options: {
     });
 
     child.once('error', (error: NodeJS.ErrnoException) => {
-      finishError(classifySshStderr(host, stderr, error.code));
+      if (deadline.aborted) {
+        reject(
+          new SshError(`Remote bootstrap on "${host}" timed out.`, 504, stderr.trim() || undefined),
+        );
+      } else {
+        reject(signal.aborted ? error : classifySshStderr(host, stderr, error.code));
+      }
     });
 
-    child.once('exit', (code) => {
-      if (settled) {
-        return;
-      }
+    child.once('close', (code) => {
       if (code !== 0) {
         const trimmedErr = stderr.trim();
         const classified = classifySshStderr(host, stderr);
         if (classified.message !== `SSH connection to "${host}" failed.` || !trimmedErr) {
-          finishError(classified);
+          reject(classified);
           return;
         }
-        finishError(new SshError(`Could not start Beluga on "${host}".`, 502, trimmedErr));
+        reject(new SshError(`Could not start Beluga on "${host}".`, 502, trimmedErr));
         return;
       }
       try {
-        finishSuccess(parseBootstrapStdout(stdout));
+        resolve(parseBootstrapStdout(stdout));
       } catch (error) {
-        finishError(
+        reject(
           error instanceof SshError
             ? error
             : new SshError(

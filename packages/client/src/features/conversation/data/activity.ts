@@ -13,7 +13,8 @@ export function createConversationActivity(
   fetchHost: typeof fetch,
   request: HostRequest,
 ) {
-  const { getSnapshot, subscribe, publish } = createStore<ConversationActivity>({});
+  const empty: ConversationActivity = {};
+  const { getSnapshot, subscribe, publish } = createStore<{ activity?: ConversationActivity }>({});
   let observers = 0;
   let stopStream: (() => void) | undefined;
 
@@ -43,7 +44,7 @@ export function createConversationActivity(
 
     stream.onmessage = ({ data }: MessageEvent<string>) => {
       try {
-        publish(conversationActivitySchema.parse(JSON.parse(data)));
+        publish({ activity: conversationActivitySchema.parse(JSON.parse(data)) });
       } catch {
         close();
       }
@@ -63,7 +64,8 @@ export function createConversationActivity(
   }
 
   return {
-    getSnapshot,
+    getSnapshot: () => getSnapshot().activity ?? empty,
+    hasSnapshot: () => getSnapshot().activity !== undefined,
     subscribe,
     observe() {
       observers++;

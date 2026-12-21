@@ -22,7 +22,9 @@ import {
   ConnectionError,
   type SshConnectOutcome,
   SshConnectionTab,
+  type SshFeedback,
   type SshInstallConsent,
+  matchesSshHost,
 } from './connections-ssh.tsx';
 
 export { type SshConnectOutcome, type SshInstallConsent, ConnectionError };
@@ -53,36 +55,29 @@ export function Connections({
 
   const [tab, setTab] = useState<string>(connectSsh ? 'ssh' : 'url');
   const [anyBusy, setAnyBusy] = useState(false);
-  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<SshFeedback | null>(null);
   const [rowError, setRowError] = useState('');
   const operationRef = useRef<AbortController>(null);
-  const activeOpsRef = useRef(new Set<AbortController>());
+  // An explicit bootstrap owns progress, consent and diagnostics for this host and port.
+  const editingPort = feedback?.remotePort;
+  const editing =
+    feedback && editingPort
+      ? remoteHosts.find((host) => matchesSshHost(host, feedback.target, editingPort))
+      : undefined;
 
-  useEffect(() => {
-    const ops = activeOpsRef.current;
-    return () => {
-      for (const op of ops) {
-        op.abort();
-      }
-      ops.clear();
-    };
-  }, []);
-
-  const abortActive = () => {
-    for (const op of activeOpsRef.current) {
-      op.abort();
+  function clearFeedback(id: string) {
+    setRowError('');
+    if (editing?.id === id) {
+      setFeedback(null);
     }
-    activeOpsRef.current.clear();
-  };
+  }
+
+  useEffect(() => () => operationRef.current?.abort(), []);
 
   const trackOperation = (controller: AbortController) => {
     operationRef.current = controller;
-    activeOpsRef.current.add(controller);
     return () => {
-      activeOpsRef.current.delete(controller);
-      if (operationRef.current === controller) {
-        operationRef.current = null;
-      }
+      operationRef.current = null;
     };
   };
 
@@ -93,16 +88,16 @@ export function Connections({
         isLocalActive={isLocalActive}
         remoteHosts={remoteHosts}
         anyBusy={anyBusy}
-        rowBusyId={rowBusyId}
         rowError={rowError}
+        editingId={tab === 'ssh' ? editing?.id : undefined}
         onOpenLocal={() => {
-          abortActive();
+          operationRef.current?.abort();
           void selectLocal().catch(() => setRowError('Could not open this computer. Try again.'));
         }}
         onOpenHost={
           selectHost
             ? (id) => {
-                abortActive();
+                operationRef.current?.abort();
                 selectHost(id);
               }
             : undefined
@@ -110,28 +105,20 @@ export function Connections({
         onReconnect={
           reconnectHost
             ? (host) => {
-                setRowError('');
-                setRowBusyId(host.id);
-                void reconnectHost(host.id)
-                  .catch((cause: unknown) =>
-                    setRowError(
-                      cause instanceof Error
-                        ? cause.message
-                        : `Could not reconnect to ${host.label}.`,
-                    ),
-                  )
-                  .finally(() => setRowBusyId(null));
+                clearFeedback(host.id);
+                void reconnectHost(host.id);
               }
             : undefined
         }
         onDisconnect={
           disconnectHost
             ? (host) => {
-                setRowError('');
-                setRowBusyId(host.id);
-                void disconnectHost(host.id)
-                  .catch(() => setRowError(`Could not disconnect ${host.label}.`))
-                  .finally(() => setRowBusyId(null));
+                clearFeedback(host.id);
+                void disconnectHost(host.id).catch((error: unknown) =>
+                  setRowError(
+                    error instanceof Error ? error.message : `Could not disconnect ${host.label}.`,
+                  ),
+                );
               }
             : undefined
         }
@@ -148,6 +135,8 @@ export function Connections({
             <TabsContent value="ssh">
               <SshConnectionTab
                 activeId={activeId}
+                feedback={feedback}
+                setFeedback={setFeedback}
                 remoteHosts={remoteHosts}
                 anyBusy={anyBusy}
                 operationRef={operationRef}
@@ -191,8 +180,8 @@ function ActiveHostsSection({
   isLocalActive,
   remoteHosts,
   anyBusy,
-  rowBusyId,
   rowError,
+  editingId,
   onOpenLocal,
   onOpenHost,
   onReconnect,
@@ -202,8 +191,8 @@ function ActiveHostsSection({
   isLocalActive: boolean;
   remoteHosts: readonly DesktopHostView[];
   anyBusy: boolean;
-  rowBusyId: string | null;
   rowError: string;
+  editingId?: string;
   onOpenLocal: () => void;
   onOpenHost?: (id: string) => void;
   onReconnect?: (host: DesktopHostView) => void;
@@ -240,17 +229,21 @@ function ActiveHostsSection({
 
           {remoteHosts.map((host) => {
             const isCurrent = host.id === activeId;
-            const isRowBusy = rowBusyId === host.id;
+            const isRowBusy = host.busy;
+            const isConnecting =
+              host.status === 'connecting' || (host.status === 'connected' && host.ready === false);
             const isDisconnected = host.status === 'disconnected';
             const subtitle =
               host.kind === 'ssh'
                 ? `SSH · 127.0.0.1:${host.remotePort ?? DEFAULT_REMOTE_PORT}`
                 : host.address;
-            const statusText = isDisconnected
-              ? 'Disconnected'
-              : isCurrent
-                ? 'Current connection'
-                : 'Connected';
+            const statusText = isConnecting
+              ? 'Connecting…'
+              : isDisconnected
+                ? 'Disconnected'
+                : isCurrent
+                  ? 'Current connection'
+                  : 'Connected';
 
             return (
               <li key={host.id} className="flex min-w-0 flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
@@ -262,10 +255,17 @@ function ActiveHostsSection({
                         aria-hidden="true"
                       />
                       <FieldTitle className="truncate">{host.label}</FieldTitle>
-                      <span
-                        className={`size-1.5 shrink-0 rounded-full ${isDisconnected ? 'bg-warning' : 'bg-primary'}`}
-                        aria-hidden="true"
-                      />
+                      {isConnecting ? (
+                        <Spinner
+                          className="size-3 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span
+                          className={`size-1.5 shrink-0 rounded-full ${isDisconnected ? 'bg-warning' : 'bg-primary'}`}
+                          aria-hidden="true"
+                        />
+                      )}
                     </div>
                     <FieldDescription className="truncate tabular-nums">
                       {subtitle} · {statusText}
@@ -273,7 +273,7 @@ function ActiveHostsSection({
                     </FieldDescription>
                   </FieldContent>
                   <div className="flex shrink-0 items-center gap-1.5 self-center">
-                    {isDisconnected && host.kind === 'ssh' && onReconnect && (
+                    {isDisconnected && onReconnect && (
                       <Button
                         type="button"
                         variant="outline"
@@ -281,11 +281,10 @@ function ActiveHostsSection({
                         disabled={isRowBusy || anyBusy}
                         onClick={() => onReconnect(host)}
                       >
-                        {isRowBusy && <Spinner data-icon="inline-start" aria-hidden="true" />}
                         Reconnect
                       </Button>
                     )}
-                    {!isDisconnected && !isCurrent && onOpenHost && (
+                    {!isConnecting && !isDisconnected && !isCurrent && onOpenHost && (
                       <Button
                         type="button"
                         variant="outline"
@@ -301,7 +300,7 @@ function ActiveHostsSection({
                         type="button"
                         variant="ghost"
                         className="touch-target text-muted-foreground hover:text-foreground"
-                        disabled={isRowBusy}
+                        disabled={isRowBusy || (host.id === editingId && anyBusy)}
                         onClick={() => onDisconnect(host)}
                       >
                         Disconnect
@@ -309,8 +308,8 @@ function ActiveHostsSection({
                     )}
                   </div>
                 </Field>
-                {isDisconnected && host.disconnectReason && (
-                  <p className="text-xs text-warning">{host.disconnectReason}</p>
+                {isDisconnected && host.id !== editingId && host.disconnectReason && (
+                  <FieldError>{host.disconnectReason}</FieldError>
                 )}
                 {host.kind === 'ssh' && host.lingerEnabled === false && (
                   <p className="text-xs text-muted-foreground">

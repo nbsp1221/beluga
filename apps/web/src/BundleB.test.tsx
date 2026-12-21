@@ -97,6 +97,7 @@ function createHarness({
         mode,
         initialSessionId: sessions[0]?.id,
         activity: {
+          hasSnapshot: () => true,
           getSnapshot: () => activity,
           subscribe: (listener) => {
             activityListeners.add(listener);

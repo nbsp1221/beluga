@@ -148,6 +148,8 @@ function GeneralSettings({ views }: { views?: ViewRegistry }) {
         </FieldGroup>
       </FieldSet>
 
+      <OptionalSlot views={views} name="settings-general-notifications" fallback={null} />
+
       <FieldSet>
         <FieldLegend>Keyboard</FieldLegend>
         <FieldGroup>

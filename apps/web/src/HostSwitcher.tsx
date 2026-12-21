@@ -25,7 +25,9 @@ export interface DesktopHostView {
   label: string;
   address: string;
   remotePort?: number;
-  status: 'connected' | 'disconnected';
+  status: 'connecting' | 'connected' | 'disconnected';
+  ready?: boolean;
+  busy?: boolean;
   disconnectReason?: string;
   remoteVersion?: string;
   lingerEnabled?: boolean;
@@ -45,9 +47,7 @@ export function HostSwitcher({
   onReconnect: (id: string) => Promise<void>;
 }) {
   const { closeDrawer, openSettings } = useLayout();
-  const [reconnecting, setReconnecting] = useState(false);
-  const [reconnectError, setReconnectError] = useState('');
-
+  const [retryId, setRetryId] = useState<string>();
   // Keep the sidebar untouched when only the local Host is present.
   if (hosts.length <= 1) {
     return null;
@@ -56,27 +56,17 @@ export function HostSwitcher({
   const active = hosts.find((host) => host.id === activeId) ?? hosts[0];
 
   const otherHosts = hosts.filter((host) => host.id !== active.id);
+  const otherConnecting = otherHosts.some(
+    (host) => host.status === 'connecting' || (host.status === 'connected' && host.ready === false),
+  );
   const otherRunning = otherHosts.some((host) => host.runningCount > 0);
   const otherUnread = !otherRunning && otherHosts.some((host) => host.unreadCount > 0);
   const disconnected = active.status === 'disconnected';
   const ActiveIcon = active.kind === 'local' ? Monitor : Server;
 
-  async function handleReconnect() {
-    if (reconnecting) {
-      return;
-    }
-    setReconnectError('');
-    setReconnecting(true);
-    try {
-      await onReconnect(active.id);
-    } catch (error) {
-      setReconnectError(
-        error instanceof Error ? error.message : `Could not reconnect to ${active.label}.`,
-      );
-    } finally {
-      setReconnecting(false);
-    }
-  }
+  const retry = hosts.find(
+    (host) => host.id === retryId && host.id !== active.id && host.status === 'disconnected',
+  );
 
   return (
     <div className="flex shrink-0 flex-col gap-1.5">
@@ -99,10 +89,12 @@ export function HostSwitcher({
             {disconnected && (
               <AlertTriangle className="size-3.5 text-warning" aria-label="Disconnected" />
             )}
-            {!disconnected && otherRunning && (
+            {!disconnected && (otherRunning || otherConnecting) && (
               <Spinner
                 className="size-3 text-muted-foreground"
-                aria-label="Activity on another host"
+                aria-label={
+                  otherConnecting ? 'Connecting to another host' : 'Activity on another host'
+                }
               />
             )}
             {!disconnected && otherUnread && (
@@ -118,13 +110,22 @@ export function HostSwitcher({
           {hosts.map((host) => {
             const Icon = host.kind === 'local' ? Monitor : Server;
             const selected = host.id === active.id;
+            const isConnecting =
+              host.status === 'connecting' || (host.status === 'connected' && host.ready === false);
+            const canSelect = host.ready !== false;
             return (
               <DropdownMenuItem
                 key={host.id}
+                disabled={isConnecting || host.busy}
                 className="flex touch-target items-center justify-between gap-2"
                 onClick={() => {
-                  onSelect(host.id);
-                  closeDrawer();
+                  setRetryId(canSelect ? undefined : host.id);
+                  if (canSelect) {
+                    onSelect(host.id);
+                    closeDrawer();
+                  } else if (host.status === 'disconnected') {
+                    void onReconnect(host.id);
+                  }
                 }}
               >
                 <span className="flex min-w-0 items-center gap-2">
@@ -132,8 +133,15 @@ export function HostSwitcher({
                   <span className="truncate">{host.label}</span>
                 </span>
                 <span className="flex shrink-0 items-center gap-1.5">
-                  {host.status === 'disconnected' ? (
-                    <span className="text-xs text-warning">Disconnected</span>
+                  {isConnecting ? (
+                    <>
+                      <Spinner className="size-3 text-muted-foreground" aria-hidden="true" />
+                      <span className="text-xs text-muted-foreground">Connecting…</span>
+                    </>
+                  ) : host.status === 'disconnected' ? (
+                    <span className="text-xs text-warning">
+                      {canSelect ? 'Disconnected' : 'Reconnect'}
+                    </span>
                   ) : host.runningCount > 0 ? (
                     <Spinner className="size-3 text-muted-foreground" aria-label="Running" />
                   ) : host.unreadCount > 0 ? (
@@ -157,31 +165,29 @@ export function HostSwitcher({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {retry?.disconnectReason && (
+        <p role="alert" className="px-1 text-xs text-destructive">
+          {retry.disconnectReason}
+        </p>
+      )}
       {disconnected && (
         <div role="alert" className="flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-muted-foreground">
+            <span className="min-w-0 wrap-anywhere text-muted-foreground">
               {active.disconnectReason || 'Connection lost'}
             </span>
-            {active.kind === 'ssh' && (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="touch-target shrink-0"
-                disabled={reconnecting}
-                onClick={() => void handleReconnect()}
-              >
-                {reconnecting ? (
-                  <Spinner className="size-3" aria-hidden="true" />
-                ) : (
-                  <RefreshCw className="size-3" aria-hidden="true" />
-                )}
-                Reconnect
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="touch-target shrink-0"
+              disabled={active.busy}
+              onClick={() => void onReconnect(active.id)}
+            >
+              <RefreshCw className="size-3" aria-hidden="true" />
+              Reconnect
+            </Button>
           </div>
-          {reconnectError && <p className="text-destructive">{reconnectError}</p>}
         </div>
       )}
     </div>

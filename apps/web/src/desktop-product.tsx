@@ -2,48 +2,32 @@ import type { Plugin, Runtime } from '@workspace/runtime';
 import {
   type ConversationActivity,
   DESKTOP_CONNECTIONS_PATH,
-  DESKTOP_SSH_BOOTSTRAP_PATH,
-  type DesktopConnectionSummary,
   conversationActivitySchema,
-  desktopConnectionStreamEventSchema,
-  desktopConnectionSummarySchema,
-  desktopConnectionsListSchema,
 } from '@workspace/protocol/host';
-import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { Network } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import { createStore } from 'zustand/vanilla';
-import {
-  ConnectionError,
-  Connections,
-  type SshConnectOutcome,
-  type SshInstallConsent,
-} from './Connections.tsx';
+import { Connections, type SshConnectOutcome } from './Connections.tsx';
 import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
+import { ManagedHost, createRemoteHosts, toHostView } from './desktop-hosts.ts';
+import {
+  DesktopNotificationsSettingsField,
+  createDesktopNotifier,
+  createNotificationSettings,
+} from './desktop-notifications.tsx';
+import {
+  createRemoteRuntime,
+  parseConnectionResponse,
+  runBootstrapStream,
+  subscribeDesktopEvents,
+} from './desktop-remote-transport.ts';
 import { createProduct } from './product.ts';
 
 export interface DesktopTarget {
   id: string;
   runtime: Runtime;
   path: string;
-}
-
-interface ManagedHost {
-  id: string;
-  kind: 'local' | 'url' | 'ssh';
-  label: string;
-  address: string;
-  identity: string;
-  remotePort?: number;
-  status: 'connected' | 'disconnected';
-  disconnectReason?: string;
-  remoteVersion?: string;
-  lingerEnabled?: boolean;
-  runtime: Runtime;
-  path: string;
-  runningCount: number;
-  unreadCount: number;
-  stopObserving?: () => void;
+  navigationSeq?: number;
 }
 
 interface HostSnapshot {
@@ -51,13 +35,22 @@ interface HostSnapshot {
   hosts: readonly DesktopHostView[];
 }
 
+const fastPollMs = 1500;
+const idlePollMs = 5000;
+
 export async function createDesktopProduct(publish: (target: DesktopTarget) => void) {
   const hosts = new Map<string, ManagedHost>();
-  let activeId = 'local';
-  const hostStore = createStore<HostSnapshot>(() => ({ activeId: 'local', hosts: [] }));
-  let disposed = false;
 
-  const isDisposed = () => disposed;
+  const lifetime = new AbortController();
+  const settings = createNotificationSettings();
+  const notifier = createDesktopNotifier(settings);
+  let activeId = 'local';
+  let navigationSeq = 0;
+  let statusTimer: number | undefined;
+  let polling = false;
+  const hostStore = createStore<HostSnapshot>(() => ({ activeId: 'local', hosts: [] }));
+
+  const isDisposed = () => lifetime.signal.aborted;
 
   const rebuildSnapshot = () => {
     hostStore.setState(
@@ -70,36 +63,235 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
   };
 
   const subscribe = (listener: () => void) => hostStore.subscribe(() => listener());
-
   const getSnapshot = () => hostStore.getState();
 
   const syncActiveActivity = () => {
     for (const host of hosts.values()) {
-      if (host.id !== activeId && host.stopObserving) {
+      if ((host.id !== activeId || host.status !== 'connected') && host.stopObserving) {
         host.stopObserving();
         host.stopObserving = undefined;
       }
     }
     const active = hosts.get(activeId);
-    if (active && !active.stopObserving) {
-      attachActivityObserver(active, rebuildSnapshot);
+    if (active?.runtime && active.status === 'connected' && !active.stopObserving) {
+      attachActivityObserver(active, notifier, rebuildSnapshot);
     }
   };
 
-  const pollBackgroundActivity = () => pollInactiveActivities(hosts, () => activeId, isDisposed);
+  const pollBackgroundActivity = () =>
+    pollInactiveActivities(hosts, () => activeId, isDisposed, notifier);
 
-  const syncConnectionStatuses = async () => {
-    if (isDisposed() || hosts.size <= 1) {
+  const scheduleNextPoll = () => {
+    if (isDisposed()) {
       return;
     }
-    const statusChanged = await pollRemoteStatuses(hosts);
-    const activityChanged = await pollBackgroundActivity();
-    if (!isDisposed() && (statusChanged || activityChanged)) {
+    if (statusTimer !== undefined) {
+      window.clearTimeout(statusTimer);
+    }
+    const hasPending = [...hosts.values()].some((host) => host.status === 'connecting');
+    statusTimer = window.setTimeout(
+      () => {
+        void syncConnectionStatuses();
+      },
+      hasPending ? fastPollMs : idlePollMs,
+    );
+  };
+
+  const desktopPlugin = createDesktopUiPlugin({
+    settings,
+    subscribe,
+    getSnapshot,
+    connectUrl,
+    connectSsh,
+    selectHost,
+    selectLocal,
+    reconnectHost: (id) => remotes.reconnect(id),
+    disconnectHost: (id) => remotes.disconnect(id),
+  });
+
+  const remotes = createRemoteHosts({
+    hosts,
+    mount: (summary, signal) =>
+      createRemoteRuntime({
+        summary,
+        desktopPlugin,
+        signal,
+        onUnavailable: () => void syncConnectionStatuses(),
+      }),
+    changed: () => {
+      syncActiveActivity();
       rebuildSnapshot();
+    },
+    reset: (id) => notifier.resetHost(id),
+    removed: (id) => {
+      if (id === activeId) {
+        activate('local');
+      }
+    },
+  });
+
+  const syncConnectionStatuses = async () => {
+    if (isDisposed() || polling) {
+      return;
+    }
+    polling = true;
+    try {
+      await remotes.refresh();
+      if (await pollBackgroundActivity()) {
+        rebuildSnapshot();
+      }
+    } finally {
+      polling = false;
+      scheduleNextPoll();
     }
   };
 
-  const desktopPlugin: Plugin = {
+  const localRuntime = await createProduct(true, { plugins: [desktopPlugin] });
+  const localHost = new ManagedHost(
+    {
+      id: 'local',
+      kind: 'local',
+      label: 'This computer',
+      address: 'local',
+      identity: 'local',
+      status: 'connected',
+    },
+    localRuntime,
+  );
+  localHost.path = window.location.pathname + window.location.search;
+  hosts.set('local', localHost);
+  syncActiveActivity();
+  rebuildSnapshot();
+
+  void syncConnectionStatuses();
+  subscribeDesktopEvents(lifetime.signal, (event) => {
+    openSession(event.hostId, event.sessionId);
+  });
+
+  function activate(id: string, bumpNavigation = false) {
+    const target = hosts.get(id);
+    if (!target?.runtime) {
+      return;
+    }
+    activeId = target.id;
+    if (bumpNavigation) {
+      navigationSeq += 1;
+    }
+    syncActiveActivity();
+    rebuildSnapshot();
+    publish({ id: target.id, runtime: target.runtime, path: target.path, navigationSeq });
+    if (hosts.size > 1) {
+      void pollBackgroundActivity().then((changed) => {
+        if (!isDisposed() && changed) {
+          rebuildSnapshot();
+        }
+      });
+    }
+  }
+
+  function openSession(hostId: string, sessionId: string) {
+    const target = hosts.get(hostId);
+    if (!target?.runtime) {
+      return;
+    }
+    target.path = `/chat/${encodeURIComponent(sessionId)}`;
+    activate(hostId, true);
+  }
+
+  function selectHost(id: string) {
+    if (hosts.get(id)?.runtime && id !== activeId) {
+      activate(id);
+    }
+  }
+
+  function selectLocal() {
+    activate('local');
+    return Promise.resolve();
+  }
+
+  async function connectUrl(address: string, code: string, signal: AbortSignal) {
+    const response = await fetch(DESKTOP_CONNECTIONS_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'url', address, code }),
+      signal,
+    });
+    const summary = await parseConnectionResponse(response);
+    await remotes.open(summary, signal);
+    activate(summary.id);
+  }
+
+  async function connectSsh({
+    host,
+    remotePort,
+    allowInstall,
+    signal,
+    onStage,
+  }: {
+    host: string;
+    remotePort: number;
+    allowInstall: boolean;
+    signal: AbortSignal;
+    onStage: (message: string) => void;
+  }): Promise<SshConnectOutcome> {
+    const boot = await runBootstrapStream({ host, remotePort, allowInstall, signal, onStage });
+    if (boot.status === 'consent') {
+      return boot;
+    }
+    await remotes.open(boot.connection, signal);
+    activate(boot.connection.id);
+    return { status: 'connected' };
+  }
+
+  return {
+    initial: { id: localHost.id, runtime: localRuntime, path: localHost.path, navigationSeq },
+    trackRoute: (id: string, path: string) => {
+      const target = hosts.get(id);
+      if (target) {
+        target.path = path;
+      }
+    },
+    async dispose() {
+      lifetime.abort();
+      if (statusTimer !== undefined) {
+        window.clearTimeout(statusTimer);
+      }
+      await remotes.dispose();
+      localHost.stopObserving?.();
+      await localRuntime.dispose();
+      hosts.clear();
+    },
+  };
+}
+
+function createDesktopUiPlugin({
+  settings,
+  subscribe,
+  getSnapshot,
+  connectUrl,
+  connectSsh,
+  selectHost,
+  selectLocal,
+  reconnectHost,
+  disconnectHost,
+}: {
+  settings: ReturnType<typeof createNotificationSettings>;
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => HostSnapshot;
+  connectUrl: (address: string, code: string, signal: AbortSignal) => Promise<void>;
+  connectSsh: (options: {
+    host: string;
+    remotePort: number;
+    allowInstall: boolean;
+    signal: AbortSignal;
+    onStage: (message: string) => void;
+  }) => Promise<SshConnectOutcome>;
+  selectHost: (id: string) => void;
+  selectLocal: () => Promise<void>;
+  reconnectHost: (id: string) => Promise<void>;
+  disconnectHost: (id: string) => Promise<void>;
+}): Plugin {
+  return {
     id: 'desktop-connections',
     requires: ['destinations', 'views'] as const,
     setup(context) {
@@ -144,237 +336,23 @@ export async function createDesktopProduct(publish: (target: DesktopTarget) => v
         }),
       );
       context.onDispose(context.get('views').register('conversation-sidebar-header', SwitcherView));
-    },
-  };
-
-  const localRuntime = await createProduct(true, { plugins: [desktopPlugin] });
-  const localHost: ManagedHost = {
-    id: 'local',
-    kind: 'local',
-    label: 'This computer',
-    address: 'local',
-    identity: 'local',
-    status: 'connected',
-    runtime: localRuntime,
-    path: window.location.pathname + window.location.search,
-    runningCount: 0,
-    unreadCount: 0,
-  };
-  hosts.set('local', localHost);
-  syncActiveActivity();
-  rebuildSnapshot();
-
-  const statusTimer = window.setInterval(() => {
-    void syncConnectionStatuses();
-  }, 5000);
-
-  function activate(id: string) {
-    const target = hosts.get(id);
-    if (!target) {
-      return;
-    }
-    activeId = target.id;
-    syncActiveActivity();
-    rebuildSnapshot();
-    publish({ id: target.id, runtime: target.runtime, path: target.path });
-    if (hosts.size > 1) {
-      void pollBackgroundActivity().then((changed) => {
-        if (!isDisposed() && changed) {
-          rebuildSnapshot();
-        }
-      });
-    }
-  }
-
-  function selectHost(id: string) {
-    if (hosts.has(id) && id !== activeId) {
-      activate(id);
-    }
-  }
-
-  function selectLocal() {
-    activate('local');
-    return Promise.resolve();
-  }
-
-  async function mountRemoteConnection(summary: DesktopConnectionSummary, signal: AbortSignal) {
-    const runtime = await createRemoteRuntime({
-      summary,
-      desktopPlugin,
-      signal,
-      onUnavailable: () => void syncConnectionStatuses(),
-    });
-    if (isDisposed()) {
-      await disposeRemote(runtime, summary.id);
-      return;
-    }
-    const replaced = [...hosts.values()].filter(
-      (existing) => existing.kind !== 'local' && existing.identity === summary.identity,
-    );
-    const managed: ManagedHost = {
-      id: summary.id,
-      kind: summary.kind,
-      label: summary.label,
-      address: summary.address,
-      identity: summary.identity,
-      remotePort: summary.remotePort,
-      status: summary.status,
-      disconnectReason: summary.disconnectReason,
-      remoteVersion: summary.remoteVersion,
-      lingerEnabled: summary.lingerEnabled,
-      runtime,
-      path: '/chat',
-      runningCount: 0,
-      unreadCount: 0,
-    };
-    hosts.set(summary.id, managed);
-    for (const existing of replaced) {
-      hosts.delete(existing.id);
-      existing.stopObserving?.();
-      existing.stopObserving = undefined;
-    }
-    activate(summary.id);
-    await Promise.allSettled(
-      replaced.map((existing) => disposeRemote(existing.runtime, existing.id)),
-    );
-  }
-
-  async function connectUrl(address: string, code: string, signal: AbortSignal) {
-    const response = await fetch(DESKTOP_CONNECTIONS_PATH, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'url', address, code }),
-      signal,
-    });
-    const summary = await parseConnectionResponse(response);
-    await mountRemoteConnection(summary, signal);
-  }
-
-  async function connectSsh({
-    host,
-    remotePort,
-    allowInstall,
-    signal,
-    onStage,
-  }: {
-    host: string;
-    remotePort: number;
-    allowInstall: boolean;
-    signal: AbortSignal;
-    onStage: (message: string) => void;
-  }): Promise<SshConnectOutcome> {
-    const boot = await runBootstrapStream({ host, remotePort, allowInstall, signal, onStage });
-    if (boot.status === 'consent') {
-      return boot;
-    }
-
-    onStage(`Opening secure tunnel to ${host}…`);
-    const response = await fetch(DESKTOP_CONNECTIONS_PATH, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'ssh', host, remotePort, bootstrapId: boot.bootstrapId }),
-      signal,
-    });
-    const summary = await parseConnectionResponse(response);
-    await mountRemoteConnection(summary, signal);
-    return { status: 'connected' };
-  }
-
-  async function reconnectHost(id: string) {
-    const existing = hosts.get(id);
-    if (!existing || existing.kind !== 'ssh') {
-      return;
-    }
-    const response = await fetch(`${DESKTOP_CONNECTIONS_PATH}/${id}/reconnect`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    const summary = await parseConnectionResponse(response);
-    if (isDisposed() || hosts.get(id) !== existing) {
-      return;
-    }
-    existing.status = summary.status;
-    existing.disconnectReason = summary.disconnectReason;
-    existing.remoteVersion = summary.remoteVersion;
-    existing.lingerEnabled = summary.lingerEnabled;
-    if (id === activeId) {
-      existing.stopObserving?.();
-      existing.stopObserving = undefined;
-      syncActiveActivity();
-    } else {
-      void pollBackgroundActivity().then((changed) => {
-        if (!isDisposed() && changed) {
-          rebuildSnapshot();
-        }
-      });
-    }
-    rebuildSnapshot();
-  }
-
-  async function removeHostLocally(id: string, releaseBackend: boolean) {
-    const target = hosts.get(id);
-    if (!target || target.kind === 'local') {
-      return;
-    }
-    hosts.delete(id);
-    target.stopObserving?.();
-    target.stopObserving = undefined;
-    if (activeId === id) {
-      activate('local');
-    } else {
-      rebuildSnapshot();
-    }
-    if (releaseBackend) {
-      await disposeRemote(target.runtime, id);
-    } else {
-      await target.runtime.dispose();
-    }
-  }
-
-  async function disconnectHost(id: string) {
-    await removeHostLocally(id, true);
-  }
-
-  return {
-    initial: { id: localHost.id, runtime: localHost.runtime, path: localHost.path },
-    trackRoute: (id: string, path: string) => {
-      const target = hosts.get(id);
-      if (target) {
-        target.path = path;
-      }
-    },
-    async dispose() {
-      disposed = true;
-      window.clearInterval(statusTimer);
-      const remotes = [...hosts.values()].filter((host) => host.kind !== 'local');
-      for (const remote of remotes) {
-        remote.stopObserving?.();
-      }
-      localHost.stopObserving?.();
-      await Promise.allSettled([
-        ...remotes.map((remote) => disposeRemote(remote.runtime, remote.id)),
-        localHost.runtime.dispose(),
-      ]);
-      hosts.clear();
+      context.onDispose(
+        context
+          .get('views')
+          .register('settings-general-notifications', () => (
+            <DesktopNotificationsSettingsField settings={settings} />
+          )),
+      );
     },
   };
 }
 
-function toHostView(host: ManagedHost): DesktopHostView {
-  return {
-    id: host.id,
-    kind: host.kind,
-    label: host.label,
-    address: host.address,
-    remotePort: host.remotePort,
-    status: host.status,
-    disconnectReason: host.disconnectReason,
-    remoteVersion: host.remoteVersion,
-    lingerEnabled: host.lingerEnabled,
-    runningCount: host.runningCount,
-    unreadCount: host.unreadCount,
-  };
+function resolveSessionTitle(host: ManagedHost, sessionId: string): string {
+  const session = host.runtime
+    ?.get('conversation')
+    .getSnapshot()
+    .sessions.find((item) => item.id === sessionId);
+  return session?.title?.trim() || 'New session';
 }
 
 function countActivity(snapshot: ConversationActivity): {
@@ -400,6 +378,7 @@ async function pollInactiveActivities(
   hosts: Map<string, ManagedHost>,
   getActiveId: () => string,
   isDisposed: () => boolean,
+  notifier: ReturnType<typeof createDesktopNotifier>,
 ): Promise<boolean> {
   if (isDisposed() || hosts.size <= 1) {
     return false;
@@ -435,6 +414,7 @@ async function pollInactiveActivities(
       ) {
         return false;
       }
+      void notifier.observe(host, parsed.data, (sessionId) => resolveSessionTitle(host, sessionId));
       const { runningCount, unreadCount } = countActivity(parsed.data);
       if (host.runningCount !== runningCount || host.unreadCount !== unreadCount) {
         host.runningCount = runningCount;
@@ -447,14 +427,24 @@ async function pollInactiveActivities(
   return results.some((result) => result.status === 'fulfilled' && result.value);
 }
 
-function attachActivityObserver(host: ManagedHost, onChange: () => void) {
-  const activityStore = host.runtime.get('conversation').activity;
+function attachActivityObserver(
+  host: ManagedHost,
+  notifier: ReturnType<typeof createDesktopNotifier>,
+  onChange: () => void,
+) {
+  const activityStore = host.runtime?.get('conversation').activity;
   if (!activityStore) {
     return;
   }
 
   const updateCounts = () => {
-    const { runningCount, unreadCount } = countActivity(activityStore.getSnapshot());
+    const snapshot = activityStore.getSnapshot();
+    if (activityStore.hasSnapshot()) {
+      void notifier.observe(host, snapshot, (sessionId) => resolveSessionTitle(host, sessionId));
+    } else {
+      notifier.resetHost(host.id);
+    }
+    const { runningCount, unreadCount } = countActivity(snapshot);
     if (host.runningCount !== runningCount || host.unreadCount !== unreadCount) {
       host.runningCount = runningCount;
       host.unreadCount = unreadCount;
@@ -464,231 +454,9 @@ function attachActivityObserver(host: ManagedHost, onChange: () => void) {
 
   const stopStream = activityStore.observe();
   const stopSub = activityStore.subscribe(updateCounts);
-  updateCounts();
   host.stopObserving = () => {
     stopSub();
     stopStream();
   };
-}
-
-async function pollRemoteStatuses(hosts: Map<string, ManagedHost>): Promise<boolean> {
-  try {
-    const response = await fetch(DESKTOP_CONNECTIONS_PATH);
-    if (!response.ok) {
-      return false;
-    }
-    const parsed = desktopConnectionsListSchema.safeParse(await response.json());
-    if (!parsed.success) {
-      return false;
-    }
-    const byId = new Map(parsed.data.connections.map((item) => [item.id, item]));
-    let changed = false;
-    for (const host of hosts.values()) {
-      if (host.kind === 'local') {
-        continue;
-      }
-      const remote = byId.get(host.id);
-      const nextStatus = remote?.status ?? 'disconnected';
-      const nextReason =
-        remote?.disconnectReason ??
-        (remote ? undefined : `Connection to "${host.label}" is no longer active.`);
-      const resetActivity =
-        nextStatus === 'disconnected' && (host.runningCount !== 0 || host.unreadCount !== 0);
-      if (host.status !== nextStatus || host.disconnectReason !== nextReason || resetActivity) {
-        host.status = nextStatus;
-        host.disconnectReason = nextReason;
-        if (nextStatus === 'disconnected') {
-          host.runningCount = 0;
-          host.unreadCount = 0;
-        }
-        changed = true;
-      }
-    }
-    return changed;
-  } catch {
-    return false;
-  }
-}
-
-async function createRemoteRuntime({
-  summary,
-  desktopPlugin,
-  signal,
-  onUnavailable,
-}: {
-  summary: DesktopConnectionSummary;
-  desktopPlugin: Plugin;
-  signal: AbortSignal;
-  onUnavailable: () => void;
-}) {
-  const prefix = DESKTOP_CONNECTIONS_PATH + '/' + summary.id;
-  let staging = true;
-  let runtime: Runtime | undefined;
-  try {
-    runtime = await createProduct(true, {
-      prefix,
-      workspaceStorageKey: 'beluga:last-workspace:' + summary.identity,
-      hostLabel: summary.label,
-      plugins: [desktopPlugin],
-      async fetchHost(input, init) {
-        const request = new Request(
-          typeof input === 'string' ? new URL(input, window.location.origin) : input,
-          init,
-        );
-        const url = new URL(request.url);
-        if (url.origin !== window.location.origin) {
-          throw new Error('The API request belongs to another Host.');
-        }
-        if (!url.pathname.startsWith(prefix + '/api/')) {
-          if (!url.pathname.startsWith('/api/')) {
-            throw new Error('Invalid Host API request.');
-          }
-          url.pathname = prefix + url.pathname;
-        }
-        const response = await fetch(url, {
-          ...init,
-          method: request.method,
-          headers: request.headers,
-          body: init?.body ?? (request.body ? await request.arrayBuffer() : undefined),
-          signal: staging
-            ? AbortSignal.any([request.signal, signal, AbortSignal.timeout(10_000)])
-            : request.signal,
-        });
-        if (response.status === 503 || response.status === 401) {
-          onUnavailable();
-        }
-        return response;
-      },
-    });
-    signal.throwIfAborted();
-    staging = false;
-    return runtime;
-  } catch {
-    await disposeRemote(runtime, summary.id);
-    throw new ConnectionError(
-      'Could not load the remote workspace. Check the server and try again.',
-    );
-  }
-}
-
-async function runBootstrapStream({
-  host,
-  remotePort,
-  allowInstall,
-  signal,
-  onStage,
-}: {
-  host: string;
-  remotePort: number;
-  allowInstall: boolean;
-  signal: AbortSignal;
-  onStage: (message: string) => void;
-}): Promise<
-  { status: 'consent'; consent: SshInstallConsent } | { status: 'ready'; bootstrapId: string }
-> {
-  const bootstrapResponse = await fetch(DESKTOP_SSH_BOOTSTRAP_PATH, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ host, remotePort, allowInstall }),
-    signal,
-  });
-  if (!bootstrapResponse.ok) {
-    throw await readConnectionError(bootstrapResponse, `Could not connect to "${host}".`);
-  }
-  if (!bootstrapResponse.body) {
-    throw new ConnectionError(`Could not read SSH bootstrap status for "${host}".`);
-  }
-  const reader = bootstrapResponse.body
-    .pipeThrough(new TextDecoderStream())
-    .pipeThrough(new EventSourceParserStream())
-    .getReader();
-  let bootstrapId: string | undefined;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      const data = value.data.trim();
-      if (!data) {
-        continue;
-      }
-      const parsed = desktopConnectionStreamEventSchema.safeParse(JSON.parse(data));
-      if (!parsed.success) {
-        continue;
-      }
-      const event = parsed.data;
-      if (event.type === 'stage') {
-        onStage(event.message);
-      } else if (event.type === 'consent') {
-        await reader.cancel().catch(() => undefined);
-        return {
-          status: 'consent',
-          consent: {
-            host: event.host,
-            remotePort,
-            nodeVersion: event.nodeVersion,
-            installDir: event.installDir,
-            packageSpec: event.packageSpec,
-            message: event.message,
-          },
-        };
-      } else if (event.type === 'error') {
-        await reader.cancel().catch(() => undefined);
-        throw new ConnectionError(event.message, false, event.details);
-      } else if (event.type === 'ready') {
-        bootstrapId = event.bootstrapId;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (!bootstrapId) {
-    throw new ConnectionError(`SSH bootstrap for "${host}" ended unexpectedly.`);
-  }
-  return { status: 'ready', bootstrapId };
-}
-
-async function parseConnectionResponse(response: Response): Promise<DesktopConnectionSummary> {
-  if (!response.ok) {
-    throw await readConnectionError(response, 'Could not connect to the server.');
-  }
-  const parsed = desktopConnectionSummarySchema.safeParse(await response.json().catch(() => null));
-  if (!parsed.success) {
-    throw new ConnectionError('The desktop Host returned an invalid connection.');
-  }
-  return parsed.data;
-}
-
-async function readConnectionError(response: Response, fallback: string) {
-  const result: unknown = await response.json().catch(() => undefined);
-  const message =
-    result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
-      ? result.error
-      : fallback;
-  const details =
-    result &&
-    typeof result === 'object' &&
-    'details' in result &&
-    typeof result.details === 'string'
-      ? result.details
-      : undefined;
-  return new ConnectionError(message, response.status === 401, details);
-}
-
-async function disposeRemote(runtime: Runtime | undefined, id: string) {
-  const results = await Promise.allSettled([
-    runtime?.dispose(),
-    fetch(DESKTOP_CONNECTIONS_PATH + '/' + id, {
-      method: 'DELETE',
-      signal: AbortSignal.timeout(10_000),
-    }).then((response) => {
-      if (!response.ok) {
-        throw new Error('Could not release remote connection.');
-      }
-    }),
-  ]);
-  if (results.some(({ status }) => status === 'rejected')) {
-    console.warn('Could not finish cleaning up the previous desktop connection.');
-  }
+  updateCounts();
 }

@@ -313,6 +313,9 @@ __BELUGA_BOOTSTRAP_END__
 
 test('classifySshStderr maps common OpenSSH failure classes to actionable messages', () => {
   expect(classifySshStderr('devbox', '', 'ENOENT').message).toMatch(/OpenSSH client/i);
+  const timeout = classifySshStderr('devbox', 'Connection timed out during banner exchange');
+  expect(timeout.status).toBe(504);
+  expect(timeout.message).toMatch(/timed out/i);
   expect(classifySshStderr('devbox', 'Host key verification failed.').message).toContain(
     'Run "ssh devbox" once in a terminal',
   );
