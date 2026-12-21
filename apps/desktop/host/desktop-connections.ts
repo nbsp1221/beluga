@@ -75,6 +75,7 @@ interface Connection {
   remoteOrigin: string;
   token: string;
   status: 'connecting' | 'connected' | 'disconnected';
+  retained: boolean;
   disconnectReason?: string;
   remoteVersion?: string;
   lingerEnabled?: boolean;
@@ -144,10 +145,18 @@ function remoteCookieName(identity: string) {
   return 'beluga_remote_' + createHash('sha256').update(identity).digest('hex');
 }
 
-function sshConnection(state: ConnectionsState, host: string, remotePort: number) {
+function sshConnection(
+  state: ConnectionsState,
+  host: string,
+  remotePort: number,
+  retained = false,
+) {
   const identity = sshIdentity(host, remotePort);
   const existing = [...state.active.values()].find((item) => item.identity === identity);
   if (existing) {
+    if (retained) {
+      existing.retained = true;
+    }
     return existing;
   }
   const connection: Connection = {
@@ -161,6 +170,7 @@ function sshConnection(state: ConnectionsState, host: string, remotePort: number
     remoteOrigin: '',
     token: '',
     status: 'connecting',
+    retained,
     lifecycle: new AbortController(),
   };
   state.active.set(connection.id, connection);
@@ -186,7 +196,7 @@ export function createDesktopConnections(
 
   // Seed saved SSH connections as connecting and restore them asynchronously without blocking startup.
   for (const saved of state.savedStore.load()) {
-    const connection = sshConnection(state, saved.host, saved.remotePort);
+    const connection = sshConnection(state, saved.host, saved.remotePort, true);
     void reconnectSshConnection(connection, state, { signal: AbortSignal.timeout(15_000) });
   }
 
@@ -385,6 +395,7 @@ async function handleUrlConnect(c: Context, state: ConnectionsState) {
       remoteOrigin: origin,
       token: authResult.session.token,
       status: 'connected',
+      retained: true,
       lifecycle: new AbortController(),
     };
     state.active.set(id, connection);
@@ -429,8 +440,47 @@ async function reconnectSshConnection(
       options,
     );
   }
-  if (summarize(connection).status === 'connected') {
-    return { ok: true, summary: summarize(connection) };
+  if (!current && summarize(connection).status === 'connected') {
+    const checkedToken = connection.token;
+    const probeSignal = AbortSignal.any([
+      options.signal,
+      connection.lifecycle.signal,
+      AbortSignal.timeout(3_000),
+    ]);
+    let healthy = false;
+    try {
+      const verified = await verifySshSession(
+        connection.transportOrigin,
+        connection.remoteOrigin,
+        checkedToken,
+        probeSignal,
+      );
+      if (verified.ok) {
+        if (connection.token === checkedToken) {
+          connection.token = verified.session.token;
+        }
+        healthy = true;
+      }
+    } catch {
+      healthy = false;
+    }
+    if (connection.lifecycle.signal.aborted || state.active.get(connection.id) !== connection) {
+      return { ok: false, status: 404, error: 'Connection is no longer available.' };
+    }
+    if (options.signal.aborted) {
+      return interrupted(connection.label, options.signal);
+    }
+    if (healthy) {
+      return { ok: true, summary: summarize(connection) };
+    }
+    // A concurrent reconnect may have already refreshed the session while our probe ran.
+    if (connection.token !== checkedToken && summarize(connection).status === 'connected') {
+      return { ok: true, summary: summarize(connection) };
+    }
+    if (!connection.attempt && connection.token === checkedToken) {
+      connection.status = 'disconnected';
+    }
+    return reconnectSshConnection(connection, state, options);
   }
   connection.attempt ??= startSshAttempt(connection, state, remotePort, allowInstall);
   return connection.attempt.wait(options, true);
@@ -467,11 +517,7 @@ function startSshAttempt(
       if (!outcome.ok) {
         connection.status = 'disconnected';
         connection.disconnectReason = outcome.error;
-        if (
-          !state.savedStore
-            .load()
-            .some((item) => sshIdentity(item.host, item.remotePort) === connection.identity)
-        ) {
+        if (!connection.retained) {
           state.active.delete(connection.id);
         }
       }
@@ -536,7 +582,10 @@ async function runSshAttempt(
           422,
         );
       }
-      const message = `Install ${bootstrap.packageSpec} into ${bootstrap.installDir} on "${connection.label}" and start the Host?`;
+      const message =
+        bootstrap.target === 'service'
+          ? `Install the remote beluga.service systemd unit on "${connection.label}" and start the Host?`
+          : `Install ${bootstrap.packageSpec} into ${bootstrap.installDir} on "${connection.label}" and start the Host?`;
       return {
         ok: false,
         status: 422,
@@ -583,6 +632,7 @@ async function runSshAttempt(
     connection.remoteVersion = bootstrap.remoteVersion ?? connection.remoteVersion;
     connection.lingerEnabled = bootstrap.lingerEnabled ?? connection.lingerEnabled;
     connection.status = 'connected';
+    connection.retained = true;
     connection.disconnectReason = undefined;
     connection.unsubscribeTunnel = tunnel.onClose((reason) => {
       if (connection.tunnel === tunnel) {

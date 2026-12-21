@@ -586,3 +586,278 @@ test('notification opt-out survives a new desktop Host origin', async ({ onTestF
     expect(await (await request(desktopOrigin))?.json()).toBe('always');
   }
 });
+
+test('reconnect re-bootstraps when the remote Host is unavailable behind a live SSH tunnel and reuses healthy hosts', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-ssh-health-'));
+  onTestFinished(() =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  let bootstrapCalls = 0;
+  let remoteAlive = true;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL) => {
+      if (!remoteAlive) {
+        return Promise.reject(new TypeError('connect ECONNREFUSED'));
+      }
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/api/auth/visit')) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 204,
+            headers: {
+              'Set-Cookie': `beluga_session=${validToken}; Max-Age=86400; HttpOnly`,
+            },
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    }),
+  );
+
+  const service = createDesktopConnections(desktopOrigin, () => true, {
+    dataDir,
+    runSshBootstrap: () => {
+      bootstrapCalls += 1;
+      remoteAlive = true;
+      return Promise.resolve({
+        outcome: 'ready',
+        remoteBind: '127.0.0.1',
+        remoteOrigin: 'http://127.0.0.1:8917',
+        sessionToken: validToken,
+        sessionMaxAge: 86400,
+      });
+    },
+    openSshTunnel: () => Promise.resolve(fakeTunnel()),
+  });
+  onTestFinished(() => service.stop());
+
+  const initial = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/ssh/bootstrap`, {
+      method: 'POST',
+      headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'devbox', remotePort: 8917 }),
+    }),
+  );
+  expect(initial?.status).toBe(200);
+  expect(await initial?.text()).toContain('"type":"connected"');
+  expect(bootstrapCalls).toBe(1);
+
+  const listRes = await service.handle(new Request(`${desktopOrigin}${connectionsBase}`));
+  const id = readConnections(await listRes?.json())[0]?.id;
+  expect(id).toBeTruthy();
+
+  // Healthy remote Host behind live tunnel is reused without a second bootstrap.
+  const healthyRetry = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${id}/reconnect`, {
+      method: 'POST',
+      headers: { Origin: desktopOrigin },
+    }),
+  );
+  expect(healthyRetry?.status).toBe(200);
+  expect(bootstrapCalls).toBe(1);
+
+  // Stop the remote Host while leaving the SSH tunnel open: proxy returns 502, reconnect re-bootstraps to 200.
+  remoteAlive = false;
+  const failingProxy = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${id}/api/conversations`),
+  );
+  expect(failingProxy?.status).toBe(502);
+
+  const recovered = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${id}/reconnect`, {
+      method: 'POST',
+      headers: { Origin: desktopOrigin },
+    }),
+  );
+  expect(recovered?.status).toBe(200);
+  expect(bootstrapCalls).toBe(2);
+
+  const recoveredProxy = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${id}/api/conversations`),
+  );
+  expect(recoveredProxy?.status).toBe(200);
+});
+
+test('saved connections store rejects writes on unreadable storage and preserves entries once readable again', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-saved-read-error-'));
+  onTestFinished(() =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  const file = join(dataDir, 'desktop-connections.json');
+  const backup = join(dataDir, 'desktop-connections.bak');
+  const store = createSavedConnectionsStore(dataDir);
+  store.upsert('first-host', 8917);
+
+  // Simulate a transient unreadable file (EISDIR works identically on Windows and Linux).
+  await rename(file, backup);
+  await mkdir(file);
+  expect(store.load()).toEqual([]);
+  expect(() => store.upsert('second-host', 8917)).toThrow();
+  expect(() => store.remove('first-host', 8917)).toThrow();
+
+  // Restore the original file and verify saving a second target preserves the first.
+  await rm(file, { recursive: true, force: true });
+  await rename(backup, file);
+  store.upsert('second-host', 8917);
+  expect(store.load().map(({ host }) => host)).toEqual(['second-host', 'first-host']);
+});
+
+test('failed reconnect retains established hosts evicted from the 20-entry saved list and drops unestablished targets', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-ssh-eviction-'));
+  onTestFinished(() =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() =>
+      Promise.resolve(
+        new Response(null, {
+          status: 204,
+          headers: {
+            'Set-Cookie': `beluga_session=${validToken}; Max-Age=86400; HttpOnly`,
+          },
+        }),
+      ),
+    ),
+  );
+
+  const failHosts = new Set<string>(['never-connected']);
+  const tunnels = new Map<string, { closeWith: (reason: string) => void }>();
+
+  const service = createDesktopConnections(desktopOrigin, () => true, {
+    dataDir,
+    runSshBootstrap: ({ host }) => {
+      if (failHosts.has(host)) {
+        return Promise.reject(new Error(`Host ${host} offline`));
+      }
+      return Promise.resolve({
+        outcome: 'ready',
+        remoteBind: '127.0.0.1',
+        remoteOrigin: 'http://127.0.0.1:8917',
+        sessionToken: validToken,
+        sessionMaxAge: 86400,
+      });
+    },
+    openSshTunnel: ({ host }) => {
+      let open = true;
+      const listeners = new Set<(reason: string) => void>();
+      tunnels.set(host, {
+        closeWith: (reason) => {
+          open = false;
+          for (const listener of listeners) {
+            listener(reason);
+          }
+        },
+      });
+      return Promise.resolve({
+        localPort: 45123,
+        transportOrigin: 'http://127.0.0.1:45123',
+        isOpen: () => open,
+        onClose(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        close() {
+          open = false;
+          return Promise.resolve();
+        },
+      });
+    },
+  });
+  onTestFinished(() => service.stop());
+
+  // Connect 21 distinct hosts so host-00 is evicted from the 20-entry saved store.
+  for (let index = 0; index < 21; index += 1) {
+    const host = `host-${String(index).padStart(2, '0')}`;
+    const res = await service.handle(
+      new Request(`${desktopOrigin}${connectionsBase}/ssh/bootstrap`, {
+        method: 'POST',
+        headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, remotePort: 8917 }),
+      }),
+    );
+    expect(await res?.text()).toContain('"type":"connected"');
+  }
+
+  expect(createSavedConnectionsStore(dataDir).load()).toHaveLength(20);
+  const initialRows = readConnections(
+    await (await service.handle(new Request(`${desktopOrigin}${connectionsBase}`)))?.json(),
+  );
+  expect(initialRows).toHaveLength(21);
+  const oldest = initialRows.find((row) => row.label === 'host-00');
+  expect(oldest).toBeDefined();
+
+  // Drop host-00 and fail its reconnect: it stays in the active list as disconnected.
+  tunnels.get('host-00')?.closeWith('Tunnel dropped');
+  failHosts.add('host-00');
+  const failedReconnect = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/${oldest?.id}/reconnect`, {
+      method: 'POST',
+      headers: { Origin: desktopOrigin },
+    }),
+  );
+  expect(failedReconnect?.status).toBe(502);
+
+  // A never-connected provisional host IS removed after failing its first attempt.
+  const provisional = await service.handle(
+    new Request(`${desktopOrigin}${connectionsBase}/ssh/bootstrap`, {
+      method: 'POST',
+      headers: { 'Origin': desktopOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'never-connected', remotePort: 8917 }),
+    }),
+  );
+  expect(await provisional?.text()).toContain('"type":"error"');
+
+  const finalRows = readConnections(
+    await (await service.handle(new Request(`${desktopOrigin}${connectionsBase}`)))?.json(),
+  );
+  expect(finalRows).toHaveLength(21);
+  expect(finalRows.find((row) => row.label === 'host-00')?.status).toBe('disconnected');
+  expect(finalRows.find((row) => row.label === 'never-connected')).toBeUndefined();
+});
+
+test('startup auto-restore reports service consent diagnostic without installing when systemd unit is absent', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-ssh-service-consent-'));
+  onTestFinished(() =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  createSavedConnectionsStore(dataDir).upsert('devbox', 8917);
+  const allowInstallSeen: boolean[] = [];
+  const service = createDesktopConnections(desktopOrigin, () => true, {
+    dataDir,
+    runSshBootstrap: ({ allowInstall }) => {
+      allowInstallSeen.push(allowInstall);
+      return Promise.resolve({
+        outcome: 'consent_required',
+        target: 'service',
+        nodeVersion: '24.22.2',
+        installDir: '/home/alice/.local/share/beluga/cli',
+        packageSpec: '@retn0/beluga@preview',
+      });
+    },
+    openSshTunnel: () => Promise.resolve(fakeTunnel()),
+  });
+  onTestFinished(() => service.stop());
+
+  await vi.waitFor(async () => {
+    const rows = readConnections(
+      await (await service.handle(new Request(`${desktopOrigin}${connectionsBase}`)))?.json(),
+    );
+    expect(rows[0]?.status).toBe('disconnected');
+    expect(rows[0]?.disconnectReason).toContain('beluga.service');
+  });
+  expect(allowInstallSeen).toEqual([false]);
+});

@@ -33,6 +33,12 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
   }
 
   function snapshot(): ConversationActivity {
+    for (const sessionId of recentFailures.keys()) {
+      const session = catalog.findSession(sessionId);
+      if (!session || session.archivedAt) {
+        recentFailures.delete(sessionId);
+      }
+    }
     const activity: ConversationActivity = Object.fromEntries(
       catalog
         .listActivity([...running.keys()], recentIdleLimit)

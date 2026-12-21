@@ -56,10 +56,7 @@ pub fn run() {
         )
         .manage(Desktop::default())
         .setup(|app| {
-            let icon_path = app
-                .path()
-                .resolve("icon.png", BaseDirectory::Resource)
-                .ok();
+            let icon_path = app.path().resolve("icon.png", BaseDirectory::Resource).ok();
             register_windows_aumid(icon_path.as_deref());
 
             let action_app = app.handle().clone();

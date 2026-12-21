@@ -259,3 +259,36 @@ test('desktop starts silently on historical SSE data and notifies the first new 
     body: 'Response ready',
   });
 });
+
+test('retrying a failed replacement URL workspace disposes the superseded connection for the same identity', async (context) => {
+  const { remote, mount, request, hosts } = setup(context);
+  const urlBase: Omit<DesktopConnectionSummary, 'id'> = {
+    identity: 'https://remote.example',
+    kind: 'url',
+    label: 'https://remote.example',
+    address: 'https://remote.example',
+    status: 'connected',
+  };
+  const previous: DesktopConnectionSummary = { ...urlBase, id: 'url-1' };
+  const replacement: DesktopConnectionSummary = { ...urlBase, id: 'url-2' };
+
+  await remote.open(previous, new AbortController().signal);
+  expect(hosts.get('url-1')?.runtime).toBeDefined();
+
+  // Replacement fails initial workspace load: previous connection must remain untouched.
+  mount.mockRejectedValueOnce(new Error('Temporary network error'));
+  await remote.open(replacement, new AbortController().signal);
+  expect(hosts.get('url-1')?.runtime).toBeDefined();
+  expect(hosts.get('url-2')?.workspace.state).toBe('failed');
+  expect(request).not.toHaveBeenCalled();
+
+  // Successful retry on the replacement disposes and deletes the superseded connection.
+  request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await remote.reconnect('url-2');
+  expect(hosts.has('url-1')).toBe(false);
+  expect(hosts.get('url-2')?.workspace.state).toBe('ready');
+  expect(request).toHaveBeenCalledWith(
+    '/api/desktop/connections/url-1',
+    expect.objectContaining({ method: 'DELETE' }),
+  );
+});

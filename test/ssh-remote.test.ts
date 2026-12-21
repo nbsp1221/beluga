@@ -250,8 +250,14 @@ test('SSH argument builders enforce loopback forwarding, BatchMode, -- terminato
   expect(script).toContain('BELUGA_ALLOW_INSTALL=0');
   expect(script).toContain('"$BELUGA_BIN" auth ssh-session');
   expect(script).toContain('systemctl --user start beluga.service');
+  expect(script).toContain('"target\\":\\"service\\"');
   expect(script).toContain('__BELUGA_SESSION_BEGIN__');
   expect(script).not.toContain('"$RAW_SESSION" 2>/dev/null');
+  // Service installation must be gated behind BELUGA_ALLOW_INSTALL=1.
+  const serviceConsentIndex = script.indexOf('"target\\":\\"service\\"');
+  const serviceInstallIndex = script.indexOf('"$BELUGA_BIN" service install');
+  expect(serviceConsentIndex).toBeGreaterThan(-1);
+  expect(serviceInstallIndex).toBeGreaterThan(serviceConsentIndex);
 });
 
 test('parseBootstrapStdout ignores MOTD noise and parses ready, consent_required, and node_missing payloads', () => {
@@ -282,6 +288,19 @@ __BELUGA_BOOTSTRAP_END__
 `);
   expect(consent).toEqual({
     outcome: 'consent_required',
+    nodeVersion: '24.2.0',
+    installDir: '/home/alice/.local/share/beluga/cli',
+    packageSpec: '@retn0/beluga@preview',
+  });
+
+  const serviceConsent = parseBootstrapStdout(`
+__BELUGA_BOOTSTRAP_BEGIN__
+{"outcome":"consent_required","target":"service","nodeVersion":"24.2.0","installDir":"/home/alice/.local/share/beluga/cli","packageSpec":"@retn0/beluga@preview"}
+__BELUGA_BOOTSTRAP_END__
+`);
+  expect(serviceConsent).toEqual({
+    outcome: 'consent_required',
+    target: 'service',
     nodeVersion: '24.2.0',
     installDir: '/home/alice/.local/share/beluga/cli',
     packageSpec: '@retn0/beluga@preview',

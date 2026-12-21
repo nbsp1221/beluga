@@ -31,6 +31,15 @@ const sidebarPanelId = 'destination-sidebar';
 // Layout widths include the divider; the panel library sizes only the content.
 const sidebarDividerWidthPx = 1;
 
+function overlayDismissSeq(state: unknown) {
+  return state &&
+    typeof state === 'object' &&
+    'dismissOverlays' in state &&
+    typeof state.dismissOverlays === 'number'
+    ? state.dismissOverlays
+    : undefined;
+}
+
 function useWorkbenchShortcuts(onToggleSettings: () => void, onToggleSidebar: () => void) {
   const callbacksRef = useRef({ onToggleSettings, onToggleSidebar });
   useEffect(() => {
@@ -100,6 +109,17 @@ export function Workbench({
     { id: number; section: string } | undefined
   >(undefined);
   const settingsRequestIdRef = useRef(0);
+  const dismissSeq = overlayDismissSeq(location.state);
+  const [handledDismissSeq, setHandledDismissSeq] = useState<number | undefined>(dismissSeq);
+  if (dismissSeq !== undefined && dismissSeq !== handledDismissSeq) {
+    setHandledDismissSeq(dismissSeq);
+    if (settingsOpen) {
+      setSettingsOpen(false);
+    }
+    if (drawerOpen) {
+      setDrawerOpen(false);
+    }
+  }
 
   const openSettings = (sectionId = 'general') => {
     settingsRequestIdRef.current += 1;
@@ -185,7 +205,7 @@ export function Workbench({
     if (window.parent === window || document.hasFocus()) {
       mainRef.current?.focus({ preventScroll: true });
     }
-  }, [location.pathname]);
+  }, [dismissSeq, location.pathname]);
 
   const panelBody = panel && (
     <div

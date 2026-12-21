@@ -6,7 +6,7 @@ import { workbenchClient } from '@workspace/client/workbench';
 import { type Plugin, createRuntime } from '@workspace/runtime';
 import { ThemeProvider } from '@workspace/ui/components/theme-provider';
 import { TooltipProvider } from '@workspace/ui/components/tooltip';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, useNavigate } from 'react-router';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { App } from './App.tsx';
 import { createProduct } from './product.ts';
@@ -731,4 +731,76 @@ test('disables Send with progress across remounts during a delayed first receipt
   );
   await waitFor(() => expect(remountedBox).not.toHaveAttribute('readonly'));
   expect(remountedBox).toHaveValue('');
+});
+
+test('explicit notification navigation dismisses open Settings and Command Palette even on the same route', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const product = await createProduct(false);
+  onTestFinished(() => product.dispose());
+  const sessions = product.get('conversation').getSnapshot().sessions;
+  const firstId = sessions[0]?.id ?? 's-1';
+  const secondId = sessions[1]?.id ?? firstId;
+
+  function Navigator({ target }: { target?: { path: string; seq: number } }) {
+    const navigate = useNavigate();
+    if (!target) {
+      return null;
+    }
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          void navigate(target.path, { state: { dismissOverlays: target.seq } });
+        }}
+      >
+        Notify open
+      </button>
+    );
+  }
+
+  const renderTree = (target?: { path: string; seq: number }) => (
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`/chat/${firstId}`]}>
+          <Navigator target={target} />
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>
+  );
+
+  const { rerender } = render(renderTree({ path: `/chat/${secondId}`, seq: 1 }));
+
+  // 1. Open Settings, then navigate via notification click to another chat on the same host.
+  await user.click(await screen.findByRole('button', { name: 'Settings' }));
+  expect(await screen.findByRole('dialog', { name: 'Settings' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // 2. Open Settings again on the target route and click a notification for the exact same route.
+  rerender(renderTree({ path: `/chat/${secondId}`, seq: 2 }));
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  expect(await screen.findByRole('dialog', { name: 'Settings' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('main')).toBeVisible();
+
+  // 3. Open Command Palette and verify notification navigation also dismisses it.
+  rerender(renderTree({ path: `/chat/${firstId}`, seq: 3 }));
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  expect(await screen.findByPlaceholderText(/search sessions/i)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Notify open', hidden: true }));
+  await waitFor(() =>
+    expect(screen.queryByPlaceholderText(/search sessions/i)).not.toBeInTheDocument(),
+  );
 });

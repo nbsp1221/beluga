@@ -24,6 +24,7 @@ export type SshBootstrapResult =
     }
   | {
       outcome: 'consent_required';
+      target?: 'cli' | 'service';
       nodeVersion: string;
       installDir: string;
       packageSpec: string;
@@ -251,6 +252,10 @@ const REMOTE_BOOTSTRAP_BODY = [
   '          ;;',
   '      esac',
   '    else',
+  '      if [ "$BELUGA_ALLOW_INSTALL" != "1" ]; then',
+  '        emit_json "{\\"outcome\\":\\"consent_required\\",\\"target\\":\\"service\\",\\"nodeVersion\\":\\"$(json_escape "$NODE_VER")\\",\\"installDir\\":\\"$(json_escape "$BELUGA_CLI_DIR")\\",\\"packageSpec\\":\\"$(json_escape "$BELUGA_PKG")\\"}"',
+  '        exit 0',
+  '      fi',
   '      "$BELUGA_BIN" service install >&2',
   '    fi',
   '  else',
@@ -339,6 +344,7 @@ const bootstrapPayloadSchema = z.discriminatedUnion('outcome', [
   }),
   z.object({
     outcome: z.literal('consent_required'),
+    target: z.enum(['cli', 'service']).optional(),
     nodeVersion: z.string(),
     installDir: z.string(),
     packageSpec: z.string(),

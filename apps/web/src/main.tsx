@@ -106,9 +106,10 @@ function DesktopRoute({
   useEffect(() => {
     if (navigationSeq !== undefined && navigationSeq !== handledSeqRef.current) {
       handledSeqRef.current = navigationSeq;
-      if (pathname + search + hash !== targetPath) {
-        void navigate(targetPath);
-      }
+      void navigate(targetPath, {
+        replace: pathname + search + hash === targetPath,
+        state: { dismissOverlays: navigationSeq },
+      });
     }
   }, [hash, navigate, navigationSeq, pathname, search, targetPath]);
 

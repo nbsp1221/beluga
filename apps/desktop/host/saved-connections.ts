@@ -45,14 +45,16 @@ export function createSavedConnectionsStore(dataDir?: string): SavedConnectionsS
 
   const dir = dataDir;
   const filePath = join(dir, savedConnectionsFile);
-  let entries: SavedSshConnection[] | undefined;
 
-  function readFromDisk(): SavedSshConnection[] {
+  function readEntriesFromDisk(): SavedSshConnection[] {
     let raw: string;
     try {
       raw = readFileSync(filePath, 'utf8');
-    } catch {
-      return [];
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        return [];
+      }
+      throw error;
     }
     let json: unknown;
     try {
@@ -81,19 +83,17 @@ export function createSavedConnectionsStore(dataDir?: string): SavedConnectionsS
     return valid;
   }
 
-  function ensureLoaded(): SavedSshConnection[] {
-    entries ??= readFromDisk();
-    return entries;
-  }
-
   function persist(next: SavedSshConnection[]) {
     writeDesktopJson(dir, savedConnectionsFile, { version: 1, ssh: next });
-    entries = next;
   }
 
   return {
     load() {
-      return ensureLoaded().map((entry) => ({ ...entry }));
+      try {
+        return readEntriesFromDisk().map((entry) => ({ ...entry }));
+      } catch {
+        return [];
+      }
     },
     upsert(host, remotePort) {
       const validated = validateSshTarget(host);
@@ -101,7 +101,7 @@ export function createSavedConnectionsStore(dataDir?: string): SavedConnectionsS
         return;
       }
       const key = entryIdentity(validated, remotePort);
-      const filtered = ensureLoaded().filter(
+      const filtered = readEntriesFromDisk().filter(
         (item) => entryIdentity(item.host, item.remotePort) !== key,
       );
       const next: SavedSshConnection[] = [
@@ -112,7 +112,7 @@ export function createSavedConnectionsStore(dataDir?: string): SavedConnectionsS
     },
     remove(host, remotePort) {
       const key = entryIdentity(host, remotePort);
-      const current = ensureLoaded();
+      const current = readEntriesFromDisk();
       const next = current.filter((item) => entryIdentity(item.host, item.remotePort) !== key);
       if (next.length !== current.length) {
         persist(next);
