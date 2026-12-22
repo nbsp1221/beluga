@@ -14,7 +14,7 @@ async function start() {
   const connected =
     document.querySelector('meta[name="beluga-mode"][content="connected"]') !== null;
   const desktop = document.querySelector('meta[name="beluga-desktop"]');
-  const desktopModule = desktop ? import('./desktop-product.tsx') : undefined;
+  const desktopModule = desktop ? import('./desktop/desktop-product.tsx') : undefined;
   const login = connected && !desktop && window.location.pathname === '/login';
   if (connected && !desktop && !login && !(await visitSite())) {
     return;
@@ -58,15 +58,24 @@ async function start() {
   };
 
   let trackRoute: ((id: string, path: string) => void) | undefined;
-  const product = desktopModule
-    ? await (
-        await desktopModule
-      ).createDesktopProduct(({ id, runtime, path, navigationSeq }) =>
-        render(runtime, { id, path, navigationSeq }),
-      )
-    : login
-      ? undefined
-      : await (await import('./product.ts')).createProduct(connected);
+  let disposePreferences: (() => void) | undefined;
+  let product:
+    | Runtime
+    | {
+        initial: { id: string; runtime: Runtime; path: string; navigationSeq?: number };
+        trackRoute: (id: string, path: string) => void;
+        dispose(): Promise<void>;
+      }
+    | undefined;
+  if (desktopModule) {
+    const desktopEntry = await desktopModule;
+    disposePreferences = await desktopEntry.hydrateDesktopPreferences();
+    product = await desktopEntry.createDesktopProduct(({ id, runtime, path, navigationSeq }) =>
+      render(runtime, { id, path, navigationSeq }),
+    );
+  } else if (!login) {
+    product = await (await import('./product.ts')).createProduct(connected);
+  }
 
   if (product && 'initial' in product) {
     trackRoute = product.trackRoute;
@@ -83,6 +92,7 @@ async function start() {
   const hot: HotDisposal | undefined = import.meta.hot;
   hot?.dispose(async () => {
     removeContextMenuGuard?.();
+    disposePreferences?.();
     root.unmount();
     await product?.dispose();
   });

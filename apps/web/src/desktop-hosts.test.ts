@@ -1,13 +1,13 @@
 import type { DesktopConnectionSummary } from '@workspace/protocol/host';
 import { type Runtime, createRuntime } from '@workspace/runtime';
 import { type TestContext, expect, test, vi } from 'vitest';
-import { type ManagedHost, createRemoteHosts } from './desktop-hosts.ts';
-import { createDesktopProduct } from './desktop-product.tsx';
+import { type ManagedHost, createRemoteHosts } from './desktop/desktop-hosts.ts';
+import { createDesktopProduct } from './desktop/desktop-product.tsx';
 import {
   createRemoteRuntime,
   runBootstrapStream,
   subscribeDesktopEvents,
-} from './desktop-remote-transport.ts';
+} from './desktop/desktop-remote-transport.ts';
 
 const ssh: DesktopConnectionSummary = {
   id: 'remote',

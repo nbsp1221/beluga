@@ -1,16 +1,23 @@
-import type { DesktopNotificationMode, DesktopNotificationRequest } from '@workspace/protocol/host';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import {
+  DESKTOP_PREFERENCES_PATH,
+  type DesktopNotificationMode,
+  type DesktopNotificationRequest,
+  desktopPreferencePatchSchema,
+} from '@workspace/protocol/host';
 import { createRuntime } from '@workspace/runtime';
+import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
 import { expect, test, vi } from 'vitest';
-import { ConnectionError, Connections } from './Connections.tsx';
-import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
-import { ManagedHost, createRemoteHosts, toHostView } from './desktop-hosts.ts';
+import { ConnectionError, Connections } from './desktop/Connections.tsx';
+import { type DesktopHostView, HostSwitcher } from './desktop/HostSwitcher.tsx';
+import { ManagedHost, createRemoteHosts, toHostView } from './desktop/desktop-hosts.ts';
 import {
   DesktopNotificationsSettingsField,
   createDesktopNotifier,
   createNotificationSettings,
-} from './desktop-notifications.tsx';
+} from './desktop/desktop-notifications.tsx';
+import { hydrateDesktopPreferences } from './desktop/desktop-preferences.ts';
 
 vi.mock('@workspace/client/workbench', () => ({
   useLayout: () => ({
@@ -279,4 +286,281 @@ test('adding a saved SSH target keeps one diagnostic with details and clears it 
   expect(onRetry).toHaveBeenCalledWith(host.id);
   rerender(panel({ ...offline, status: 'connected', disconnectReason: undefined }));
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+test('hydrateDesktopPreferences loads saved desktop values and coalesces sequential PATCH writes', async () => {
+  const patches: { entries: { key: string; value: string }[] }[] = [];
+  let releaseFirstPatch!: () => void;
+  const firstPatchGate = new Promise<void>((resolve) => {
+    releaseFirstPatch = resolve;
+  });
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          'theme': 'dark',
+          'beluga:busy-send-behavior': 'stop-and-send',
+          'invalid-ignored': 'nope',
+        });
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patches.push(body);
+        if (patches.length === 1) {
+          await firstPatchGate;
+        }
+        return Response.json(body);
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    expect(readPreference('theme')).toBe('dark');
+    expect(readPreference('beluga:busy-send-behavior')).toBe('stop-and-send');
+    expect(readPreference('invalid-ignored')).toBeNull();
+
+    // Rapid updates to the same key coalesce while the first PATCH is in flight.
+    writePreference('theme', 'light');
+    writePreference('theme', 'system');
+    writePreference('theme', 'dark');
+    expect(readPreference('theme')).toBe('dark');
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({ entries: [{ key: 'theme', value: 'light' }] });
+
+    releaseFirstPatch();
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toEqual({ entries: [{ key: 'theme', value: 'dark' }] });
+  } finally {
+    dispose();
+  }
+  expect(readPreference('theme')).toBeNull();
+});
+
+test('hydrateDesktopPreferences retains failed PATCH writes without retry loops and retries on later writes', async () => {
+  const patches: { entries: { key: string; value: string }[] }[] = [];
+  let failNextPatch = true;
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(
+          Response.json({
+            'theme': 'light',
+            'beluga:busy-send-behavior': 'stop-and-send',
+          }),
+        );
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patches.push(body);
+        if (failNextPatch) {
+          failNextPatch = false;
+          return Promise.resolve(new Response('Temporary failure', { status: 500 }));
+        }
+        return Promise.resolve(Response.json(body));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    // First PATCH fails with HTTP 500: cache keeps the new value without spinning in a retry loop.
+    writePreference('beluga:busy-send-behavior', 'queue');
+    expect(readPreference('beluga:busy-send-behavior')).toBe('queue');
+    await waitFor(() => expect(patches).toHaveLength(1));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(patches).toHaveLength(1);
+
+    // Writing a different preference flushes the retained failed write and the new one in a single batch.
+    writePreference('theme', 'dark');
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toEqual({
+      entries: [
+        { key: 'beluga:busy-send-behavior', value: 'queue' },
+        { key: 'theme', value: 'dark' },
+      ],
+    });
+
+    // A failed write can also be retried by re-selecting the same value directly.
+    failNextPatch = true;
+    writePreference('theme', 'system');
+    await waitFor(() => expect(patches).toHaveLength(3));
+    writePreference('theme', 'system');
+    await waitFor(() => expect(patches).toHaveLength(4));
+    expect(patches[3]).toEqual({ entries: [{ key: 'theme', value: 'system' }] });
+  } finally {
+    dispose();
+  }
+});
+
+test('hydrateDesktopPreferences refreshes dynamic workspace LRU recency once without redundant PATCHes', async () => {
+  const patches: { entries: { key: string; value: string }[] }[] = [];
+  const hydrated: Record<string, string> = {};
+  for (let i = 1; i <= 32; i += 1) {
+    hydrated[`beluga:last-workspace:ssh://host-${i}:8917`] = `ws-${i}`;
+  }
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(Response.json(hydrated));
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patches.push(body);
+        return Promise.resolve(Response.json(body));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    // Re-selecting the oldest dynamic remote workspace with its unchanged value emits one LRU touch PATCH.
+    writePreference('beluga:last-workspace:ssh://host-1:8917', 'ws-1');
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({
+      entries: [{ key: 'beluga:last-workspace:ssh://host-1:8917', value: 'ws-1' }],
+    });
+
+    // Re-selecting the same key while it is already the most recent dynamic key emits zero extra PATCHes.
+    writePreference('beluga:last-workspace:ssh://host-1:8917', 'ws-1');
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(patches).toHaveLength(1);
+  } finally {
+    dispose();
+  }
+});
+
+test('hydrateDesktopPreferences coalesces identical writes while a PATCH is still in flight', async () => {
+  const patches: { entries: { key: string; value: string }[] }[] = [];
+  let releaseFirstPatch!: () => void;
+  const firstPatchGate = new Promise<void>((resolve) => {
+    releaseFirstPatch = resolve;
+  });
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Response.json({});
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patches.push(body);
+        if (patches.length === 1) {
+          await firstPatchGate;
+        }
+        return Response.json(body);
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    writePreference('beluga:last-workspace:ssh://host-1:8917', 'ws-1');
+    await waitFor(() => expect(patches).toHaveLength(1));
+
+    // A second identical write while the first PATCH is still pending is coalesced.
+    writePreference('beluga:last-workspace:ssh://host-1:8917', 'ws-1');
+    releaseFirstPatch();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(patches).toHaveLength(1);
+  } finally {
+    dispose();
+  }
+});
+
+test('hydrateDesktopPreferences preserves dynamic workspace LRU order when an earlier save fails while a newer save succeeds', async () => {
+  const serverStore = new Map<string, string>();
+  let releaseFirstPatch!: () => void;
+  const firstPatchGate = new Promise<void>((resolve) => {
+    releaseFirstPatch = resolve;
+  });
+  let patchCount = 0;
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === DESKTOP_PREFERENCES_PATH && (!init?.method || init.method === 'GET')) {
+        return Response.json(Object.fromEntries(serverStore));
+      }
+      if (url === DESKTOP_PREFERENCES_PATH && init?.method === 'PATCH') {
+        const raw = typeof init.body === 'string' ? init.body : '';
+        const body = desktopPreferencePatchSchema.parse(JSON.parse(raw));
+        patchCount += 1;
+        if (patchCount === 1) {
+          await firstPatchGate;
+          return new Response('Temporary failure', { status: 500 });
+        }
+        for (const { key, value } of body.entries) {
+          serverStore.delete(key);
+          serverStore.set(key, value);
+        }
+        const dynamicKeys = [...serverStore.keys()].filter((key) =>
+          key.startsWith('beluga:last-workspace:'),
+        );
+        while (dynamicKeys.length > 32) {
+          const oldest = dynamicKeys.shift();
+          if (oldest) {
+            serverStore.delete(oldest);
+          }
+        }
+        return Response.json(body);
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const dispose = await hydrateDesktopPreferences();
+  try {
+    // remote-1 PATCH starts and is delayed; remote-2 is queued while remote-1 is in flight.
+    writePreference('beluga:last-workspace:ssh://host-1:8917', 'ws-1');
+    await waitFor(() => expect(patchCount).toBe(1));
+    writePreference('beluga:last-workspace:ssh://host-2:8917', 'ws-2');
+
+    // remote-1 fails (500), then remote-2 succeeds (200) on the server.
+    releaseFirstPatch();
+    await waitFor(() =>
+      expect(serverStore.get('beluga:last-workspace:ssh://host-2:8917')).toBe('ws-2'),
+    );
+
+    // Selecting remotes 3..33 retries remote-1 before remote-2 so remote-1 is evicted and remote-2 survives.
+    for (let i = 3; i <= 33; i += 1) {
+      writePreference(`beluga:last-workspace:ssh://host-${i}:8917`, `ws-${i}`);
+    }
+    await waitFor(() =>
+      expect(serverStore.get('beluga:last-workspace:ssh://host-33:8917')).toBe('ws-33'),
+    );
+
+    expect(serverStore.get('beluga:last-workspace:ssh://host-1:8917')).toBeUndefined();
+    expect(serverStore.get('beluga:last-workspace:ssh://host-2:8917')).toBe('ws-2');
+    expect(serverStore.size).toBe(32);
+  } finally {
+    dispose();
+  }
 });

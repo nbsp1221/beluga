@@ -2,13 +2,18 @@ import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX,
   DESKTOP_EVENTS_PATH,
+  DESKTOP_MAX_WORKSPACE_PREFERENCES,
   DESKTOP_NOTIFICATION_MODE_PATH,
   DESKTOP_NOTIFY_PATH,
+  DESKTOP_PREFERENCES_PATH,
   type DesktopShellEvent,
   desktopNotificationModeSchema,
   desktopNotificationRequestSchema,
+  desktopPreferencePatchSchema,
   desktopShellEventSchema,
+  isValidDesktopPreferenceEntry,
 } from '@workspace/protocol/host';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -73,6 +78,75 @@ export function createDesktopBridge({
   });
 
   const preferenceFile = 'desktop-notifications.json';
+  const clientPreferencesFile = 'desktop-preferences.json';
+
+  function loadClientPreferences(): Map<string, string> {
+    const raw: unknown = JSON.parse(readFileSync(join(dataDir, clientPreferencesFile), 'utf8'));
+    const loaded = new Map<string, string>();
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [key, value] of Object.entries(raw)) {
+        if (typeof value === 'string' && isValidDesktopPreferenceEntry(key, value)) {
+          loaded.set(key, value);
+        }
+      }
+    }
+    return loaded;
+  }
+
+  function readClientPreferencesOrEmpty(): Map<string, string> {
+    try {
+      return loadClientPreferences();
+    } catch (error) {
+      if (
+        error instanceof SyntaxError ||
+        (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+      ) {
+        return new Map();
+      }
+      throw error;
+    }
+  }
+
+  app.get(DESKTOP_PREFERENCES_PATH, (c) => {
+    try {
+      return c.json(Object.fromEntries(readClientPreferencesOrEmpty()));
+    } catch {
+      return c.json({ error: 'Could not read desktop preferences.' }, 500);
+    }
+  });
+  app.patch(DESKTOP_PREFERENCES_PATH, bodyLimit({ maxSize: 64 * 1024 }), async (c) => {
+    const patch = desktopPreferencePatchSchema.safeParse(await c.req.json().catch(() => null));
+    if (!patch.success) {
+      return c.json({ error: 'Invalid preference update.' }, 400);
+    }
+    try {
+      const current = readClientPreferencesOrEmpty();
+      let touchedDynamic = false;
+      for (const { key, value } of patch.data.entries) {
+        current.delete(key);
+        current.set(key, value);
+        if (key.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX)) {
+          touchedDynamic = true;
+        }
+      }
+      if (touchedDynamic) {
+        const dynamicKeys = [...current.keys()].filter((item) =>
+          item.startsWith(DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX),
+        );
+        while (dynamicKeys.length > DESKTOP_MAX_WORKSPACE_PREFERENCES) {
+          const oldest = dynamicKeys.shift();
+          if (oldest) {
+            current.delete(oldest);
+          }
+        }
+      }
+      writeDesktopJson(dataDir, clientPreferencesFile, Object.fromEntries(current));
+      return c.json(patch.data);
+    } catch {
+      return c.json({ error: 'Could not save desktop preferences.' }, 500);
+    }
+  });
+
   app.get(DESKTOP_NOTIFICATION_MODE_PATH, (c) => {
     try {
       const value: unknown = JSON.parse(readFileSync(join(dataDir, preferenceFile), 'utf8'));
@@ -182,6 +256,7 @@ export function createDesktopBridge({
       const { pathname } = new URL(request.url);
       if (
         pathname === DESKTOP_NOTIFICATION_MODE_PATH ||
+        pathname === DESKTOP_PREFERENCES_PATH ||
         pathname === DESKTOP_NOTIFY_PATH ||
         pathname === DESKTOP_EVENTS_PATH
       ) {

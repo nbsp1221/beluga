@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
+import { configurePreferenceStorage } from '@workspace/ui/lib/browser-storage';
 import { afterEach, beforeEach, vi } from 'vitest';
 
 beforeEach(() => {
@@ -21,6 +22,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  configurePreferenceStorage(undefined);
   localStorage.clear();
   vi.unstubAllGlobals();
 });

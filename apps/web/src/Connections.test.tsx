@@ -1,8 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, test, vi } from 'vitest';
-import { ConnectionError, Connections } from './Connections.tsx';
-import { type DesktopHostView, HostSwitcher } from './HostSwitcher.tsx';
+import { ConnectionError, Connections } from './desktop/Connections.tsx';
+import { type DesktopHostView, HostSwitcher } from './desktop/HostSwitcher.tsx';
 
 afterEach(() => {
   vi.unstubAllGlobals();
