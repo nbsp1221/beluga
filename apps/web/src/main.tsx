@@ -74,7 +74,17 @@ async function start() {
       render(runtime, { id, path, navigationSeq }),
     );
   } else if (!login) {
-    product = await (await import('./product.ts')).createProduct(connected);
+    product = await (
+      await import('./product.ts')
+    ).createProduct(
+      connected,
+      connected
+        ? {
+            sessionUrl: (id: string) =>
+              new URL(`/chat/${encodeURIComponent(id)}`, window.location.origin).href,
+          }
+        : undefined,
+    );
   }
 
   if (product && 'initial' in product) {

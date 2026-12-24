@@ -2,37 +2,69 @@ import { Bubble, BubbleContent } from '@workspace/ui/components/bubble';
 import { Message, MessageContent } from '@workspace/ui/components/message';
 import {
   MessageScroller,
+  MessageScrollerButton,
   MessageScrollerContent,
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from '@workspace/ui/components/message-scroller';
+import { toast } from '@workspace/ui/components/toast';
 import { Trace } from '@workspace/ui/components/trace';
+import { cn } from '@workspace/ui/lib/utils';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ConversationClient, Session } from '../conversation/contract.js';
 import { getEmptySnapshot, subscribeToEmptyStore } from '../../state/store.js';
 import { AssistantResponse } from './assistant-response.js';
+import {
+  type ChatFontSize,
+  useChatFontSize,
+  useWorkCollapse,
+  useWorkDetails,
+} from './chat-preferences.js';
 import { ContextLine } from './context-line.js';
 import { MessageActions } from './message-actions.js';
 import { MessageAttachments } from './message-attachments.js';
+
+const fontScaleClasses: Record<ChatFontSize, string> = {
+  small: 'text-[0.8125rem] leading-5.5',
+  default: 'text-sm leading-6',
+  large: 'text-base leading-7',
+};
+
+const traceScaleClasses: Record<ChatFontSize, string> = {
+  small: '[&_[data-slot=trace-line]]:text-[0.8125rem]',
+  default: '',
+  large: '[&_[data-slot=trace-line]]:text-base',
+};
 
 export function ChatView({
   session,
   active = true,
   activity,
+  onRetry,
 }: {
   session: Session;
   active?: boolean;
   activity?: ConversationClient['activity'];
+  onRetry?: (text: string) => Promise<void>;
 }) {
+  const fontSize = useChatFontSize();
+  const workDetails = useWorkDetails();
+  const workCollapse = useWorkCollapse();
+  const fontClassName = fontScaleClasses[fontSize];
   const latestMessage = session.messages.findLast(({ role }) => role !== 'context');
   const [today, setToday] = useState(() => new Date());
+  const retrying = Boolean(session.retrying);
+  const retryBlocked = Boolean(
+    session.savingDraft || session.savingRunSettings || session.savingAccessMode,
+  );
   const { id, completedSubmissionId } = session;
   const snapshot = useSyncExternalStore(
     activity?.subscribe ?? subscribeToEmptyStore,
     activity?.getSnapshot ?? getEmptySnapshot,
   );
   const unreadCompletion = snapshot?.[id]?.unreadCompletion;
+  const isRunning = Boolean(session.activeSubmissionId || snapshot?.[id]?.running);
 
   useEffect(() => {
     if (!active || !unreadCompletion || unreadCompletion !== completedSubmissionId || !activity) {
@@ -95,6 +127,45 @@ export function ChatView({
     };
   }, []);
 
+  // Resolve the preceding user prompt for one-click retry when the latest assistant turn failed.
+  let retryPrompt: string | undefined;
+  if (
+    onRetry &&
+    !isRunning &&
+    !session.archivedAt &&
+    latestMessage?.role === 'assistant' &&
+    latestMessage.activity?.state === 'failed'
+  ) {
+    const latestIndex = session.messages.lastIndexOf(latestMessage);
+    for (let index = latestIndex - 1; index >= 0; index -= 1) {
+      const candidate = session.messages[index];
+      if (candidate.role === 'user') {
+        if (candidate.text.trim() && !candidate.attachments?.length) {
+          retryPrompt = candidate.text;
+        }
+        break;
+      }
+    }
+  }
+
+  const handleRetry = retryPrompt
+    ? () => {
+        if (retrying || retryBlocked || !onRetry || !retryPrompt) {
+          return;
+        }
+        const prompt = retryPrompt;
+        void onRetry(prompt).catch((caught: unknown) => {
+          toast.add({
+            type: 'error',
+            title:
+              caught instanceof Error && caught.message
+                ? caught.message
+                : 'Could not retry the last message.',
+          });
+        });
+      }
+    : undefined;
+
   return (
     <MessageScrollerProvider key={session.id} defaultScrollPosition="end" autoScroll>
       <MessageScroller>
@@ -102,7 +173,8 @@ export function ChatView({
           <MessageScrollerContent
             aria-label="Messages"
             aria-live="polite"
-            className="mx-auto w-full max-w-3xl px-4 py-6"
+            data-chat-font-size={fontSize}
+            className={cn('mx-auto w-full max-w-3xl px-4 py-6', traceScaleClasses[fontSize])}
           >
             {session.messages.map((message) => {
               return (
@@ -126,7 +198,7 @@ export function ChatView({
                           {message.text && (
                             <Bubble variant="muted" align="end">
                               <BubbleContent>
-                                <p className="text-sm leading-6 break-words whitespace-pre-wrap">
+                                <p className={cn('break-words whitespace-pre-wrap', fontClassName)}>
                                   {message.text}
                                 </p>
                               </BubbleContent>
@@ -147,6 +219,12 @@ export function ChatView({
                           completedAt={message.completedAt}
                           today={today}
                           latest={message === latestMessage}
+                          fontClassName={fontClassName}
+                          workDetails={workDetails}
+                          workCollapse={workCollapse}
+                          onRetry={message === latestMessage ? handleRetry : undefined}
+                          retrying={retrying}
+                          retryDisabled={retryBlocked}
                         />
                       )}
                     </MessageContent>
@@ -156,6 +234,7 @@ export function ChatView({
             })}
           </MessageScrollerContent>
         </MessageScrollerViewport>
+        <MessageScrollerButton aria-label="Scroll to bottom" />
       </MessageScroller>
     </MessageScrollerProvider>
   );

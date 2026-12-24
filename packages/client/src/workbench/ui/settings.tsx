@@ -37,10 +37,13 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { SettingsSection } from '../destinations.js';
-import { PlannedSetting } from '../../settings/planned-setting.js';
 import { subscribeToEmptyStore } from '../../state/store.js';
 
 const themes = { light: 'Light', dark: 'Dark', system: 'System' };
+
+function useOptionalSlot(views: ViewRegistry | undefined, name: string) {
+  return useSyncExternalStore(views?.subscribe ?? subscribeToEmptyStore, () => views?.get(name));
+}
 
 function OptionalSlot({
   views,
@@ -51,15 +54,16 @@ function OptionalSlot({
   name: string;
   fallback: ReactNode;
 }) {
-  const component = useSyncExternalStore(views?.subscribe ?? subscribeToEmptyStore, () =>
-    views?.get(name),
-  );
+  const component = useOptionalSlot(views, name);
   return component ? createElement(component) : fallback;
 }
 
 function GeneralSettings({ views }: { views?: ViewRegistry }) {
   const { theme, setTheme } = useTheme();
   const themeId = useId();
+  const ChatDisplay = useOptionalSlot(views, 'settings-general-chat-display');
+  const BusySend = useOptionalSlot(views, 'settings-general-busy-send');
+  const DefaultPermission = useOptionalSlot(views, 'settings-general-default-permission');
   return (
     <div className="flex flex-col gap-6">
       <FieldSet>
@@ -93,60 +97,26 @@ function GeneralSettings({ views }: { views?: ViewRegistry }) {
               </SelectContent>
             </Select>
           </Field>
-          <FieldSeparator />
-          <PlannedSetting
-            label="Language"
-            description="Choose the language of the Beluga interface."
-          />
         </FieldGroup>
       </FieldSet>
 
-      <FieldSet>
-        <FieldLegend>Conversations</FieldLegend>
-        <FieldGroup>
-          <PlannedSetting
-            label="Conversation font size"
-            description="Adjust the text size of messages and work details."
-          />
-          <FieldSeparator />
-          <PlannedSetting
-            label="Work details"
-            description="Choose how much reasoning and tool activity appears in Chat."
-          />
-          <FieldSeparator />
-          <PlannedSetting
-            label="Collapse work details"
-            description="Choose when the work summary collapses automatically."
-          />
-          <FieldSeparator />
-          <OptionalSlot
-            views={views}
-            name="settings-general-busy-send"
-            fallback={
-              <PlannedSetting
-                label="Send behavior while busy"
-                description="Choose how a new message is handled while the agent is working."
-              />
-            }
-          />
-        </FieldGroup>
-      </FieldSet>
+      {(ChatDisplay || BusySend) && (
+        <FieldSet>
+          <FieldLegend>Conversations</FieldLegend>
+          <FieldGroup>
+            {ChatDisplay && createElement(ChatDisplay)}
+            {ChatDisplay && BusySend && <FieldSeparator />}
+            {BusySend && createElement(BusySend)}
+          </FieldGroup>
+        </FieldSet>
+      )}
 
-      <FieldSet>
-        <FieldLegend>Agent defaults</FieldLegend>
-        <FieldGroup>
-          <OptionalSlot
-            views={views}
-            name="settings-general-default-permission"
-            fallback={
-              <PlannedSetting
-                label="Default permission"
-                description="Choose the initial permission for new chats."
-              />
-            }
-          />
-        </FieldGroup>
-      </FieldSet>
+      {DefaultPermission && (
+        <FieldSet>
+          <FieldLegend>Agent defaults</FieldLegend>
+          <FieldGroup>{createElement(DefaultPermission)}</FieldGroup>
+        </FieldSet>
+      )}
 
       <OptionalSlot views={views} name="settings-general-notifications" fallback={null} />
 
@@ -159,12 +129,9 @@ function GeneralSettings({ views }: { views?: ViewRegistry }) {
               <FieldDescription>
                 Command Palette: Ctrl+K (⌘K) · New session: Ctrl+Shift+O / Ctrl+N (⌘⇧O / ⌘N) ·
                 Toggle sidebar: Ctrl+B (⌘B) · Settings: Ctrl+, (⌘,) · Stop response: press Esc
-                twice. Custom shortcuts are not available yet.
+                twice.
               </FieldDescription>
             </FieldContent>
-            <Button variant="outline" disabled className="touch-target">
-              Edit shortcuts
-            </Button>
           </Field>
         </FieldGroup>
       </FieldSet>

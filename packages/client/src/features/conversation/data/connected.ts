@@ -44,6 +44,7 @@ export interface ConnectedConversationOptions {
   queryClient?: QueryClient;
   prefix?: string;
   workspaceStorageKey?: string;
+  sessionUrl?: (id: string) => string;
   sessions: readonly SessionSummary[];
   defaultAccessMode?: AccessMode;
   workspaces: ConnectedWorkspaceClient;
@@ -60,6 +61,7 @@ export function createConnectedConversation({
   }),
   prefix,
   workspaceStorageKey = 'beluga:last-workspace',
+  sessionUrl,
   sessions,
   defaultAccessMode = 'read-only',
   workspaces,
@@ -108,6 +110,8 @@ export function createConnectedConversation({
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
   const usageEtags = new Map<string, string | null>();
+  const pendingRunSettings = new Map<string, number>();
+  const pendingAccessMode = new Map<string, number>();
 
   const invalidateModelUsage = (id: string) => {
     usageEtags.delete(id);
@@ -134,6 +138,19 @@ export function createConnectedConversation({
 
   const draftLock = createDraftLockState(draftBindings, update);
 
+  let activeObservation: { id: string; refresh(): void } | undefined;
+  let clearSubmissionSession: ((id: string) => void) | undefined;
+
+  const clearRemovedSession = (id: string) => {
+    usageEtags.delete(id);
+    pendingRunSettings.delete(id);
+    pendingAccessMode.delete(id);
+    clearSubmissionSession?.(id);
+    if (activeObservation?.id === id) {
+      activeObservation = undefined;
+    }
+  };
+
   const catalogSync = createCatalogSync({
     signal,
     request,
@@ -146,6 +163,7 @@ export function createConnectedConversation({
     isFirstSendLocked: draftLock.isLocked,
     getBoundAccessMode: draftLock.getBoundAccessMode,
     invalidateModelUsage,
+    onSessionRemoved: clearRemovedSession,
     getSnapshot,
     publish,
   });
@@ -153,8 +171,6 @@ export function createConnectedConversation({
   activity.subscribe(() => void catalogSync.refreshOnActivity());
 
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
-
-  let activeObservation: { id: string; refresh(): void } | undefined;
 
   const submission = createSubmissionClient({
     signal,
@@ -176,6 +192,8 @@ export function createConnectedConversation({
     },
   });
 
+  clearSubmissionSession = submission.clearSession;
+
   const draftAttachmentActions = createDraftAttachmentActions(
     signal,
     getSnapshot,
@@ -191,6 +209,7 @@ export function createConnectedConversation({
     publish,
     update,
     catalogSync,
+    onDeleted: clearRemovedSession,
   });
 
   return {
@@ -199,40 +218,10 @@ export function createConnectedConversation({
     activity,
     getSnapshot,
     subscribe,
-    async listSkills(session, requestSignal) {
-      const params = new URLSearchParams();
-      if (session.isDraft) {
-        const state = agentPresets.getSnapshot();
-        const id = session.agentPresetId ?? state.defaultPresetId;
-        const preset = state.presets.find((item) => item.id === id);
-        if (!session.workspaceId || !preset) {
-          return { items: [], incomplete: false };
-        }
-        params.set('workspaceId', session.workspaceId);
-        params.set('presetId', preset.id);
-        params.set('presetVersion', String(preset.version));
-      } else {
-        params.set('sessionId', session.id);
-      }
-      return skillListingSchema.parse(
-        await request(`${AGENT_SKILLS_PATH}?${params}`, undefined, 'GET', requestSignal),
-      );
-    },
-    async listWorkspaceFiles(workspaceId, query, requestSignal) {
-      const params = new URLSearchParams();
-      if (query) {
-        params.set('q', query);
-      }
-      params.set('limit', '30');
-      return workspaceFileListingSchema.parse(
-        await request(
-          `${WORKSPACES_PATH}/${encodeURIComponent(workspaceId)}/files?${params}`,
-          undefined,
-          'GET',
-          AbortSignal.any([signal, requestSignal]),
-        ),
-      );
-    },
+    listSkills: (session, requestSignal) =>
+      listConnectedSkills(session, agentPresets, request, requestSignal),
+    listWorkspaceFiles: (workspaceId, query, requestSignal) =>
+      listConnectedWorkspaceFiles(workspaceId, query, signal, request, requestSignal),
     createSession(workspaceId) {
       const session = draftSession(workspaceId ?? preferredWorkspace(getSnapshot().sessions));
       rememberWorkspace(session.workspaceId);
@@ -266,12 +255,12 @@ export function createConnectedConversation({
       }
       const runSettings = session.isDraft
         ? settings
-        : runSettingsSchema.parse(
-            await request(
+        : await runSessionSettingMutation(pendingRunSettings, 'savingRunSettings', id, update, () =>
+            request(
               `${CONVERSATION_PATH}/${encodeURIComponent(id)}/run-settings`,
               settings,
               'PUT',
-            ),
+            ).then((result) => runSettingsSchema.parse(result)),
           );
       if (!session.isDraft) {
         catalogSync.markMutated();
@@ -295,13 +284,13 @@ export function createConnectedConversation({
       }
       const accessMode = session.isDraft
         ? mode
-        : accessModeInputSchema.parse(
-            await request(
+        : await runSessionSettingMutation(pendingAccessMode, 'savingAccessMode', id, update, () =>
+            request(
               `${CONVERSATION_PATH}/${encodeURIComponent(id)}/access-mode`,
               { mode },
               'PUT',
-            ),
-          ).mode;
+            ).then((result) => accessModeInputSchema.parse(result).mode),
+          );
       if (!session.isDraft) {
         catalogSync.markMutated();
       }
@@ -316,6 +305,8 @@ export function createConnectedConversation({
       publish({ ...snapshot, defaultAccessMode: saved });
     },
     ...lifecycleActions,
+    ...(sessionUrl ? { sessionUrl } : {}),
+    loadSessionMessages: (id) => loadConnectedSessionMessages(id, getSnapshot, connect, signal),
     setDraft(id, draft) {
       update(id, (session) => ({ ...session, draft }));
     },
@@ -352,6 +343,93 @@ export function createConnectedConversation({
     send: submission.send,
     stop: submission.stop,
   };
+}
+
+async function listConnectedSkills(
+  session: Parameters<NonNullable<ConversationClient['listSkills']>>[0],
+  agentPresets: AgentPresetsClient,
+  request: HostRequest,
+  requestSignal: AbortSignal,
+) {
+  const params = new URLSearchParams();
+  if (session.isDraft) {
+    const state = agentPresets.getSnapshot();
+    const id = session.agentPresetId ?? state.defaultPresetId;
+    const preset = state.presets.find((item) => item.id === id);
+    if (!session.workspaceId || !preset) {
+      return { items: [], incomplete: false };
+    }
+    params.set('workspaceId', session.workspaceId);
+    params.set('presetId', preset.id);
+    params.set('presetVersion', String(preset.version));
+  } else {
+    params.set('sessionId', session.id);
+  }
+  return skillListingSchema.parse(
+    await request(`${AGENT_SKILLS_PATH}?${params}`, undefined, 'GET', requestSignal),
+  );
+}
+
+async function listConnectedWorkspaceFiles(
+  workspaceId: string,
+  query: string,
+  signal: AbortSignal,
+  request: HostRequest,
+  requestSignal: AbortSignal,
+) {
+  const params = new URLSearchParams();
+  if (query) {
+    params.set('q', query);
+  }
+  params.set('limit', '30');
+  return workspaceFileListingSchema.parse(
+    await request(
+      `${WORKSPACES_PATH}/${encodeURIComponent(workspaceId)}/files?${params}`,
+      undefined,
+      'GET',
+      AbortSignal.any([signal, requestSignal]),
+    ),
+  );
+}
+
+async function runSessionSettingMutation<T>(
+  pending: Map<string, number>,
+  field: 'savingRunSettings' | 'savingAccessMode',
+  id: string,
+  update: UpdateSession,
+  run: () => Promise<T>,
+): Promise<T> {
+  const nextCount = (pending.get(id) ?? 0) + 1;
+  pending.set(id, nextCount);
+  if (nextCount === 1) {
+    update(id, (item) => (item[field] ? item : { ...item, [field]: true }));
+  }
+  try {
+    return await run();
+  } finally {
+    const remaining = (pending.get(id) ?? 1) - 1;
+    if (remaining <= 0) {
+      pending.delete(id);
+      update(id, (item) => (item[field] ? { ...item, [field]: false } : item));
+    } else {
+      pending.set(id, remaining);
+    }
+  }
+}
+
+function loadConnectedSessionMessages(
+  id: string,
+  getSnapshot: () => ConversationSnapshot,
+  connect: (id: string) => ReturnType<typeof connectConversation>,
+  signal: AbortSignal,
+) {
+  const existing = getSnapshot().sessions.find((session) => session.id === id);
+  if (existing?.isDraft) {
+    return Promise.resolve(existing.messages);
+  }
+  return connect(id)
+    .history({ signal })
+    .then((history) => conversationMessages(history, activeSubmissionId(history)));
 }
 
 function observeConnectedSession({

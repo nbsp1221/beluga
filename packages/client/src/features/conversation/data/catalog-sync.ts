@@ -11,6 +11,7 @@ import type { ModelProvidersClient } from '../../model-providers/contract.js';
 import type { ConnectedWorkspaceClient } from '../../workspaces/contract.js';
 import type { ConversationSnapshot, Session } from '../contract.js';
 import type { createConversationActivity } from './activity.js';
+import { revokeSessionAttachments } from './attachments.js';
 
 export type DraftBindings = Map<
   string,
@@ -160,6 +161,7 @@ export function createCatalogSync({
   isFirstSendLocked,
   getBoundAccessMode,
   invalidateModelUsage,
+  onSessionRemoved,
   getSnapshot,
   publish,
 }: {
@@ -174,6 +176,7 @@ export function createCatalogSync({
   isFirstSendLocked: (id: string) => boolean;
   getBoundAccessMode: (id: string) => Session['boundAccessMode'];
   invalidateModelUsage: (id: string) => void;
+  onSessionRemoved?: (id: string) => void;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
 }) {
@@ -221,26 +224,36 @@ export function createCatalogSync({
       }
     }
 
-    const retainedLocal = current.sessions
-      .filter(({ id }) => !saved.has(id))
-      .map((session) => {
-        if (!session.isDraft) {
-          return session;
-        }
-        const workspaceId =
-          session.workspaceId !== null && !activeWorkspaceIds.has(session.workspaceId)
-            ? null
-            : session.workspaceId;
-        const savingDraft = isFirstSendLocked(session.id);
-        const submittingDraft = isFirstSendActive(session.id);
-        const boundAccessMode = getBoundAccessMode(session.id);
-        return workspaceId === session.workspaceId &&
+    const retainedLocal: Session[] = [];
+    for (const session of current.sessions) {
+      if (saved.has(session.id)) {
+        continue;
+      }
+      if (!session.isDraft && !isFirstSendActive(session.id) && !draftBindings.has(session.id)) {
+        revokeSessionAttachments(session);
+        onSessionRemoved?.(session.id);
+        continue;
+      }
+      if (!session.isDraft) {
+        retainedLocal.push(session);
+        continue;
+      }
+      const workspaceId =
+        session.workspaceId !== null && !activeWorkspaceIds.has(session.workspaceId)
+          ? null
+          : session.workspaceId;
+      const savingDraft = isFirstSendLocked(session.id);
+      const submittingDraft = isFirstSendActive(session.id);
+      const boundAccessMode = getBoundAccessMode(session.id);
+      retainedLocal.push(
+        workspaceId === session.workspaceId &&
           Boolean(session.savingDraft) === savingDraft &&
           Boolean(session.submittingDraft) === submittingDraft &&
           session.boundAccessMode === boundAccessMode
           ? session
-          : { ...session, workspaceId, savingDraft, submittingDraft, boundAccessMode };
-      });
+          : { ...session, workspaceId, savingDraft, submittingDraft, boundAccessMode },
+      );
+    }
 
     publish({
       ...current,

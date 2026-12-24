@@ -155,17 +155,19 @@ export function useComposerRunSettings({
   const model = selectedModel ?? preferredModel ?? models?.[0];
   const needsModel = client.mode === 'connected' && !selectedModel;
   const effort = selectedModel ? (savedSettings?.effort ?? 'default') : 'default';
-  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [localSettingsSaving, setLocalSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState('');
   const [previewAccess, setPreviewAccess] = useState<AccessModeId>('workspace-write');
-  const [accessSaving, setAccessSaving] = useState(false);
+  const [localAccessSaving, setLocalAccessSaving] = useState(false);
+  const settingsSaving = localSettingsSaving || Boolean(session.savingRunSettings);
+  const accessSaving = localAccessSaving || Boolean(session.savingAccessMode);
 
   const changeRunSettings = async (settings: RunSettings) => {
     if (settingsSaving || (selectedModel?.id === settings.model && effort === settings.effort)) {
       return;
     }
 
-    setSettingsSaving(true);
+    setLocalSettingsSaving(true);
     setSettingsError('');
     try {
       await client.setRunSettings?.(session.id, settings);
@@ -174,19 +176,22 @@ export function useComposerRunSettings({
         reason instanceof Error ? reason.message : 'Could not update model settings.',
       );
     } finally {
-      setSettingsSaving(false);
+      setLocalSettingsSaving(false);
     }
   };
 
   const changeAccessMode = async (nextMode: AccessModeId) => {
-    setAccessSaving(true);
+    if (accessSaving) {
+      return;
+    }
+    setLocalAccessSaving(true);
     setSettingsError('');
     try {
       await client.setAccessMode?.(session.id, nextMode);
     } catch (reason) {
       setSettingsError(reason instanceof Error ? reason.message : 'Could not update access mode.');
     } finally {
-      setAccessSaving(false);
+      setLocalAccessSaving(false);
     }
   };
 

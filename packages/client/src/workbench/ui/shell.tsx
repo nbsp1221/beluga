@@ -9,8 +9,9 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@workspace/ui
 import { ShellButton } from '@workspace/ui/components/shell-button';
 import { Toaster } from '@workspace/ui/components/toast';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@workspace/ui/components/tooltip';
+import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
 import { sidebarLinkClassName } from '@workspace/ui/lib/sidebar-link';
-import { Clock3, Plug, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router';
 import type { Destinations } from '../destinations.js';
@@ -30,6 +31,28 @@ const mobileNavigationButtonClassName =
 const sidebarPanelId = 'destination-sidebar';
 // Layout widths include the divider; the panel library sizes only the content.
 const sidebarDividerWidthPx = 1;
+const sidebarCollapsedKey = 'beluga:sidebar-collapsed';
+const sidebarWidthKey = 'beluga:sidebar-width';
+
+function readStoredSidebarWidth(): number {
+  const raw = readPreference(sidebarWidthKey);
+  if (!raw || !/^\d{3}$/.test(raw)) {
+    return SIDEBAR_DEFAULT;
+  }
+  const width = Number(raw);
+  return width >= SIDEBAR_MIN && width <= SIDEBAR_MAX ? width : SIDEBAR_DEFAULT;
+}
+
+function readStoredSidebarCollapsed(): boolean | undefined {
+  const raw = readPreference(sidebarCollapsedKey);
+  if (raw === 'true') {
+    return true;
+  }
+  if (raw === 'false') {
+    return false;
+  }
+  return undefined;
+}
 
 function overlayDismissSeq(state: unknown) {
   return state &&
@@ -70,6 +93,36 @@ function useWorkbenchShortcuts(onToggleSettings: () => void, onToggleSidebar: ()
   }, []);
 }
 
+function useSidebarPreferences(defaultSidebarOpen?: boolean) {
+  const [initialWidth] = useState(readStoredSidebarWidth);
+  const [sidebarWidth, setSidebarWidth] = useState(initialWidth);
+  const [collapsedPreference, setCollapsedPreference] = useState<boolean | undefined>(() =>
+    defaultSidebarOpen === undefined ? readStoredSidebarCollapsed() : !defaultSidebarOpen,
+  );
+  const preferredWidthRef = useRef(initialWidth);
+
+  const persistCollapsed = (next: boolean) => {
+    setCollapsedPreference(next);
+    writePreference(sidebarCollapsedKey, String(next));
+  };
+
+  const persistWidth = (rawWidth: number) => {
+    const nextWidth = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, Math.round(rawWidth)));
+    preferredWidthRef.current = nextWidth;
+    writePreference(sidebarWidthKey, String(nextWidth));
+  };
+
+  return {
+    initialWidth,
+    sidebarWidth,
+    setSidebarWidth,
+    collapsedPreference,
+    preferredWidthRef,
+    persistCollapsed,
+    persistWidth,
+  };
+}
+
 export function Workbench({
   destinations,
   views,
@@ -89,7 +142,15 @@ export function Workbench({
 
   const frameRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-  const preferredSidebarWidthRef = useRef(SIDEBAR_DEFAULT);
+  const {
+    initialWidth: initialSidebarWidth,
+    sidebarWidth,
+    setSidebarWidth,
+    collapsedPreference,
+    preferredWidthRef: preferredSidebarWidthRef,
+    persistCollapsed,
+    persistWidth,
+  } = useSidebarPreferences(defaultSidebarOpen);
   const sidebarPanelRef = useRef<{
     resize: (size: number) => void;
   } | null>(null);
@@ -98,10 +159,6 @@ export function Workbench({
   const restoreSidebarFocusRef = useRef(false);
 
   const [frameWidth, setFrameWidth] = useState(1024);
-  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT);
-  const [collapsedPreference, setCollapsedPreference] = useState(
-    defaultSidebarOpen === undefined ? undefined : !defaultSidebarOpen,
-  );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -144,7 +201,7 @@ export function Workbench({
       ? preferredSidebarWidthRef.current - sidebarDividerWidthPx
       : 0;
     sidebarPanelRef.current?.resize(panelWidth);
-  }, [sidebarVisible]);
+  }, [sidebarVisible, preferredSidebarWidthRef]);
 
   const focusedElement = () =>
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -157,7 +214,7 @@ export function Workbench({
       setDrawerOpen((value) => !value);
     } else {
       restoreSidebarFocusRef.current = true;
-      setCollapsedPreference(!collapsed);
+      persistCollapsed(!collapsed);
     }
   };
 
@@ -267,11 +324,10 @@ export function Workbench({
                 const sidebarPercent = sizes[sidebarPanelId] ?? 0;
                 if (sidebarPercent === 0) {
                   restoreSidebarFocusRef.current = true;
-                  setCollapsedPreference(true);
+                  persistCollapsed(true);
                 } else {
                   const panelAreaWidth = frameRef.current.clientWidth - sidebarDividerWidthPx;
-                  preferredSidebarWidthRef.current =
-                    (sidebarPercent / 100) * panelAreaWidth + sidebarDividerWidthPx;
+                  persistWidth((sidebarPercent / 100) * panelAreaWidth + sidebarDividerWidthPx);
                 }
               }}
             >
@@ -280,7 +336,7 @@ export function Workbench({
                 panelRef={(panel) => {
                   sidebarPanelRef.current = panel;
                 }}
-                defaultSize={SIDEBAR_DEFAULT - sidebarDividerWidthPx}
+                defaultSize={initialSidebarWidth - sidebarDividerWidthPx}
                 collapsible
                 minSize={SIDEBAR_MIN - sidebarDividerWidthPx}
                 maxSize={SIDEBAR_MAX - sidebarDividerWidthPx}
@@ -434,34 +490,6 @@ function WorkbenchNavigation({
           {!mobile && <TooltipContent side="right">{entry.label}</TooltipContent>}
         </Tooltip>
       ))}
-      <ShellButton
-        label="Plugins"
-        hintSide={mobile ? undefined : 'right'}
-        size="icon-lg"
-        aria-disabled="true"
-        className={
-          mobile
-            ? `${mobileNavigationButtonClassName} text-muted-foreground`
-            : 'text-muted-foreground'
-        }
-      >
-        <Plug className="size-5" />
-        {mobile && <span>Plugins</span>}
-      </ShellButton>
-      <ShellButton
-        label="Automation"
-        hintSide={mobile ? undefined : 'right'}
-        size="icon-lg"
-        aria-disabled="true"
-        className={
-          mobile
-            ? `${mobileNavigationButtonClassName} text-muted-foreground`
-            : 'text-muted-foreground'
-        }
-      >
-        <Clock3 className="size-5" />
-        {mobile && <span>Automation</span>}
-      </ShellButton>
       {!mobile && <div className="flex-1" />}
       <Settings
         sections={settings}

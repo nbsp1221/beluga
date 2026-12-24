@@ -13,7 +13,8 @@ import {
   trajectoryRecordSchema,
   trajectoryStatusSchema,
 } from '@workspace/protocol/host';
-import { applyMigrations } from '../sqlite/services.js';
+import { applyMigrations, withTransaction } from '../sqlite/services.js';
+import { TrajectoryBackfillError } from './contract.js';
 
 function prepareInputEstimate(db: DatabaseSync) {
   // A byte-based estimate of the stored text and JSON, independent of provider usage.
@@ -71,7 +72,114 @@ function preparePageQueries(db: DatabaseSync) {
   const selectTurnRecords = db.prepare(
     'SELECT submission_id, value FROM trajectory_record WHERE session_id = ? AND submission_id = ? ORDER BY sequence',
   );
-  return { selectPage, selectTurnRecords };
+  const deleteSessionTurns = db.prepare('DELETE FROM trajectory_turn WHERE session_id = ?');
+  const sessionHasTrajectory = db.prepare(`
+    SELECT 1 FROM trajectory_turn WHERE session_id = ?
+    UNION ALL
+    SELECT 1 FROM trajectory_input_ref WHERE session_id = ?
+    LIMIT 1
+  `);
+  const selectBackfilled = db.prepare(
+    "SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'",
+  );
+  const markBackfilled = db.prepare(
+    "INSERT OR REPLACE INTO trajectory_meta (key, value) VALUES ('input_ref_backfilled', '1')",
+  );
+  const backfillInputRefs = db.prepare(`
+    INSERT OR IGNORE INTO trajectory_input_ref (hash, session_id)
+      SELECT prompt_hash, session_id FROM trajectory_model_input WHERE prompt_hash IS NOT NULL
+      UNION ALL
+      SELECT tools_hash, session_id FROM trajectory_model_input
+      UNION ALL
+      SELECT item.value, input.session_id
+      FROM trajectory_model_input AS input, json_each(input.message_hashes) AS item
+  `);
+  const selectSessionInputHashes = db.prepare(
+    'SELECT hash FROM trajectory_input_ref WHERE session_id = ?',
+  );
+  const deleteSessionInputRefs = db.prepare(
+    'DELETE FROM trajectory_input_ref WHERE session_id = ?',
+  );
+  const deleteOrphanInputContent = db.prepare(`
+    DELETE FROM trajectory_input_content
+    WHERE hash = ?
+      AND NOT EXISTS (SELECT 1 FROM trajectory_input_ref WHERE hash = ?)
+  `);
+  const insertModelInputRef = db.prepare(
+    'INSERT OR IGNORE INTO trajectory_input_ref (hash, session_id) VALUES (?, ?)',
+  );
+  const summarizeUsage = db.prepare(`
+    WITH records AS (
+      SELECT json_extract(value, '$.kind') AS kind,
+             json_extract(value, '$.durationMs') AS duration,
+             json_extract(value, '$.usage.input') AS input,
+             json_extract(value, '$.usage.output') AS output,
+             json_extract(value, '$.usage.cacheRead') AS cache_read,
+             json_extract(value, '$.usage.cacheWrite') AS cache_write,
+             json_extract(value, '$.usage.totalTokens') AS tokens,
+             round((unixepoch(json_extract(value, '$.firstOutputAt'), 'subsec') -
+                    unixepoch(json_extract(value, '$.timestamp'), 'subsec')) * 1000) AS first_output
+      FROM trajectory_record
+      WHERE session_id = ? AND json_extract(value, '$.kind') IN ('assistant', 'tool')
+    ), measured AS (
+      SELECT *, kind = 'assistant' AND first_output >= 0 AND duration >= first_output AS timed
+      FROM records
+    )
+    SELECT
+      (SELECT count(*) FROM trajectory_turn WHERE session_id = ?) AS turns,
+      count(*) FILTER (WHERE kind = 'assistant') AS steps,
+      sum(duration) FILTER (WHERE kind = 'assistant') AS modelMs,
+      sum(duration) FILTER (WHERE kind = 'tool') AS toolMs,
+      avg(first_output) FILTER (WHERE timed) AS averageFirstOutputMs,
+      1000.0 * sum(output) FILTER (WHERE timed AND duration > first_output AND output > 0)
+        / sum(duration - first_output) FILTER (WHERE timed AND duration > first_output AND output > 0)
+        AS outputTokensPerSecond,
+      coalesce(sum(tokens) FILTER (WHERE kind = 'assistant'), 0) AS tokens,
+      coalesce(sum(input) FILTER (WHERE kind = 'assistant'), 0) AS input,
+      coalesce(sum(output) FILTER (WHERE kind = 'assistant'), 0) AS output,
+      coalesce(sum(cache_read) FILTER (WHERE kind = 'assistant'), 0) AS cacheRead,
+      coalesce(sum(cache_write) FILTER (WHERE kind = 'assistant'), 0) AS cacheWrite
+    FROM measured
+  `);
+
+  const recordInputRefs = (sessionId: string, hashes: Iterable<string>) => {
+    for (const hash of new Set(hashes)) {
+      insertModelInputRef.run(hash, sessionId);
+    }
+  };
+
+  const ensureBackfilled = () => {
+    if (selectBackfilled.get()?.value === '1') {
+      return;
+    }
+    try {
+      withTransaction(db, () => {
+        if (selectBackfilled.get()?.value !== '1') {
+          backfillInputRefs.run();
+          markBackfilled.run();
+        }
+      });
+    } catch (error) {
+      throw new TrajectoryBackfillError(error);
+    }
+  };
+
+  const deleteSession = (sessionId: string) => {
+    if (!sessionHasTrajectory.get(sessionId, sessionId)) {
+      return;
+    }
+    ensureBackfilled();
+    withTransaction(db, () => {
+      const hashes = selectSessionInputHashes.all(sessionId).map((row) => String(row.hash));
+      deleteSessionInputRefs.run(sessionId);
+      deleteSessionTurns.run(sessionId);
+      for (const hash of hashes) {
+        deleteOrphanInputContent.run(hash, hash);
+      }
+    });
+  };
+
+  return { selectPage, selectTurnRecords, summarizeUsage, recordInputRefs, deleteSession };
 }
 
 const trajectorySchemaSql = `
@@ -114,9 +222,33 @@ const trajectorySchemaSql = `
     ON trajectory_turn(session_id, sequence);
 `;
 
+const trajectoryInputRefV3Sql = `
+  DROP TABLE IF EXISTS trajectory_input_ref;
+  CREATE TABLE trajectory_input_ref (
+    hash TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (hash, session_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX trajectory_input_ref_session
+    ON trajectory_input_ref (session_id);
+  CREATE TABLE IF NOT EXISTS trajectory_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  INSERT OR REPLACE INTO trajectory_meta (key, value)
+  VALUES (
+    'input_ref_backfilled',
+    CASE WHEN EXISTS (SELECT 1 FROM trajectory_model_input LIMIT 1) THEN '0' ELSE '1' END
+  );
+`;
+
 function initializeTrajectory(db: DatabaseSync) {
   db.exec('PRAGMA foreign_keys = ON');
-  applyMigrations(db, [(database) => database.exec(trajectorySchemaSql)]);
+  applyMigrations(db, [
+    (database) => database.exec(trajectorySchemaSql),
+    () => undefined,
+    (database) => database.exec(trajectoryInputRefV3Sql),
+  ]);
   db.exec(`
     UPDATE trajectory_record SET value = json_set(value, '$.status', 'interrupted')
     WHERE json_extract(value, '$.kind') = 'compaction'
@@ -156,40 +288,8 @@ export function createTrajectoryStore(db: DatabaseSync) {
       AND json_extract(value, '$.kind') = 'assistant'
   `);
 
-  const { selectPage, selectTurnRecords } = preparePageQueries(db);
-  const summarizeUsage = db.prepare(`
-    WITH records AS (
-      SELECT json_extract(value, '$.kind') AS kind,
-             json_extract(value, '$.durationMs') AS duration,
-             json_extract(value, '$.usage.input') AS input,
-             json_extract(value, '$.usage.output') AS output,
-             json_extract(value, '$.usage.cacheRead') AS cache_read,
-             json_extract(value, '$.usage.cacheWrite') AS cache_write,
-             json_extract(value, '$.usage.totalTokens') AS tokens,
-             round((unixepoch(json_extract(value, '$.firstOutputAt'), 'subsec') -
-                    unixepoch(json_extract(value, '$.timestamp'), 'subsec')) * 1000) AS first_output
-      FROM trajectory_record
-      WHERE session_id = ? AND json_extract(value, '$.kind') IN ('assistant', 'tool')
-    ), measured AS (
-      SELECT *, kind = 'assistant' AND first_output >= 0 AND duration >= first_output AS timed
-      FROM records
-    )
-    SELECT
-      (SELECT count(*) FROM trajectory_turn WHERE session_id = ?) AS turns,
-      count(*) FILTER (WHERE kind = 'assistant') AS steps,
-      sum(duration) FILTER (WHERE kind = 'assistant') AS modelMs,
-      sum(duration) FILTER (WHERE kind = 'tool') AS toolMs,
-      avg(first_output) FILTER (WHERE timed) AS averageFirstOutputMs,
-      1000.0 * sum(output) FILTER (WHERE timed AND duration > first_output AND output > 0)
-        / sum(duration - first_output) FILTER (WHERE timed AND duration > first_output AND output > 0)
-        AS outputTokensPerSecond,
-      coalesce(sum(tokens) FILTER (WHERE kind = 'assistant'), 0) AS tokens,
-      coalesce(sum(input) FILTER (WHERE kind = 'assistant'), 0) AS input,
-      coalesce(sum(output) FILTER (WHERE kind = 'assistant'), 0) AS output,
-      coalesce(sum(cache_read) FILTER (WHERE kind = 'assistant'), 0) AS cacheRead,
-      coalesce(sum(cache_write) FILTER (WHERE kind = 'assistant'), 0) AS cacheWrite
-    FROM measured
-  `);
+  const { selectPage, selectTurnRecords, summarizeUsage, recordInputRefs, deleteSession } =
+    preparePageQueries(db);
   const selectCompaction = db.prepare(`
     SELECT sequence, json_extract(value, '$.status') AS status
     FROM trajectory_record WHERE session_id = ?
@@ -326,6 +426,7 @@ export function createTrajectoryStore(db: DatabaseSync) {
         const previous = previousPrompt.get(sessionId);
         const promptHash = input.systemPrompt === undefined ? null : putContent(input.systemPrompt);
         const messageHashes = input.messages.map(putContent);
+        const toolsHash = putContent(input.tools);
 
         saveInput.run(
           sessionId,
@@ -333,8 +434,13 @@ export function createTrajectoryStore(db: DatabaseSync) {
           modelId,
           promptHash,
           JSON.stringify(messageHashes),
-          putContent(input.tools),
+          toolsHash,
         );
+        recordInputRefs(sessionId, [
+          ...(promptHash ? [promptHash] : []),
+          toolsHash,
+          ...messageHashes,
+        ]);
 
         if (observeSystemPrompt && promptHash && previous?.prompt_hash !== promptHash) {
           const record: TrajectoryRecord = {
@@ -434,6 +540,10 @@ export function createTrajectoryStore(db: DatabaseSync) {
           };
         }),
       };
+    },
+    deleteSession(sessionId: string) {
+      deleteSession(sessionId);
+      revisions.delete(sessionId);
     },
   };
 }

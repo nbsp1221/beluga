@@ -19,6 +19,7 @@ const connectionsBase = '/api/desktop/connections';
 const DESKTOP_NOTIFY_PATH = '/api/desktop/notify';
 const DESKTOP_EVENTS_PATH = '/api/desktop/events';
 const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
+const maxPreferenceBatch = 41;
 const validToken = '00112233-4455-6677-8899-aabbccddeeff';
 
 interface ConnectionRow {
@@ -997,8 +998,13 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
     { entries: [{ key: 'theme', value: 'neon' }] },
     { entries: [{ key: 'beluga:busy-send-behavior', value: 'drop' }] },
     { entries: [{ key: 'beluga.trajectory.duration', value: 'yes' }] },
+    { entries: [{ key: 'beluga:chat-font-size', value: 'huge' }] },
+    { entries: [{ key: 'beluga:work-details', value: 'verbose' }] },
+    { entries: [{ key: 'beluga:work-collapse', value: 'sometimes' }] },
+    { entries: [{ key: 'beluga:sidebar-width', value: '100' }] },
+    { entries: [{ key: 'beluga:sidebar-width', value: '999' }] },
     {
-      entries: Array.from({ length: 37 }, (_, index) => ({
+      entries: Array.from({ length: maxPreferenceBatch + 1 }, (_, index) => ({
         key: `beluga:last-workspace:ssh://overflow-${index}:8917`,
         value: `ws-${index}`,
       })),
@@ -1024,6 +1030,11 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
           { key: 'theme', value: 'dark' },
           { key: 'beluga:busy-send-behavior', value: 'stop-and-send' },
           { key: 'beluga.trajectory.duration', value: 'true' },
+          { key: 'beluga:chat-font-size', value: 'large' },
+          { key: 'beluga:work-details', value: 'detailed' },
+          { key: 'beluga:work-collapse', value: 'never' },
+          { key: 'beluga:sidebar-collapsed', value: 'true' },
+          { key: 'beluga:sidebar-width', value: '280' },
           { key: 'beluga:last-workspace', value: 'ws-local-1' },
         ],
       }),
@@ -1061,6 +1072,11 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
   expect(reloaded.theme).toBe('dark');
   expect(reloaded['beluga:busy-send-behavior']).toBe('stop-and-send');
   expect(reloaded['beluga.trajectory.duration']).toBe('true');
+  expect(reloaded['beluga:chat-font-size']).toBe('large');
+  expect(reloaded['beluga:work-details']).toBe('detailed');
+  expect(reloaded['beluga:work-collapse']).toBe('never');
+  expect(reloaded['beluga:sidebar-collapsed']).toBe('true');
+  expect(reloaded['beluga:sidebar-width']).toBe('280');
   expect(reloaded['beluga:last-workspace']).toBe('ws-local-1');
   expect(reloaded['beluga:last-workspace:ssh://host-1:8917']).toBeUndefined();
   expect(reloaded['beluga:last-workspace:ssh://host-35:8917']).toBe('ws-35');

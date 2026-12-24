@@ -4,6 +4,7 @@ import {
   DESKTOP_NOTIFY_PATH,
   type DesktopNotificationMode,
   type DesktopNotificationRequest,
+  MANUAL_UNREAD_MARKER,
   desktopNotificationModeSchema,
 } from '@workspace/protocol/host';
 import {
@@ -241,9 +242,11 @@ export function createDesktopNotifier({
         }
         const previous = baseline[sessionId];
         const failure = item.lastFailure !== previous?.lastFailure && item.lastFailure;
-        const submissionId =
-          failure ||
-          (item.unreadCompletion !== previous?.unreadCompletion && item.unreadCompletion);
+        const unread =
+          item.unreadCompletion !== previous?.unreadCompletion &&
+          item.unreadCompletion !== MANUAL_UNREAD_MARKER &&
+          item.unreadCompletion;
+        const submissionId = failure || unread;
         if (!submissionId) {
           continue;
         }

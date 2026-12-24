@@ -3,6 +3,7 @@ import type { Hono } from 'hono';
 import { observe } from '@flue/runtime';
 import {
   type ConversationActivity,
+  MANUAL_UNREAD_MARKER,
   acknowledgeConversationSchema,
   productRoutes,
 } from '@workspace/protocol/host';
@@ -85,6 +86,7 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
 
     if (event.type === 'submission_running') {
       recentFailures.delete(id);
+      catalog.acknowledgeCompletion(id, MANUAL_UNREAD_MARKER);
       const submissions = running.get(id)?.submissions ?? new Set<string>();
       submissions.add(event.submissionId);
       running.set(id, { lastActivityAt: event.timestamp, submissions });
@@ -156,8 +158,13 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
     refresh() {
       publish();
     },
+    clearSession(sessionId: string) {
+      recentFailures.delete(sessionId);
+      publish();
+    },
     mountRoutes(app: Hono) {
-      const { conversationActivity, acknowledgeConversation } = productRoutes;
+      const { conversationActivity, acknowledgeConversation, markConversationUnread } =
+        productRoutes;
       app.on(conversationActivity.method, conversationActivity.path, (c) => {
         const accept = c.req.header('accept') ?? '';
         if (accept.includes('application/json') && !accept.includes('text/event-stream')) {
@@ -184,6 +191,28 @@ export function observeConversationActivity(catalog: WorkspaceCatalog) {
           return c.body(null, 204);
         },
       );
+      app.on(markConversationUnread.method, markConversationUnread.path, (c) => {
+        const id = c.req.param('id');
+        const session = catalog.findSession(id);
+        if (!session) {
+          return c.json({ error: 'Unknown session' }, 404);
+        }
+        if (session.archivedAt) {
+          return c.json(
+            { error: 'Restore this archived conversation before marking it unread.' },
+            409,
+          );
+        }
+        if (running.has(id)) {
+          return c.json(
+            { error: 'Wait for the active response before marking this conversation unread.' },
+            409,
+          );
+        }
+        catalog.markUnread(id, new Date().toISOString());
+        publish();
+        return c.body(null, 204);
+      });
     },
   };
 }

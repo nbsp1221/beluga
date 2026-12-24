@@ -1,5 +1,5 @@
 import type { Plugin } from '@workspace/runtime';
-import { FolderGit2, MessageCircle } from 'lucide-react';
+import { MessageCircle } from 'lucide-react';
 import { CommandPalette } from './shell/command-palette.js';
 import { Conversation } from './shell/conversation.js';
 import {
@@ -8,7 +8,6 @@ import {
 } from './shell/general-settings-slots.js';
 import { ConversationSidebar } from './shell/sidebar.js';
 import { createConversationViews } from './view-registry.js';
-import { WorkspaceSettings } from './workspace-settings.js';
 import '../../transport/contract.js';
 import '../../workbench/contract.js';
 
@@ -44,16 +43,6 @@ export function createConversationPlugin(connected: boolean): Plugin {
           viewsRegistry.register('settings-general-default-permission', () => (
             <DefaultPermissionSettingField client={client} hostLabel={hostLabel} />
           )),
-        );
-        context.onDispose(
-          destinations.registerSetting({
-            id: 'workspaces',
-            label: 'Workspaces',
-            icon: FolderGit2,
-            description: 'Defaults for starting chats in local Git projects.',
-            order: 1,
-            component: WorkspaceSettings,
-          }),
         );
       }
       context.onDispose(

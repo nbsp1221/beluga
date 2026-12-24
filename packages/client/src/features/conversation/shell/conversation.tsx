@@ -1,4 +1,8 @@
-import { agentSkillsCapabilityId, availableAccessModes } from '@workspace/protocol/host';
+import {
+  MANUAL_UNREAD_MARKER,
+  agentSkillsCapabilityId,
+  availableAccessModes,
+} from '@workspace/protocol/host';
 import { Dialog } from '@workspace/ui/components/dialog';
 import { Tabs, TabsContent } from '@workspace/ui/components/tabs';
 import {
@@ -98,6 +102,82 @@ function useComposerSeat(floatingComposer: boolean, hasSession: boolean, hasWork
   return { composerSeatRef, composerHeight };
 }
 
+function useAcknowledgeManualUnread(
+  activity: ConversationClient['activity'],
+  sessionId: string | undefined,
+  visible: boolean,
+) {
+  const snapshot = useSyncExternalStore(
+    activity?.subscribe ?? subscribeToEmptyStore,
+    activity?.getSnapshot ?? getEmptySnapshot,
+  );
+  const entryKey = visible && sessionId ? sessionId : undefined;
+  const lastEntryRef = useRef<string | undefined>(undefined);
+  const armedForRef = useRef<string | undefined>(undefined);
+  const entryMarkCountRef = useRef(0);
+  const hasSnapshot = activity?.hasSnapshot() ?? false;
+  const unreadCompletion = entryKey ? snapshot?.[entryKey]?.unreadCompletion : undefined;
+
+  useEffect(() => {
+    if (entryKey !== lastEntryRef.current) {
+      lastEntryRef.current = entryKey;
+      armedForRef.current = entryKey;
+      entryMarkCountRef.current = entryKey ? (activity?.localMarkCount?.(entryKey) ?? 0) : 0;
+    }
+    if (!activity || !entryKey || armedForRef.current !== entryKey) {
+      return;
+    }
+    if ((activity.localMarkCount?.(entryKey) ?? 0) !== entryMarkCountRef.current) {
+      armedForRef.current = undefined;
+      return;
+    }
+    if (!hasSnapshot) {
+      return;
+    }
+    if (unreadCompletion !== MANUAL_UNREAD_MARKER) {
+      armedForRef.current = undefined;
+      return;
+    }
+
+    let frame: number | undefined;
+    let requested = false;
+
+    const canAck = () => document.visibilityState === 'visible' && document.hasFocus();
+
+    const schedule = () => {
+      if (requested || frame !== undefined || !canAck()) {
+        return;
+      }
+      frame = window.requestAnimationFrame(() => {
+        frame = undefined;
+        if ((activity.localMarkCount?.(entryKey) ?? 0) !== entryMarkCountRef.current) {
+          armedForRef.current = undefined;
+          return;
+        }
+        if (canAck() && armedForRef.current === entryKey) {
+          requested = true;
+          armedForRef.current = undefined;
+          void activity.acknowledge(entryKey, MANUAL_UNREAD_MARKER).catch(() => {
+            requested = false;
+            armedForRef.current = entryKey;
+          });
+        }
+      });
+    };
+
+    schedule();
+    window.addEventListener('focus', schedule);
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      if (frame !== undefined) {
+        window.cancelAnimationFrame(frame);
+      }
+      window.removeEventListener('focus', schedule);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [activity, entryKey, hasSnapshot, unreadCompletion]);
+}
+
 function conversationViewSearch(current: URLSearchParams, view: string) {
   const next = new URLSearchParams(current);
   if (view === 'chat') {
@@ -186,6 +266,7 @@ export function Conversation({
   const active = resolveConversationView(entries, search.get('view'));
   const floatingComposer = active?.composer === 'floating';
   const conversationVisible = !mobile || Boolean(routeId);
+  useAcknowledgeManualUnread(client.activity, persistedId, conversationVisible);
   const hasWorkspaces = workspaces.length > 0;
   const needsFallbackDraft = !routeId && !session && hasWorkspaces;
   useFallbackDraft(client, workspaces, mobile, navigate, needsFallbackDraft);

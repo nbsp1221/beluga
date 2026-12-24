@@ -123,11 +123,13 @@ export function createSubmissionClient({
   refreshActive,
 }: SubmissionClientDeps): Pick<ConversationClient, 'send' | 'stop'> & {
   retireAttachment: (sessionId: string, attachmentId: string) => void;
+  clearSession: (sessionId: string) => void;
 } {
   const pendingDeliveries = new Map<
     string,
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
+  const retryingSessions = new Set<string>();
 
   async function saveDraftSession(
     id: string,
@@ -213,6 +215,10 @@ export function createSubmissionClient({
         pendingDeliveries.delete(sessionId);
       }
     },
+    clearSession(sessionId) {
+      pendingDeliveries.delete(sessionId);
+      retryingSessions.delete(sessionId);
+    },
     async send(id, options) {
       // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
       if (draftLock.isActive(id)) {
@@ -223,8 +229,15 @@ export function createSubmissionClient({
         throw new Error('Attachments must be added through the session draft.');
       }
       const session = snapshot.sessions.find((session) => session.id === id);
-      const text = session?.draft.trim() ?? '';
-      const draftAttachments = session?.draftAttachments ?? [];
+      if (session?.savingRunSettings || session?.savingAccessMode) {
+        throw new Error('Wait for model or permission changes to finish before sending.');
+      }
+      const directText = options.text !== undefined;
+      if (directText && retryingSessions.has(id)) {
+        return;
+      }
+      const text = (directText ? options.text : session?.draft)?.trim() ?? '';
+      const draftAttachments = directText ? [] : (session?.draftAttachments ?? []);
       if (!session || (!text && !draftAttachments.length)) {
         return;
       }
@@ -233,154 +246,147 @@ export function createSubmissionClient({
         throw new Error(payloadError);
       }
 
-      // Single-slot per-session delivery key: reuse for matching retry, restore on pre-send error.
-      const attachmentIds = draftAttachments.map((item) => item.id);
-      const fingerprint = `${text}\0${attachmentIds.join(',')}`;
-      const existing = pendingDeliveries.get(id);
-      const reused = existing?.fingerprint === fingerprint;
-      const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
-      const replaced = reused ? undefined : existing;
-      pendingDeliveries.set(id, delivery);
-
-      const submittedAccessMode = session.isDraft
-        ? (draftBindings.get(id)?.accessMode ??
-          resolveSubmittedAccessMode(
-            session,
-            agentPresets.getSnapshot(),
-            snapshot.defaultAccessMode ?? 'read-only',
-          ))
-        : undefined;
-      const firstSendToken = submittedAccessMode
-        ? draftLock.acquire(id, submittedAccessMode)
-        : undefined;
-
-      let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
+      if (directText) {
+        retryingSessions.add(id);
+        update(id, (item) => (item.retrying ? item : { ...item, retrying: true }));
+      }
       try {
-        deliveredAttachments = draftAttachments.length
-          ? await encodeDeliveredAttachments(draftAttachments)
-          : [];
-        if (
-          submittedAccessMode &&
-          firstSendToken &&
-          getSnapshot().sessions.find((item) => item.id === id)?.isDraft
-        ) {
-          await saveDraftSession(id, session, submittedAccessMode, firstSendToken);
+        // Single-slot per-session delivery key: reuse for matching retry, restore on pre-send error.
+        const attachmentIds = draftAttachments.map((item) => item.id);
+        const fingerprint = `${text}\0${attachmentIds.join(',')}`;
+        const existing = pendingDeliveries.get(id);
+        const reused = existing?.fingerprint === fingerprint;
+        const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
+        const replaced = reused ? undefined : existing;
+        pendingDeliveries.set(id, delivery);
+
+        const submittedAccessMode = session.isDraft
+          ? (draftBindings.get(id)?.accessMode ??
+            resolveSubmittedAccessMode(
+              session,
+              agentPresets.getSnapshot(),
+              snapshot.defaultAccessMode ?? 'read-only',
+            ))
+          : undefined;
+        const firstSendToken = submittedAccessMode
+          ? draftLock.acquire(id, submittedAccessMode)
+          : undefined;
+
+        let deliveredAttachments: Awaited<ReturnType<typeof encodeDeliveredAttachments>>;
+        try {
+          deliveredAttachments = draftAttachments.length
+            ? await encodeDeliveredAttachments(draftAttachments)
+            : [];
+          if (
+            submittedAccessMode &&
+            firstSendToken &&
+            getSnapshot().sessions.find((item) => item.id === id)?.isDraft
+          ) {
+            await saveDraftSession(id, session, submittedAccessMode, firstSendToken);
+          }
+        } catch (error) {
+          if (!reused && pendingDeliveries.get(id) === delivery) {
+            if (replaced && !replaced.accepted) {
+              pendingDeliveries.set(id, replaced);
+            } else {
+              pendingDeliveries.delete(id);
+            }
+          }
+          if (firstSendToken) {
+            draftLock.release(id, firstSendToken);
+          }
+          throw error;
         }
-      } catch (error) {
-        if (!reused && pendingDeliveries.get(id) === delivery) {
-          if (replaced && !replaced.accepted) {
-            pendingDeliveries.set(id, replaced);
-          } else {
+
+        const client = connect(id);
+        let receipt: Awaited<ReturnType<typeof client.send>>;
+        try {
+          receipt = await client.send({
+            message: {
+              kind: 'user',
+              body: text,
+              ...(deliveredAttachments.length ? { attachments: deliveredAttachments } : {}),
+            },
+            idempotencyKey: delivery.key,
+            signal,
+          });
+        } catch (error) {
+          if (
+            !reused &&
+            isDefinitiveSubmissionRejection(error) &&
+            pendingDeliveries.get(id) === delivery
+          ) {
             pendingDeliveries.delete(id);
           }
+          if (firstSendToken) {
+            draftLock.release(id, firstSendToken);
+          }
+          throw formatSubmissionError(error);
         }
-        if (firstSendToken) {
-          draftLock.release(id, firstSendToken);
-        }
-        throw error;
-      }
 
-      const client = connect(id);
-      let receipt: Awaited<ReturnType<typeof client.send>>;
-      try {
-        receipt = await client.send({
-          message: {
-            kind: 'user',
-            body: text,
-            ...(deliveredAttachments.length ? { attachments: deliveredAttachments } : {}),
-          },
-          idempotencyKey: delivery.key,
-          signal,
-        });
-      } catch (error) {
+        delivery.accepted = true;
+        if (firstSendToken) {
+          draftLock.release(id, firstSendToken, false);
+        }
+        const sentIds = new Set(draftAttachments.map((item) => item.id));
+        const currentDelivery = pendingDeliveries.get(id);
         if (
-          !reused &&
-          isDefinitiveSubmissionRejection(error) &&
-          pendingDeliveries.get(id) === delivery
+          currentDelivery === delivery ||
+          currentDelivery?.attachmentIds.some((attId) => sentIds.has(attId))
         ) {
           pendingDeliveries.delete(id);
         }
-        if (firstSendToken) {
-          draftLock.release(id, firstSendToken);
+        for (const item of draftAttachments) {
+          revokeDraftAttachment(item);
         }
-        throw formatSubmissionError(error);
-      }
-
-      delivery.accepted = true;
-      if (firstSendToken) {
-        draftLock.release(id, firstSendToken, false);
-      }
-      const sentIds = new Set(draftAttachments.map((item) => item.id));
-      const currentDelivery = pendingDeliveries.get(id);
-      if (
-        currentDelivery === delivery ||
-        currentDelivery?.attachmentIds.some((attId) => sentIds.has(attId))
-      ) {
-        pendingDeliveries.delete(id);
-      }
-      for (const item of draftAttachments) {
-        revokeDraftAttachment(item);
-      }
-      const queuedSubmissionId = receipt.submissionId;
-      update(id, (current) => {
-        const shouldQueueIndicator =
-          Boolean(current.activeSubmissionId) &&
-          Boolean(queuedSubmissionId) &&
-          current.activeSubmissionId !== queuedSubmissionId &&
-          !(current.queuedMessages ?? []).some((item) => item.submissionId === queuedSubmissionId);
-        return {
-          ...current,
-          savingDraft: draftLock.isLocked(id),
-          submittingDraft: draftLock.isActive(id),
-          draft: current.draft.trim() === text ? '' : current.draft,
-          draftAttachments: (current.draftAttachments ?? []).filter(
-            (item) => !sentIds.has(item.id),
-          ),
-          ...(shouldQueueIndicator
-            ? {
-                queuedMessages: [
-                  ...(current.queuedMessages ?? []),
-                  {
-                    submissionId: queuedSubmissionId,
-                    text,
-                    attachmentCount: draftAttachments.length,
-                  },
-                ],
-              }
-            : {}),
-        };
-      });
-      refreshActive(id);
-      options.onAccepted?.();
-
-      try {
-        await client.wait(receipt, { signal });
-      } catch (error) {
-        if (error instanceof FlueExecutionError && isSkillLoadFailure(error.error)) {
-          update(id, (session) => ({ ...session, draft: session.draft || text }));
-        }
-        if (
-          !(
-            error instanceof FlueExecutionError &&
-            (error.failure === 'aborted' || conversationFailureMessage(error.error))
-          )
-        ) {
-          throw error;
-        }
-      } finally {
-        if (queuedSubmissionId) {
-          update(id, (current) => {
-            if (!current.queuedMessages?.some((item) => item.submissionId === queuedSubmissionId)) {
-              return current;
-            }
-            const remaining = current.queuedMessages.filter(
-              (item) => item.submissionId !== queuedSubmissionId,
+        const queuedSubmissionId = receipt.submissionId;
+        update(id, (current) => {
+          const shouldQueueIndicator =
+            Boolean(current.activeSubmissionId) &&
+            Boolean(queuedSubmissionId) &&
+            current.activeSubmissionId !== queuedSubmissionId &&
+            !(current.queuedMessages ?? []).some(
+              (item) => item.submissionId === queuedSubmissionId,
             );
-            return {
-              ...current,
-              queuedMessages: remaining.length ? remaining : undefined,
-            };
-          });
+          return {
+            ...current,
+            savingDraft: draftLock.isLocked(id),
+            submittingDraft: draftLock.isActive(id),
+            draft: !directText && current.draft.trim() === text ? '' : current.draft,
+            draftAttachments: (current.draftAttachments ?? []).filter(
+              (item) => !sentIds.has(item.id),
+            ),
+            ...(shouldQueueIndicator
+              ? {
+                  queuedMessages: [
+                    ...(current.queuedMessages ?? []),
+                    {
+                      submissionId: queuedSubmissionId,
+                      text,
+                      attachmentCount: draftAttachments.length,
+                    },
+                  ],
+                }
+              : {}),
+          };
+        });
+        refreshActive(id);
+        options.onAccepted?.();
+
+        await waitForSubmissionSettlement({
+          client,
+          receipt,
+          signal,
+          id,
+          text,
+          directText,
+          queuedSubmissionId,
+          update,
+        });
+      } finally {
+        if (directText) {
+          retryingSessions.delete(id);
+          update(id, (item) => (item.retrying ? { ...item, retrying: false } : item));
         }
       }
     },
@@ -402,6 +408,57 @@ export function createSubmissionClient({
       refreshActive(id);
     },
   };
+}
+
+async function waitForSubmissionSettlement({
+  client,
+  receipt,
+  signal,
+  id,
+  text,
+  directText,
+  queuedSubmissionId,
+  update,
+}: {
+  client: ReturnType<typeof connectConversation>;
+  receipt: Awaited<ReturnType<ReturnType<typeof connectConversation>['send']>>;
+  signal: AbortSignal;
+  id: string;
+  text: string;
+  directText: boolean;
+  queuedSubmissionId: string | undefined;
+  update: UpdateSession;
+}) {
+  try {
+    await client.wait(receipt, { signal });
+  } catch (error) {
+    if (!directText && error instanceof FlueExecutionError && isSkillLoadFailure(error.error)) {
+      update(id, (session) => ({ ...session, draft: session.draft || text }));
+    }
+    if (
+      !(
+        error instanceof FlueExecutionError &&
+        (error.failure === 'aborted' || conversationFailureMessage(error.error))
+      )
+    ) {
+      throw error;
+    }
+  } finally {
+    if (queuedSubmissionId) {
+      update(id, (current) => {
+        if (!current.queuedMessages?.some((item) => item.submissionId === queuedSubmissionId)) {
+          return current;
+        }
+        const remaining = current.queuedMessages.filter(
+          (item) => item.submissionId !== queuedSubmissionId,
+        );
+        return {
+          ...current,
+          queuedMessages: remaining.length ? remaining : undefined,
+        };
+      });
+    }
+  }
 }
 
 function formatSubmissionError(error: unknown): unknown {

@@ -3,6 +3,7 @@ import type { AccessMode } from '@workspace/protocol/host';
 import type { read } from '../filesystem/read.js';
 import type { createWorkspaceCatalog } from './catalog.js';
 
+export { DeletedSessionError } from './catalog.js';
 export { resolveProjectRoot } from './project-root.js';
 
 export type WorkspaceCatalog = Omit<

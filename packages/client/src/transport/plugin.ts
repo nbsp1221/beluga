@@ -9,6 +9,7 @@ export interface HostTransportOptions {
   prefix?: string;
   workspaceStorageKey?: string;
   hostLabel?: string;
+  sessionUrl?: (id: string) => string;
 }
 
 export function createHostQueryClient() {
@@ -28,6 +29,7 @@ export function createHostTransport({
   prefix,
   workspaceStorageKey,
   hostLabel,
+  sessionUrl,
 }: HostTransportOptions = {}): Plugin {
   return {
     id: 'host-transport',
@@ -47,6 +49,7 @@ export function createHostTransport({
         prefix,
         workspaceStorageKey,
         hostLabel,
+        sessionUrl,
       });
     },
   };
