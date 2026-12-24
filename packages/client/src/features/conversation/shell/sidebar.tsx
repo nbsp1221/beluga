@@ -1,7 +1,9 @@
+import { MANUAL_UNREAD_MARKER } from '@workspace/protocol/host';
 import { Slot, type ViewRegistry } from '@workspace/runtime/react';
 import { Button } from '@workspace/ui/components/button';
 import { Dialog } from '@workspace/ui/components/dialog';
 import { toast } from '@workspace/ui/components/toast';
+import { copyText } from '@workspace/ui/lib/clipboard';
 import { MessageCirclePlus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useLocation, useNavigate } from 'react-router';
@@ -10,6 +12,7 @@ import type { ConversationClient, Session } from '../contract.js';
 import { getEmptySnapshot, subscribeToEmptyStore } from '../../../state/store.js';
 import { useLayout } from '../../../workbench/contract.js';
 import type { SessionRowActions } from './session-row.js';
+import { downloadSessionMarkdown } from './export-markdown.js';
 import { SessionActivity } from './session-activity.js';
 import {
   filterArchivedSessions,
@@ -45,6 +48,30 @@ function useSidebarSessions(client: ConversationClient): readonly Session[] {
     return client.subscribe(sync);
   }, [client]);
   return sessions;
+}
+
+async function resolvePostRemovalPath(
+  client: ConversationClient,
+  workspaceClient: WorkspaceClient,
+  removedIds: ReadonlySet<string>,
+): Promise<string> {
+  const latestSessions = client.getSnapshot().sessions;
+  const next =
+    latestSessions.find((item) => !removedIds.has(item.id) && !item.archivedAt && !item.isDraft) ??
+    latestSessions.find((item) => !removedIds.has(item.id) && !item.archivedAt);
+  if (next) {
+    return `/chat/${next.id}`;
+  }
+  const activeWorkspaces = workspaceClient.getSnapshot();
+  if (activeWorkspaces.length > 0) {
+    try {
+      const fallbackWorkspaceId = client.mode === 'demo' ? (activeWorkspaces[0]?.id ?? null) : null;
+      return `/chat/${await client.createSession(fallbackWorkspaceId)}`;
+    } catch {
+      // Fall through to /chat if creating a replacement draft fails.
+    }
+  }
+  return '/chat';
 }
 
 export function ConversationSidebar({
@@ -99,6 +126,7 @@ export function ConversationSidebar({
   const [showArchived, setShowArchived] = useState(false);
   const [adding, setAdding] = useState(false);
   const [renaming, setRenaming] = useState<Session | null>(null);
+  const [deletingSession, setDeletingSession] = useState<Session | null>(null);
   const [removingWorkspace, setRemovingWorkspace] = useState<{ id: string; label: string } | null>(
     null,
   );
@@ -178,32 +206,14 @@ export function ConversationSidebar({
     if (!removedIds.has(sessionId)) {
       return;
     }
-    const latestSessions = client.getSnapshot().sessions;
-    const next =
-      latestSessions.find(
-        (item) => !removedIds.has(item.id) && !item.archivedAt && !item.isDraft,
-      ) ?? latestSessions.find((item) => !removedIds.has(item.id) && !item.archivedAt);
-    if (next) {
-      await navigate(`/chat/${next.id}`);
-      return;
-    }
-    const activeWorkspaces = workspaceClient.getSnapshot();
-    if (activeWorkspaces.length > 0) {
-      try {
-        const fallbackWorkspaceId =
-          client.mode === 'demo' ? (activeWorkspaces[0]?.id ?? null) : null;
-        await navigate(`/chat/${await client.createSession(fallbackWorkspaceId)}`);
-        return;
-      } catch {
-        // Fall through to /chat if creating a replacement draft fails.
-      }
-    }
-    await navigate('/chat');
+    await navigate(await resolvePostRemovalPath(client, workspaceClient, removedIds));
   };
 
   const sessionActions = createSidebarSessionActions({
     client,
+    activity,
     onRename: setRenaming,
+    onDelete: client.deleteSession ? setDeletingSession : undefined,
     onArchiveDone: (id) => {
       void navigateAwayFrom(new Set([id]));
     },
@@ -336,12 +346,20 @@ export function ConversationSidebar({
           }}
         />
         <SidebarLifecycleDialogs
+          mode={client.mode}
           renaming={renaming}
+          deletingSession={deletingSession}
           removingWorkspace={removingWorkspace}
           onCloseRename={() => setRenaming(null)}
+          onCloseDeleteSession={() => setDeletingSession(null)}
           onCloseRemoveWorkspace={() => setRemovingWorkspace(null)}
           onSaveRename={async (id, title) => {
             await client.updateSession?.(id, { title });
+          }}
+          onConfirmDeleteSession={async (id) => {
+            await client.deleteSession?.(id);
+            await navigateAwayFrom(new Set([id]));
+            toast.add({ title: 'Conversation deleted' });
           }}
           onConfirmRemoveWorkspace={async (id) => {
             const affected = new Set(
@@ -363,20 +381,89 @@ export function ConversationSidebar({
 
 function createSidebarSessionActions({
   client,
+  activity,
   onRename,
+  onDelete,
   onArchiveDone,
   onRestore,
 }: {
   client: ConversationClient;
+  activity: ReturnType<NonNullable<ConversationClient['activity']>['getSnapshot']> | undefined;
   onRename: (session: Session) => void;
+  onDelete?: (session: Session) => void;
   onArchiveDone: (id: string) => void;
   onRestore: (id: string) => Promise<void>;
-}): SessionRowActions | undefined {
+}): SessionRowActions {
+  const sessionUrl = client.sessionUrl;
+  const baseActions: SessionRowActions = {
+    ...(sessionUrl
+      ? {
+          onCopyLink: (session) => {
+            const url = sessionUrl(session.id);
+            void copyText(url)
+              .then(() => {
+                toast.add({ title: 'Chat link copied' });
+              })
+              .catch(() => {
+                toast.add({ type: 'error', title: 'Could not copy chat link' });
+              });
+          },
+        }
+      : {}),
+    onExport: (session) => {
+      void (async () => {
+        const latestSession =
+          client.getSnapshot().sessions.find((item) => item.id === session.id) ?? session;
+        const messages = client.loadSessionMessages
+          ? await client.loadSessionMessages(session.id)
+          : latestSession.messages;
+        downloadSessionMarkdown(latestSession, messages);
+        toast.add({ title: 'Conversation exported' });
+      })().catch((caught: unknown) => {
+        toast.add({
+          type: 'error',
+          title:
+            caught instanceof Error && caught.message
+              ? caught.message
+              : 'Could not export this conversation.',
+        });
+      });
+    },
+  };
+
   if (!client.updateSession) {
-    return undefined;
+    return baseActions;
   }
+
   return {
+    ...baseActions,
     onRename,
+    onDelete,
+    ...(client.activity
+      ? {
+          onMarkRead: (session) => {
+            const submissionId = activity?.[session.id]?.unreadCompletion ?? MANUAL_UNREAD_MARKER;
+            void client.activity?.acknowledge(session.id, submissionId).catch(() => {
+              toast.add({ type: 'error', title: 'Could not mark conversation as read.' });
+            });
+          },
+          ...(client.activity.markUnread
+            ? {
+                onMarkUnread: (session) => {
+                  void client.activity?.markUnread?.(session.id).catch((caught: unknown) => {
+                    toast.add({
+                      type: 'error',
+                      title:
+                        caught instanceof Error && caught.message
+                          ? caught.message
+                          : 'Could not mark conversation as unread.',
+                    });
+                  });
+                },
+              }
+            : {}),
+        }
+      : {}),
     onTogglePin: (session) => {
       void client
         .updateSession?.(session.id, { pinned: !session.pinnedAt })

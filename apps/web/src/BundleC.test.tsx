@@ -70,6 +70,9 @@ test('only new completions and failures notify, once per turn and outside the ho
       sessionId: 'session',
     })),
   );
+  // Manual "Mark as unread" never fires a desktop completion notification.
+  observe({ unreadCompletion: 'manual' });
+  expect(sent).toHaveLength(2);
 });
 
 test.each([

@@ -7,7 +7,11 @@ import type {
   Session,
 } from '../contract.js';
 import { createStore } from '../../../state/store.js';
-import { prepareDraftAttachments, revokeDraftAttachment } from './attachments.js';
+import {
+  prepareDraftAttachments,
+  revokeDraftAttachment,
+  revokeSessionAttachments,
+} from './attachments.js';
 
 export function createDemoConversation(
   workspaces: WorkspaceClient,
@@ -122,6 +126,23 @@ export function createDemoConversation(
       }));
       return Promise.resolve();
     },
+    deleteSession(id) {
+      const snapshot = getSnapshot();
+      const removed = snapshot.sessions.find((session) => session.id === id);
+      if (removed) {
+        revokeSessionAttachments(removed);
+      }
+      publish({
+        ...snapshot,
+        sessions: snapshot.sessions.filter((session) => session.id !== id),
+      });
+      return Promise.resolve();
+    },
+    loadSessionMessages(id) {
+      return Promise.resolve(
+        getSnapshot().sessions.find((session) => session.id === id)?.messages ?? [],
+      );
+    },
     pruneWorkspaceSessions(workspaceId) {
       const now = new Date().toISOString();
       const snapshot = getSnapshot();
@@ -181,8 +202,9 @@ export function createDemoConversation(
     },
     send(id, options) {
       update(id, (session) => {
-        const text = session.draft.trim();
-        const draftAttachments = session.draftAttachments ?? [];
+        const directText = options.text !== undefined;
+        const text = (options.text ?? session.draft).trim();
+        const draftAttachments = directText ? [] : (session.draftAttachments ?? []);
         if (!text && !draftAttachments.length) {
           return session;
         }
@@ -200,8 +222,8 @@ export function createDemoConversation(
           ...session,
           title: session.messages.length ? session.title : firstTitle,
           isDraft: false,
-          draft: '',
-          draftAttachments: [],
+          draft: directText ? session.draft : '',
+          draftAttachments: directText ? session.draftAttachments : [],
           messages: [
             ...session.messages,
             {

@@ -222,21 +222,19 @@ export function ConversationHeader({
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {hasWorkspaces &&
-            panels.map((panel) => (
-              <ShellButton
-                key={panel.id}
-                size="icon"
-                label={`${activePanel === panel.id ? 'Close' : 'Open'} ${panel.label}`}
-                hint={panel.unavailable ? `${panel.label} is not available yet` : undefined}
-                hintSide={panel.unavailable ? 'bottom' : undefined}
-                disabled={panel.unavailable}
-                focusableWhenDisabled={panel.unavailable}
-                aria-expanded={activePanel === panel.id}
-                onClick={() => togglePanel(panel.id)}
-              >
-                <PanelRight />
-              </ShellButton>
-            ))}
+            panels
+              .filter((panel) => !panel.unavailable)
+              .map((panel) => (
+                <ShellButton
+                  key={panel.id}
+                  size="icon"
+                  label={`${activePanel === panel.id ? 'Close' : 'Open'} ${panel.label}`}
+                  aria-expanded={activePanel === panel.id}
+                  onClick={() => togglePanel(panel.id)}
+                >
+                  <PanelRight />
+                </ShellButton>
+              ))}
         </div>
       </div>
       {hasWorkspaces && entries.length > 1 && (

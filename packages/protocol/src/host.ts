@@ -122,9 +122,11 @@ export const productRoutes = {
   listConversations: { method: 'GET', path: CONVERSATION_PATH },
   conversationActivity: { method: 'GET', path: CONVERSATION_ACTIVITY_PATH },
   acknowledgeConversation: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/read` },
+  markConversationUnread: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/unread` },
   createConversation: { method: 'POST', path: CONVERSATION_PATH },
   readConversation: { method: 'GET', path: `${CONVERSATION_PATH}/:id` },
   updateConversation: { method: 'PATCH', path: `${CONVERSATION_PATH}/:id` },
+  deleteConversation: { method: 'DELETE', path: `${CONVERSATION_PATH}/:id` },
   readAttachment: {
     method: 'GET',
     path: `${CONVERSATION_PATH}/:id/attachments/:attachmentId`,
@@ -163,6 +165,8 @@ export const conversationActivitySchema = z.record(
 );
 
 export type ConversationActivity = Partial<z.infer<typeof conversationActivitySchema>>;
+
+export const MANUAL_UNREAD_MARKER = 'manual';
 
 export const acknowledgeConversationSchema = z.strictObject({
   submissionId: z.string().min(1).max(128),
@@ -621,29 +625,56 @@ export const desktopShellEventSchema = z.discriminatedUnion('type', [
 
 export const DESKTOP_MAX_WORKSPACE_PREFERENCES = 32;
 export const DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX = 'beluga:last-workspace:';
+export const DESKTOP_SIDEBAR_WIDTH_MIN = 220;
+export const DESKTOP_SIDEBAR_WIDTH_MAX = 420;
+
+export const DESKTOP_FIXED_PREFERENCES = {
+  'theme': ['dark', 'light', 'system'],
+  'beluga:busy-send-behavior': ['queue', 'stop-and-send'],
+  'beluga.trajectory.duration': ['true', 'false'],
+  'beluga:chat-font-size': ['small', 'default', 'large'],
+  'beluga:work-details': ['compact', 'standard', 'detailed'],
+  'beluga:work-collapse': ['after-turn', 'never', 'always'],
+  'beluga:sidebar-collapsed': ['true', 'false'],
+} as const satisfies Record<string, readonly string[]>;
+
+export const DESKTOP_MAX_PREFERENCE_BATCH =
+  DESKTOP_MAX_WORKSPACE_PREFERENCES + Object.keys(DESKTOP_FIXED_PREFERENCES).length + 2;
+
 export const desktopPreferenceKeySchema = z.union([
   z.enum([
     'theme',
     'beluga:busy-send-behavior',
     'beluga.trajectory.duration',
+    'beluga:chat-font-size',
+    'beluga:work-details',
+    'beluga:work-collapse',
+    'beluga:sidebar-collapsed',
+    'beluga:sidebar-width',
     'beluga:last-workspace',
   ]),
   z.string().regex(/^beluga:last-workspace:[^\s\0]{1,512}$/),
 ]);
 export const desktopPreferenceValueSchema = z.string().max(256);
 
+const fixedPreferenceValues = new Map<string, readonly string[]>(
+  Object.entries(DESKTOP_FIXED_PREFERENCES),
+);
+
 export function isValidDesktopPreferenceEntry(key: string, value: string): boolean {
   if (!desktopPreferenceKeySchema.safeParse(key).success || value.length > 256) {
     return false;
   }
-  if (key === 'theme') {
-    return value === 'dark' || value === 'light' || value === 'system';
+  const allowed = fixedPreferenceValues.get(key);
+  if (allowed) {
+    return allowed.includes(value);
   }
-  if (key === 'beluga:busy-send-behavior') {
-    return value === 'queue' || value === 'stop-and-send';
-  }
-  if (key === 'beluga.trajectory.duration') {
-    return value === 'true' || value === 'false';
+  if (key === 'beluga:sidebar-width') {
+    if (!/^\d{3}$/.test(value)) {
+      return false;
+    }
+    const width = Number(value);
+    return width >= DESKTOP_SIDEBAR_WIDTH_MIN && width <= DESKTOP_SIDEBAR_WIDTH_MAX;
   }
   return value.length > 0;
 }
@@ -658,10 +689,7 @@ export const desktopPreferenceEntrySchema = z
   });
 
 export const desktopPreferencePatchSchema = z.strictObject({
-  entries: z
-    .array(desktopPreferenceEntrySchema)
-    .min(1)
-    .max(DESKTOP_MAX_WORKSPACE_PREFERENCES + 4),
+  entries: z.array(desktopPreferenceEntrySchema).min(1).max(DESKTOP_MAX_PREFERENCE_BATCH),
 });
 
 export type DesktopPreferenceKey = z.infer<typeof desktopPreferenceKeySchema>;

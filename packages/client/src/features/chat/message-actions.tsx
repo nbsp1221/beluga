@@ -1,10 +1,9 @@
 import { Button } from '@workspace/ui/components/button';
 import { MessageFooter } from '@workspace/ui/components/message';
-import { toast } from '@workspace/ui/components/toast';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@workspace/ui/components/tooltip';
 import { copyText } from '@workspace/ui/lib/clipboard';
 import { cn } from '@workspace/ui/lib/utils';
-import { Check, Copy, GitFork, Pencil, X } from 'lucide-react';
+import { Check, Copy, X } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 
 function MessageTime({ timestamp, today }: { timestamp: number; today: Date }) {
@@ -56,11 +55,6 @@ function MessageActionButton({
   );
 }
 
-// Remove this placeholder when the message actions are implemented.
-function showUnavailable() {
-  toast.add({ title: 'This feature is not supported yet.' });
-}
-
 export function MessageActions({
   role,
   text,
@@ -108,22 +102,13 @@ export function MessageActions({
       )}
     >
       {role === 'user' && time}
-      <div className="flex shrink-0 items-center gap-1">
-        {text && (
+      {text && (
+        <div className="flex shrink-0 items-center gap-1">
           <MessageActionButton label={label} hint={status || label} onClick={() => void copy()}>
             <Icon aria-hidden="true" />
           </MessageActionButton>
-        )}
-        {role === 'user' ? (
-          <MessageActionButton label="Edit message" onClick={showUnavailable}>
-            <Pencil aria-hidden="true" />
-          </MessageActionButton>
-        ) : (
-          <MessageActionButton label="Branch conversation" onClick={showUnavailable}>
-            <GitFork aria-hidden="true" />
-          </MessageActionButton>
-        )}
-      </div>
+        </div>
+      )}
       {role === 'assistant' && time}
       <span role="status" className="sr-only">
         {status}

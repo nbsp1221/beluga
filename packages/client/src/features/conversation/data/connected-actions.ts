@@ -3,7 +3,11 @@ import type { HostRequest } from '../../../transport/host-http.js';
 import type { ConnectedWorkspaceClient } from '../../workspaces/contract.js';
 import type { ConversationClient, ConversationSnapshot } from '../contract.js';
 import type { DraftBindings, UpdateSession, createCatalogSync } from './catalog-sync.js';
-import { prepareDraftAttachments, revokeDraftAttachment } from './attachments.js';
+import {
+  prepareDraftAttachments,
+  revokeDraftAttachment,
+  revokeSessionAttachments,
+} from './attachments.js';
 
 export function createSessionLifecycleActions({
   request,
@@ -13,6 +17,7 @@ export function createSessionLifecycleActions({
   publish,
   update,
   catalogSync,
+  onDeleted,
 }: {
   request: HostRequest;
   workspaces: ConnectedWorkspaceClient;
@@ -21,7 +26,11 @@ export function createSessionLifecycleActions({
   publish: (snapshot: ConversationSnapshot) => void;
   update: UpdateSession;
   catalogSync: ReturnType<typeof createCatalogSync>;
-}): Pick<ConversationClient, 'updateSession' | 'refreshCatalog' | 'pruneWorkspaceSessions'> {
+  onDeleted?: (id: string) => void;
+}): Pick<
+  ConversationClient,
+  'updateSession' | 'deleteSession' | 'refreshCatalog' | 'pruneWorkspaceSessions'
+> {
   return {
     async updateSession(id, patch) {
       const updated = sessionSummarySchema.parse(
@@ -41,6 +50,26 @@ export function createSessionLifecycleActions({
         pinnedAt: updated.pinnedAt ?? null,
         archivedAt: updated.archivedAt ?? null,
       }));
+    },
+    async deleteSession(id) {
+      try {
+        await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}`, undefined, 'DELETE');
+      } catch (error) {
+        catalogSync.markMutated();
+        await catalogSync.refreshCatalog().catch(() => undefined);
+        throw error;
+      }
+      catalogSync.markMutated();
+      onDeleted?.(id);
+      const current = getSnapshot();
+      const removed = current.sessions.find((item) => item.id === id);
+      if (removed) {
+        revokeSessionAttachments(removed);
+      }
+      publish({
+        ...current,
+        sessions: current.sessions.filter((item) => item.id !== id),
+      });
     },
     refreshCatalog: catalogSync.refreshCatalog,
     pruneWorkspaceSessions(workspaceId) {

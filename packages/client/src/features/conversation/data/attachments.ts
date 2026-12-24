@@ -10,7 +10,7 @@ import {
   MESSAGE_REQUEST_MAX_BYTES,
 } from '@workspace/protocol/host';
 import { v4 as uuid } from 'uuid';
-import { type DraftAttachment, formatAttachmentSize } from '../contract.js';
+import { type DraftAttachment, type Session, formatAttachmentSize } from '../contract.js';
 
 export { formatAttachmentSize };
 
@@ -182,6 +182,25 @@ export function prepareDraftAttachments(
 export function revokeDraftAttachment(attachment: DraftAttachment) {
   if (attachment.previewUrl && typeof URL.revokeObjectURL === 'function') {
     URL.revokeObjectURL(attachment.previewUrl);
+  }
+}
+
+export function revokeSessionAttachments(session: Pick<Session, 'draftAttachments' | 'messages'>) {
+  for (const attachment of session.draftAttachments ?? []) {
+    revokeDraftAttachment(attachment);
+  }
+  if (typeof URL.revokeObjectURL !== 'function') {
+    return;
+  }
+  for (const message of session.messages) {
+    if (message.role !== 'user') {
+      continue;
+    }
+    for (const attachment of message.attachments ?? []) {
+      if (attachment.url?.startsWith('blob:')) {
+        URL.revokeObjectURL(attachment.url);
+      }
+    }
   }
 }
 

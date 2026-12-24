@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -771,6 +771,128 @@ test('Interruption ends unfinished records without changing completed steps', ()
     const [{ request: turn }] = store.page('session', undefined, '', 1).requests;
     expect(turn.records[0]).toMatchObject({ status: 'completed' });
     expect(turn.records[1]).toMatchObject({ status: 'interrupted' });
+  } finally {
+    db.close();
+  }
+});
+
+test('deleteSession GCs orphan model inputs via compact per-session refs and upgrades v1/v2 on-disk stores without blocking startup', async ({
+  onTestFinished,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beluga-traj-v3-'));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'trajectory.sqlite');
+  const sharedTools = [{ name: 'read', description: 'Read file', parameters: {} }];
+
+  // Seed 100 surviving 50-turn sessions with cumulative contexts on disk (WAL/NORMAL only for fast test fixture creation).
+  {
+    using seedDb = new DatabaseSync(dbPath);
+    seedDb.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF;');
+    const seedStore = createTrajectoryStore(seedDb);
+    expect(seedDb.prepare('PRAGMA user_version').get()?.user_version).toBe(3);
+    expect(
+      seedDb.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('1');
+    for (let s = 0; s <= 100; s += 1) {
+      const sessionId = s === 0 ? 'target-session' : `survivor-${s}`;
+      const cumulative: Record<string, unknown>[] = [];
+      for (let t = 1; t <= 50; t += 1) {
+        cumulative.push({ role: 'user', content: `${sessionId}-turn-${t}` });
+        seedStore.putModelInput(sessionId, `sub-${t}`, `m-${t}`, '2026-12-23T00:00:00Z', {
+          systemPrompt: `prompt-${s === 0 ? 'target-only' : 'shared-survivors'}`,
+          messages: [...cumulative],
+          tools: sharedTools,
+        });
+      }
+    }
+    // Overwriting an existing model input keeps the session's refs tracked so all unique hashes are GC'd on delete.
+    seedStore.putModelInput('target-session', 'sub-1', 'm-1', '2026-12-23T00:00:01Z', {
+      systemPrompt: 'prompt-target-replaced',
+      messages: [{ role: 'user', content: 'target-session-turn-1-replaced' }],
+      tools: sharedTools,
+    });
+    seedDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;');
+  }
+
+  // Reopen with default SQLite durability settings to verify real on-disk delete and v1->v3 startup upgrade timings.
+  const db = new DatabaseSync(dbPath);
+  try {
+    const store = createTrajectoryStore(db);
+
+    const refRowsBeforeDelete = Number(
+      db.prepare('SELECT count(*) AS count FROM trajectory_input_ref').get()?.count ?? 0,
+    );
+    // Per-session index stays compact (~51-53 refs/session) instead of expanding O(T^2) per request.
+    expect(refRowsBeforeDelete).toBeLessThan(6000);
+
+    const startedAt = performance.now();
+    store.deleteSession('target-session');
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(500);
+    const remainingTargetTurns = db
+      .prepare('SELECT count(*) AS count FROM trajectory_turn WHERE session_id = ?')
+      .get('target-session');
+    expect(remainingTargetTurns?.count).toBe(0);
+
+    const remainingTargetInputs = db
+      .prepare(
+        "SELECT count(*) AS count FROM trajectory_input_content WHERE value LIKE '%target-session-turn-%' OR value LIKE '%prompt-target-%'",
+      )
+      .get();
+    expect(remainingTargetInputs?.count).toBe(0);
+
+    const survivingTools = db
+      .prepare(
+        "SELECT count(*) AS count FROM trajectory_input_content WHERE value LIKE '%Read file%'",
+      )
+      .get();
+    expect(survivingTools?.count).toBe(1);
+
+    // Simulate a legacy v1 on-disk DB: startup upgrade to v3 must be non-blocking (~ms, no DB bloat).
+    db.exec(
+      'DROP TABLE trajectory_input_ref; DROP TABLE trajectory_meta; PRAGMA user_version = 1;',
+    );
+    const sizeBeforeUpgrade = (await stat(dbPath)).size;
+    const upgradeStart = performance.now();
+    const migrated = createTrajectoryStore(db);
+    const upgradeElapsedMs = performance.now() - upgradeStart;
+    const sizeAfterUpgrade = (await stat(dbPath)).size;
+
+    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(3);
+    expect(upgradeElapsedMs).toBeLessThan(500);
+    expect(sizeAfterUpgrade - sizeBeforeUpgrade).toBeLessThan(1024 * 1024);
+    expect(
+      db.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('0');
+
+    // Deleting a session without trajectory rows skips backfill cleanly.
+    migrated.deleteSession('missing-session');
+    expect(
+      db.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('0');
+
+    // First real delete lazily backfills compact per-session refs and GCs only the deleted session's unique content.
+    migrated.deleteSession('survivor-1');
+    expect(
+      db.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('1');
+    const deletedSurvivorContent = db
+      .prepare(
+        "SELECT count(*) AS count FROM trajectory_input_content WHERE value LIKE '%survivor-1-turn-%'",
+      )
+      .get();
+    expect(deletedSurvivorContent?.count).toBe(0);
+    const survivingPeerContent = db
+      .prepare(
+        "SELECT count(*) AS count FROM trajectory_input_content WHERE value LIKE '%survivor-2-turn-%'",
+      )
+      .get();
+    expect(survivingPeerContent?.count).toBe(50);
   } finally {
     db.close();
   }

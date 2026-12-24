@@ -9,6 +9,7 @@ export interface HostTransport {
   prefix?: string;
   workspaceStorageKey?: string;
   hostLabel?: string;
+  sessionUrl?: (id: string) => string;
 }
 
 declare module '@workspace/runtime' {

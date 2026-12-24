@@ -8,6 +8,7 @@ export async function createProduct(
     prefix?: string;
     workspaceStorageKey?: string;
     hostLabel?: string;
+    sessionUrl?: (id: string) => string;
     plugins?: Plugin[];
   } = {},
 ) {

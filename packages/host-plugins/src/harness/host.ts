@@ -21,8 +21,12 @@ import type { AgentCapability } from '../agent-capabilities/host.js';
 import '../agent-presets/contract.js';
 import '../http/contract.js';
 import type { ModelProvidersService } from '../model-providers/contract.js';
-import type { WorkspaceCatalog, WorkspaceToolSessions } from '../workspace/services.js';
-import { primaryAgentName } from '../trajectory/contract.js';
+import { TrajectoryBackfillError, primaryAgentName } from '../trajectory/contract.js';
+import {
+  DeletedSessionError,
+  type WorkspaceCatalog,
+  type WorkspaceToolSessions,
+} from '../workspace/services.js';
 import { allowsTools, workspaceToolAccess } from '../workspace/tool-access.js';
 import { observeConversationActivity } from './activity.js';
 import {
@@ -60,6 +64,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
 
       const activity = observeConversationActivity(catalog);
       context.onDispose(activity.dispose);
+      sweepPendingDeletions(catalog, trajectory);
 
       const BelugaPresetAgent = createPresetAgent(
         catalog,
@@ -97,7 +102,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           }),
       );
 
-      mountLifecycleRoutes(app, catalog, activity, isSessionBusy);
+      mountLifecycleRoutes(app, catalog, trajectory, activity, isSessionBusy);
 
       app.on(
         productRoutes.createConversation.method,
@@ -110,6 +115,10 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
           }
           const { id, workspaceId, agentPresetId, agentPresetVersion, runSettings, accessMode } =
             input.data;
+
+          if (id && catalog.isSessionDeleted(id)) {
+            return c.json({ error: 'This conversation was permanently deleted.' }, 409);
+          }
 
           const existing = id && catalog.findSession(id);
           const presetId =
@@ -191,17 +200,28 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
             return c.json({ error: 'That access mode is unavailable for this preset.' }, 400);
           }
 
+          if (id && catalog.isSessionDeleted(id)) {
+            return c.json({ error: 'This conversation was permanently deleted.' }, 409);
+          }
           if (!catalog.find(workspaceId)) {
             return c.json({ error: 'Workspace not found.' }, 404);
           }
 
-          const created = catalog.createSession(
-            workspaceId,
-            preset,
-            id ?? crypto.randomUUID(),
-            selected,
-            resolvedAccessMode,
-          );
+          let created: ReturnType<WorkspaceCatalog['createSession']>;
+          try {
+            created = catalog.createSession(
+              workspaceId,
+              preset,
+              id ?? crypto.randomUUID(),
+              selected,
+              resolvedAccessMode,
+            );
+          } catch (error) {
+            if (error instanceof DeletedSessionError) {
+              return c.json({ error: error.message }, 409);
+            }
+            throw error;
+          }
           return sameSession(created)
             ? c.json(created, 201)
             : c.json({ error: 'This session already uses a different configuration.' }, 409);
@@ -345,6 +365,26 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
   };
 }
 
+function sweepPendingDeletions(
+  catalog: Pick<WorkspaceCatalog, 'listPendingDeletions' | 'markDeletionCleaned'>,
+  trajectory: { deleteSession(sessionId: string): void },
+) {
+  for (const pendingId of catalog.listPendingDeletions()) {
+    try {
+      trajectory.deleteSession(pendingId);
+      catalog.markDeletionCleaned(pendingId);
+    } catch (error) {
+      console.error(
+        'Could not finish pending Trajectory cleanup',
+        error instanceof Error ? error.name : 'Unknown error',
+      );
+      if (error instanceof TrajectoryBackfillError) {
+        break;
+      }
+    }
+  }
+}
+
 function mountSessionSettingsRoutes(
   app: Hono,
   catalog: WorkspaceCatalog,
@@ -411,6 +451,7 @@ function mountSessionSettingsRoutes(
 function mountLifecycleRoutes(
   app: Hono,
   catalog: WorkspaceCatalog,
+  trajectory: { deleteSession(sessionId: string): void },
   activity: ReturnType<typeof observeConversationActivity>,
   isSessionBusy: (sessionId: string) => boolean,
 ) {
@@ -441,6 +482,46 @@ function mountLifecycleRoutes(
       return c.json(updated);
     },
   );
+
+  app.on(productRoutes.deleteConversation.method, productRoutes.deleteConversation.path, (c) => {
+    const id = c.req.param('id');
+
+    const cleanupTrajectory = () => {
+      try {
+        trajectory.deleteSession(id);
+        catalog.markDeletionCleaned(id);
+      } catch {
+        return c.json(
+          {
+            error:
+              'Conversation was removed, but execution history cleanup did not finish. Retry deletion or restart the Host to finish cleanup.',
+          },
+          500,
+        );
+      }
+      return c.body(null, 204);
+    };
+
+    if (catalog.hasPendingDeletion(id)) {
+      activity.clearSession(id);
+      return cleanupTrajectory();
+    }
+    const session = catalog.findSession(id);
+    if (!session) {
+      return c.json({ error: 'Unknown session' }, 404);
+    }
+    if (!session.archivedAt) {
+      return c.json({ error: 'Archive this conversation before deleting it permanently.' }, 409);
+    }
+    if (isSessionBusy(id)) {
+      return c.json({ error: 'Stop the running response before deleting this conversation.' }, 409);
+    }
+    if (!catalog.deleteSession(id)) {
+      return c.json({ error: 'Unknown session' }, 404);
+    }
+    activity.clearSession(id);
+    return cleanupTrajectory();
+  });
 
   app.on(productRoutes.removeWorkspace.method, productRoutes.removeWorkspace.path, (c) => {
     const id = c.req.param('id');

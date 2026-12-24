@@ -1,7 +1,9 @@
 import type { Plugin } from '@workspace/runtime';
 import { createElement, useEffect } from 'react';
 import type { ConversationClient, Session } from '../conversation/contract.js';
+import '../../workbench/contract.js';
 import { chatMarkdown } from './chat-markdown.js';
+import { ChatDisplaySettingsFields } from './chat-settings-fields.js';
 import { createClientModule } from './module-client.js';
 
 const chatView = createClientModule(() => import('./chat-view.js'));
@@ -31,11 +33,11 @@ function prepareChat(session: Session) {
 function ChatPane({
   session,
   active,
-  activity,
+  client,
 }: {
   session: Session;
   active?: boolean;
-  activity?: ConversationClient['activity'];
+  client: ConversationClient;
 }) {
   const { module: view, failed } = chatView.useModule();
   const hasAnswer = active && hasAnswerText(session);
@@ -53,19 +55,30 @@ function ChatPane({
       </p>
     );
   }
-  return view ? createElement(view.ChatView, { session, active, activity }) : null;
+  return view
+    ? createElement(view.ChatView, {
+        session,
+        active,
+        activity: client.activity,
+        onRetry: async (text: string) => {
+          await client.send(session.id, { mode: 'Standard mode', attachments: [], text });
+        },
+      })
+    : null;
 }
 
 export const chatClient: Plugin = {
   id: 'chat',
-  requires: ['conversationViews', 'conversation'],
+  requires: ['conversationViews', 'conversation', 'views'],
   setup(context) {
-    const activity = context.get('conversation').activity;
+    const client = context.get('conversation');
+    const views = context.get('views');
+    context.onDispose(views.register('settings-general-chat-display', ChatDisplaySettingsFields));
     context.onDispose(
       context.get('conversationViews').register({
         id: 'chat',
         label: 'Chat',
-        component: (props) => createElement(ChatPane, { ...props, activity }),
+        component: (props) => createElement(ChatPane, { ...props, client }),
         prepare: prepareChat,
         composer: true,
       }),

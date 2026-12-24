@@ -10,7 +10,7 @@ import {
 import { expect, test, vi } from 'vitest';
 import { fileReadCapability } from '../src/agent-capabilities/file/read/host.js';
 import { createWorkspaceCatalog } from '../src/workspace/catalog.js';
-import { origin, setupHarness } from './fixtures/harness.js';
+import { origin, readTrajectory, setupHarness } from './fixtures/harness.js';
 
 const presetDefinition = {
   name: 'Lifecycle assistant',
@@ -68,6 +68,27 @@ test('migrates legacy workspace and session tables to add pin and archive column
   ).toEqual([
     { id: 'sess-legacy', title: 'Legacy chat', createdOrder: 1, pinnedAt: null, archivedAt: null },
   ]);
+
+  // Existing v1 and v2 catalog databases migrate cleanly to v3 with cleanup_completed_at.
+  using v1Db = new DatabaseSync(':memory:');
+  createWorkspaceCatalog(v1Db);
+  v1Db.exec('DROP TABLE deleted_sessions; PRAGMA user_version = 1;');
+  const migratedFromV1 = createWorkspaceCatalog(v1Db);
+  expect(migratedFromV1.isSessionDeleted('never-deleted')).toBe(false);
+  expect(v1Db.prepare('PRAGMA user_version').get()?.user_version).toBe(3);
+
+  using v2Db = new DatabaseSync(':memory:');
+  createWorkspaceCatalog(v2Db);
+  v2Db.exec(`
+    DROP TABLE deleted_sessions;
+    CREATE TABLE deleted_sessions (id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
+    INSERT INTO deleted_sessions (id, deleted_at) VALUES ('old-deleted', '2026-12-23T00:00:00.000Z');
+    PRAGMA user_version = 2;
+  `);
+  const migratedFromV2 = createWorkspaceCatalog(v2Db);
+  expect(migratedFromV2.isSessionDeleted('old-deleted')).toBe(true);
+  expect(migratedFromV2.hasPendingDeletion('old-deleted')).toBe(false);
+  expect(v2Db.prepare('PRAGMA user_version').get()?.user_version).toBe(3);
 });
 
 test('renames, pins, archives, and restores sessions with stable createdOrder in a single catalog', async (context) => {
@@ -406,4 +427,344 @@ test('archiving and restoring a previously failed session clears its stale failu
     ).status,
   ).toBe(200);
   expect((await readActivity())[session.id]?.lastFailure).toBeUndefined();
+});
+
+test('marks active sessions manually unread and permanently deletes archived sessions', async (context) => {
+  const { prepareWorkspace, createPreset, create, fetch } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset();
+  const session = await create(workspace.id, preset.id);
+
+  const readActivity = async () => {
+    const res = await fetch(`${origin}/api/conversations/activity`, {
+      headers: { Accept: 'application/json' },
+    });
+    expect(res.status).toBe(200);
+    return conversationActivitySchema.parse(await res.json());
+  };
+
+  // Mark active session unread -> appears in activity stream with manual marker.
+  expect(
+    (await fetch(`${origin}/api/conversations/${session.id}/unread`, { method: 'PUT' })).status,
+  ).toBe(204);
+  expect((await readActivity())[session.id]?.unreadCompletion).toBe('manual');
+
+  // Acknowledge clears manual unread.
+  expect(
+    (
+      await fetch(`${origin}/api/conversations/${session.id}/read`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ submissionId: 'manual' }),
+      })
+    ).status,
+  ).toBe(204);
+  expect((await readActivity())[session.id]?.unreadCompletion).toBeUndefined();
+
+  // Deleting an active session is rejected with 409.
+  expect(
+    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
+  ).toBe(409);
+
+  // Archive first: marking archived unread is 409, permanent delete succeeds with 204.
+  expect(
+    (
+      await fetch(`${origin}/api/conversations/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (await fetch(`${origin}/api/conversations/${session.id}/unread`, { method: 'PUT' })).status,
+  ).toBe(409);
+
+  expect(
+    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
+  ).toBe(204);
+  expect(
+    (await fetch(`${origin}/api/conversations/${session.id}`, { method: 'DELETE' })).status,
+  ).toBe(404);
+
+  const catalog = conversationCatalogSchema.parse(
+    await (await fetch(`${origin}/api/conversations`)).json(),
+  );
+  expect(catalog.sessions.find(({ id }) => id === session.id)).toBeUndefined();
+});
+
+test('permanent deletion protects Trajectory on catalog failure, recovers Trajectory cleanup on retry/restart, GCs orphan inputs, and rejects concurrent UUID reuse with 409', async (context) => {
+  const {
+    databasePath,
+    prepareWorkspace,
+    createPreset,
+    create,
+    post,
+    fetch,
+    turn,
+    restart,
+    getRuntime,
+  } = await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read']);
+  const first = await create(workspace.id, preset.id);
+  const second = await create(workspace.id, preset.id);
+  const third = await create(workspace.id, preset.id);
+
+  // Run distinct turns so each session has unique model input content while sharing tools.
+  await turn(first.id, 'README.md');
+  await turn(second.id, 'docs/notes.txt');
+  await turn(third.id, 'README.md');
+
+  const archive = (id: string) =>
+    fetch(`${origin}/api/conversations/${id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+
+  expect((await archive(first.id)).status).toBe(200);
+  expect((await archive(third.id)).status).toBe(200);
+
+  const catalogPath = `${databasePath}.catalog`;
+  const trajectoryPath = `${databasePath}.trajectory`;
+
+  const readInputValues = () => {
+    using db = new DatabaseSync(trajectoryPath);
+    return db
+      .prepare('SELECT value FROM trajectory_input_content')
+      .all()
+      .map((row) => String(row.value));
+  };
+
+  // 1. A failed catalog DELETE must return 500 and leave Trajectory completely intact for restoration.
+  {
+    using db = new DatabaseSync(catalogPath);
+    db.exec(`
+      CREATE TRIGGER block_session_delete BEFORE DELETE ON sessions
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated catalog failure');
+      END;
+    `);
+  }
+  expect(
+    (await fetch(`${origin}/api/conversations/${first.id}`, { method: 'DELETE' })).status,
+  ).toBe(500);
+  {
+    using db = new DatabaseSync(catalogPath);
+    db.exec('DROP TRIGGER block_session_delete;');
+  }
+  expect(
+    await readTrajectory(fetch(`${origin}/api/conversations/${first.id}/trajectory`)),
+  ).toHaveLength(1);
+
+  // 2. A failed Trajectory DELETE after catalog commit returns 500, tombstones the ID, and recovers on retry DELETE -> 204.
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    db.exec(`
+      CREATE TRIGGER block_turn_delete BEFORE DELETE ON trajectory_turn
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated trajectory failure');
+      END;
+    `);
+  }
+  const failedFirstDelete = await fetch(`${origin}/api/conversations/${first.id}`, {
+    method: 'DELETE',
+  });
+  expect(failedFirstDelete.status).toBe(500);
+  expect(await failedFirstDelete.json()).toEqual({
+    error:
+      'Conversation was removed, but execution history cleanup did not finish. Retry deletion or restart the Host to finish cleanup.',
+  });
+  expect(
+    (await fetch(`${origin}/api/conversations/${third.id}`, { method: 'DELETE' })).status,
+  ).toBe(500);
+
+  // Drop failure trigger: retry DELETE on first finishes cleanly (204), then repeats return 404.
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    db.exec('DROP TRIGGER block_turn_delete;');
+  }
+  expect(
+    (await fetch(`${origin}/api/conversations/${first.id}`, { method: 'DELETE' })).status,
+  ).toBe(204);
+  expect(
+    (await fetch(`${origin}/api/conversations/${first.id}`, { method: 'DELETE' })).status,
+  ).toBe(404);
+
+  // 3. Restart automatically sweeps pending Trajectory cleanup for third, GCing README.md while preserving docs/notes.txt.
+  await restart();
+  const remainingInputs = readInputValues();
+  expect(remainingInputs.some((value) => value.includes('README.md'))).toBe(false);
+  expect(remainingInputs.some((value) => value.includes('docs/notes.txt'))).toBe(true);
+  expect(
+    (await fetch(`${origin}/api/conversations/${third.id}`, { method: 'DELETE' })).status,
+  ).toBe(404);
+
+  // 4. Reusing a deleted UUID returns 409 immediately and even when overlapping a concurrent deletion during async validation.
+  expect(
+    (
+      await post('/api/conversations', {
+        id: first.id,
+        workspaceId: workspace.id,
+        agentPresetId: preset.id,
+      })
+    ).status,
+  ).toBe(409);
+
+  const raceId = crypto.randomUUID();
+  const catalog = getRuntime().get('workspaceCatalog');
+  let releaseValidation!: () => void;
+  const validationGate = new Promise<void>((resolve) => {
+    releaseValidation = resolve;
+  });
+  let pausedOnce = false;
+  const originalCanStart = catalog.canStartSession;
+  vi.spyOn(catalog, 'canStartSession').mockImplementation(async (ws) => {
+    if (!pausedOnce) {
+      pausedOnce = true;
+      await validationGate;
+    }
+    return originalCanStart(ws);
+  });
+
+  const pausedCreate = post('/api/conversations', {
+    id: raceId,
+    workspaceId: workspace.id,
+    agentPresetId: preset.id,
+  });
+  await vi.waitFor(() => expect(pausedOnce).toBe(true));
+  expect(
+    (
+      await post('/api/conversations', {
+        id: raceId,
+        workspaceId: workspace.id,
+        agentPresetId: preset.id,
+      })
+    ).status,
+  ).toBe(201);
+  expect((await archive(raceId)).status).toBe(200);
+  expect((await fetch(`${origin}/api/conversations/${raceId}`, { method: 'DELETE' })).status).toBe(
+    204,
+  );
+
+  releaseValidation();
+  expect((await pausedCreate).status).toBe(409);
+});
+
+test('startup recovery commits Trajectory backfill once across multiple failing tombstones and stops early if backfill itself fails', async (context) => {
+  const { databasePath, prepareWorkspace, createPreset, create, fetch, turn, restart } =
+    await setupHarness(context);
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read']);
+  const first = await create(workspace.id, preset.id);
+  const second = await create(workspace.id, preset.id);
+  const third = await create(workspace.id, preset.id);
+
+  await turn(first.id, 'README.md');
+  await turn(second.id, 'README.md');
+  await turn(third.id, 'docs/notes.txt');
+
+  const archive = (id: string) =>
+    fetch(`${origin}/api/conversations/${id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+
+  expect((await archive(first.id)).status).toBe(200);
+  expect((await archive(second.id)).status).toBe(200);
+
+  const trajectoryPath = `${databasePath}.trajectory`;
+  const catalogPath = `${databasePath}.catalog`;
+
+  // Fail both deletions so two pending tombstones remain in deleted_sessions.
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    db.exec(`
+      CREATE TRIGGER block_turn_delete BEFORE DELETE ON trajectory_turn
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated turn delete failure');
+      END;
+    `);
+  }
+  expect(
+    (await fetch(`${origin}/api/conversations/${first.id}`, { method: 'DELETE' })).status,
+  ).toBe(500);
+  expect(
+    (await fetch(`${origin}/api/conversations/${second.id}`, { method: 'DELETE' })).status,
+  ).toBe(500);
+
+  // 1. Reset to un-backfilled v3 and block backfill itself: startup must abort after 1 attempt, not retry per tombstone.
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    db.exec(`
+      DELETE FROM trajectory_input_ref;
+      UPDATE trajectory_meta SET value = '0' WHERE key = 'input_ref_backfilled';
+      CREATE TRIGGER block_backfill BEFORE INSERT ON trajectory_input_ref
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated backfill failure');
+      END;
+    `);
+  }
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  context.onTestFinished(() => errorSpy.mockRestore());
+  await restart();
+  const backfillLogs = errorSpy.mock.calls.filter(
+    (call) =>
+      call[0] === 'Could not finish pending Trajectory cleanup' &&
+      call[1] === 'TrajectoryBackfillError',
+  );
+  expect(backfillLogs).toHaveLength(1);
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    expect(
+      db.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('0');
+    db.exec('DROP TRIGGER block_backfill;');
+  }
+
+  // 2. With backfill allowed while turn deletion still fails for both tombstones,
+  //    backfill commits once on the first tombstone and stays '1' instead of repeating.
+  errorSpy.mockClear();
+  await restart();
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    expect(
+      db.prepare("SELECT value FROM trajectory_meta WHERE key = 'input_ref_backfilled'").get()
+        ?.value,
+    ).toBe('1');
+    expect(
+      Number(db.prepare('SELECT count(*) AS count FROM trajectory_input_ref').get()?.count ?? 0),
+    ).toBeGreaterThan(0);
+    db.exec('DROP TRIGGER block_turn_delete;');
+  }
+  {
+    using db = new DatabaseSync(catalogPath);
+    expect(
+      db
+        .prepare('SELECT id FROM deleted_sessions WHERE cleanup_completed_at IS NULL')
+        .all()
+        .map((row) => String(row.id)),
+    ).toHaveLength(2);
+  }
+
+  // 3. Once the turn-delete failure clears, restart finishes both pending cleanups cleanly.
+  await restart();
+  {
+    using db = new DatabaseSync(catalogPath);
+    expect(
+      db.prepare('SELECT id FROM deleted_sessions WHERE cleanup_completed_at IS NULL').all(),
+    ).toHaveLength(0);
+  }
+  {
+    using db = new DatabaseSync(trajectoryPath);
+    const values = db
+      .prepare('SELECT value FROM trajectory_input_content')
+      .all()
+      .map((row) => String(row.value));
+    expect(values.some((value) => value.includes('README.md'))).toBe(false);
+    expect(values.some((value) => value.includes('docs/notes.txt'))).toBe(true);
+  }
 });

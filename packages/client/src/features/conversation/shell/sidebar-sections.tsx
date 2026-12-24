@@ -35,8 +35,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { Session } from '../contract.js';
-import { RemoveWorkspaceDialog, RenameSessionDialog } from './session-dialogs.js';
+import type { ConversationClient, Session } from '../contract.js';
+import {
+  DeleteSessionDialog,
+  RemoveWorkspaceDialog,
+  RenameSessionDialog,
+} from './session-dialogs.js';
 import { SessionRow, type SessionRowActions } from './session-row.js';
 
 const listRowSpacing = 'gap-2 px-2';
@@ -53,18 +57,26 @@ export function EmptySearchResults({ query, onClear }: { query: string; onClear:
 }
 
 export function SidebarLifecycleDialogs({
+  mode,
   renaming,
+  deletingSession,
   removingWorkspace,
   onCloseRename,
+  onCloseDeleteSession,
   onCloseRemoveWorkspace,
   onSaveRename,
+  onConfirmDeleteSession,
   onConfirmRemoveWorkspace,
 }: {
+  mode: ConversationClient['mode'];
   renaming: Session | null;
+  deletingSession: Session | null;
   removingWorkspace: { id: string; label: string } | null;
   onCloseRename: () => void;
+  onCloseDeleteSession: () => void;
   onCloseRemoveWorkspace: () => void;
   onSaveRename: (id: string, title: string) => Promise<void>;
+  onConfirmDeleteSession: (id: string) => Promise<void>;
   onConfirmRemoveWorkspace: (id: string) => Promise<void>;
 }) {
   return (
@@ -77,6 +89,16 @@ export function SidebarLifecycleDialogs({
           }
         }}
         onSave={onSaveRename}
+      />
+      <DeleteSessionDialog
+        session={deletingSession}
+        mode={mode}
+        onOpenChange={(open) => {
+          if (!open) {
+            onCloseDeleteSession();
+          }
+        }}
+        onConfirm={onConfirmDeleteSession}
       />
       <RemoveWorkspaceDialog
         workspace={removingWorkspace}

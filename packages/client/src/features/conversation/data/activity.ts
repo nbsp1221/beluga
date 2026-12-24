@@ -15,6 +15,7 @@ export function createConversationActivity(
 ) {
   const empty: ConversationActivity = {};
   const { getSnapshot, subscribe, publish } = createStore<{ activity?: ConversationActivity }>({});
+  const localMarkCounts = new Map<string, number>();
   let observers = 0;
   let stopStream: (() => void) | undefined;
 
@@ -92,6 +93,13 @@ export function createConversationActivity(
     },
     async acknowledge(id: string, submissionId: string) {
       await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}/read`, { submissionId }, 'PUT');
+    },
+    async markUnread(id: string) {
+      localMarkCounts.set(id, (localMarkCounts.get(id) ?? 0) + 1);
+      await request(`${CONVERSATION_PATH}/${encodeURIComponent(id)}/unread`, undefined, 'PUT');
+    },
+    localMarkCount(id: string) {
+      return localMarkCounts.get(id) ?? 0;
     },
   };
 }

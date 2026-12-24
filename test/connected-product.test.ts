@@ -327,7 +327,7 @@ test.for(origins)(
         .get('destinations')
         .getSettings()
         .map(({ id }) => id),
-    ).toEqual(['providers', 'built-in-tools', 'agent-presets', 'workspaces']);
+    ).toEqual(['providers', 'built-in-tools', 'agent-presets']);
   },
 );
 

@@ -92,6 +92,9 @@ export interface Session {
   isDraft?: boolean;
   savingDraft?: boolean;
   submittingDraft?: boolean;
+  savingRunSettings?: boolean;
+  savingAccessMode?: boolean;
+  retrying?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
   boundAccessMode?: AccessMode;
@@ -130,6 +133,7 @@ export interface ConversationSnapshot {
 export interface SendOptions {
   mode: string;
   attachments: readonly string[];
+  text?: string;
   onAccepted?: () => void;
 }
 
@@ -142,6 +146,8 @@ export interface ConversationClient {
     observe(this: void): () => void;
     reconnect?(this: void): void;
     acknowledge(this: void, sessionId: string, submissionId: string): Promise<void>;
+    markUnread?(this: void, sessionId: string): Promise<void>;
+    localMarkCount?(this: void, sessionId: string): number;
   };
   getSnapshot(this: void): ConversationSnapshot;
   subscribe(this: void, listener: () => void): () => void;
@@ -156,6 +162,9 @@ export interface ConversationClient {
   setAccessMode?(this: void, id: string, mode: AccessMode): Promise<void>;
   setDefaultAccessMode?(this: void, mode: AccessMode): Promise<void>;
   updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
+  deleteSession?(this: void, id: string): Promise<void>;
+  loadSessionMessages?(this: void, id: string): Promise<readonly Message[]>;
+  sessionUrl?(this: void, id: string): string;
   refreshCatalog?(this: void): Promise<void>;
   pruneWorkspaceSessions?(this: void, workspaceId: string): void;
   observeSession?(this: void, id: string): () => void;

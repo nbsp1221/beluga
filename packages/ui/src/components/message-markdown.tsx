@@ -9,6 +9,7 @@ import {
 } from '@workspace/ui/components/code-block';
 import { toast } from '@workspace/ui/components/toast';
 import { useHighlightedCode } from '@workspace/ui/hooks/use-highlighted-code';
+import { cn } from 'cn';
 import { type Components, Streamdown, defaultComponents } from 'streamdown';
 
 function FencedCode({ value, language }: { value: string; language: string }) {
@@ -50,10 +51,18 @@ const components: Components = {
 
 const mediaElements = ['img', 'picture', 'audio', 'video', 'source'];
 
-export function MessageMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+export function MessageMarkdown({
+  text,
+  streaming,
+  className,
+}: {
+  text: string;
+  streaming: boolean;
+  className?: string;
+}) {
   return (
     <Streamdown
-      className="min-w-0 text-sm leading-6"
+      className={cn('min-w-0 text-sm leading-6', className)}
       mode={streaming ? 'streaming' : 'static'}
       isAnimating={streaming}
       components={components}

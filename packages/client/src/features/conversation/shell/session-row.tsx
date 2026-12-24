@@ -23,30 +23,32 @@ import { cn } from '@workspace/ui/lib/utils';
 import {
   Archive,
   ArchiveRestore,
-  ChevronRight,
   Copy,
   Download,
   Ellipsis,
   Eye,
   EyeOff,
-  GitFork,
   Hash,
   Link2,
-  List,
   Pencil,
   Pin,
   PinOff,
-  SquareArrowOutUpRight,
+  Trash2,
 } from 'lucide-react';
 import { useRef } from 'react';
 import { Link } from 'react-router';
 import { type Session, sessionTitle } from '../contract.js';
 
 export interface SessionRowActions {
-  onRename?(session: Session): void;
-  onTogglePin?(session: Session): void;
-  onArchive?(session: Session): void;
-  onRestore?(session: Session): void;
+  onRename?: (session: Session) => void;
+  onTogglePin?: (session: Session) => void;
+  onMarkRead?: (session: Session) => void;
+  onMarkUnread?: (session: Session) => void;
+  onCopyLink?: (session: Session) => void;
+  onExport?: (session: Session) => void;
+  onArchive?: (session: Session) => void;
+  onRestore?: (session: Session) => void;
+  onDelete?: (session: Session) => void;
 }
 
 export function SessionRow({
@@ -77,6 +79,7 @@ export function SessionRow({
     'flex min-h-12 items-center gap-2 rounded-lg border border-transparent px-2 py-1 text-sm focus-visible:outline-sidebar-ring aria-[current=page]:font-medium md:min-h-8',
     nested && 'ps-8',
   );
+
   const link = (
     <Link
       ref={linkRef}
@@ -174,22 +177,47 @@ function SessionMenuItems({
 
   if (archived) {
     return (
-      <DropdownMenuGroup>
-        <DropdownMenuItem
-          className="touch-target"
-          disabled={!actions?.onRestore}
-          onClick={() => actions?.onRestore?.(session)}
-        >
-          <ArchiveRestore />
-          Restore
-        </DropdownMenuItem>
-        <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
-          <Hash />
-          Copy session ID
-        </DropdownMenuItem>
-      </DropdownMenuGroup>
+      <>
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            className="touch-target"
+            disabled={!actions?.onRestore}
+            onClick={() => actions?.onRestore?.(session)}
+          >
+            <ArchiveRestore />
+            Restore
+          </DropdownMenuItem>
+          {actions?.onExport && (
+            <DropdownMenuItem className="touch-target" onClick={() => actions.onExport?.(session)}>
+              <Download />
+              Export chat
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
+            <Hash />
+            Copy session ID
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+        {actions?.onDelete && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuItem
+                variant="destructive"
+                className="touch-target"
+                onClick={() => actions.onDelete?.(session)}
+              >
+                <Trash2 />
+                Delete permanently
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </>
+        )}
+      </>
     );
   }
+
+  const canToggleRead = unread ? Boolean(actions?.onMarkRead) : Boolean(actions?.onMarkUnread);
 
   return (
     <>
@@ -210,51 +238,59 @@ function SessionMenuItems({
           {pinned ? <PinOff /> : <Pin />}
           {pinned ? 'Unpin' : 'Pin'}
         </DropdownMenuItem>
-        <DropdownMenuItem className="touch-target" disabled>
-          {unread ? <Eye /> : <EyeOff />}
-          {unread ? 'Mark as read' : 'Mark as unread'}
-        </DropdownMenuItem>
-        <DropdownMenuItem className="touch-target" disabled>
-          <List />
-          Move to section
-          <ChevronRight className="ms-auto" />
-        </DropdownMenuItem>
+        {canToggleRead && (
+          <DropdownMenuItem
+            className="touch-target"
+            disabled={running}
+            onClick={() => {
+              if (unread) {
+                actions?.onMarkRead?.(session);
+              } else {
+                actions?.onMarkUnread?.(session);
+              }
+            }}
+          >
+            {unread ? <Eye /> : <EyeOff />}
+            {unread ? 'Mark as read' : 'Mark as unread'}
+          </DropdownMenuItem>
+        )}
       </DropdownMenuGroup>
       <DropdownMenuSeparator />
       <DropdownMenuGroup>
-        <DropdownMenuItem className="touch-target" disabled>
-          <GitFork />
-          Branch chat
-        </DropdownMenuItem>
-        <DropdownMenuItem className="touch-target" disabled>
-          <SquareArrowOutUpRight />
-          Open in new tab
-        </DropdownMenuItem>
-      </DropdownMenuGroup>
-      <DropdownMenuSeparator />
-      <DropdownMenuGroup>
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger className="touch-target">
-            <Copy />
-            Copy
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent>
-            <DropdownMenuGroup>
-              <DropdownMenuItem className="touch-target" disabled>
-                <Link2 />
-                Chat link
-              </DropdownMenuItem>
-              <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
-                <Hash />
-                Session ID
-              </DropdownMenuItem>
-            </DropdownMenuGroup>
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        <DropdownMenuItem className="touch-target" disabled>
-          <Download />
-          Export chat
-        </DropdownMenuItem>
+        {actions?.onCopyLink ? (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger className="touch-target">
+              <Copy />
+              Copy
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuGroup>
+                <DropdownMenuItem
+                  className="touch-target"
+                  onClick={() => actions.onCopyLink?.(session)}
+                >
+                  <Link2 />
+                  Chat link
+                </DropdownMenuItem>
+                <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
+                  <Hash />
+                  Session ID
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        ) : (
+          <DropdownMenuItem className="touch-target" onClick={() => void copySessionId()}>
+            <Hash />
+            Copy session ID
+          </DropdownMenuItem>
+        )}
+        {actions?.onExport && (
+          <DropdownMenuItem className="touch-target" onClick={() => actions.onExport?.(session)}>
+            <Download />
+            Export chat
+          </DropdownMenuItem>
+        )}
       </DropdownMenuGroup>
       <DropdownMenuSeparator />
       <DropdownMenuGroup>

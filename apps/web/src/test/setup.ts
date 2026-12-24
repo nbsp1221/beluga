@@ -4,6 +4,7 @@ import { configurePreferenceStorage } from '@workspace/ui/lib/browser-storage';
 import { afterEach, beforeEach, vi } from 'vitest';
 
 beforeEach(() => {
+  Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal('matchMedia', (query: string) => ({
     matches: false,
     media: query,

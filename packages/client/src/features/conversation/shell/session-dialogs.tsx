@@ -11,7 +11,7 @@ import {
 import { Field, FieldError, FieldLabel } from '@workspace/ui/components/field';
 import { Input } from '@workspace/ui/components/input';
 import { useId, useRef, useState } from 'react';
-import { type Session, sessionTitle } from '../contract.js';
+import { type ConversationClient, type Session, sessionTitle } from '../contract.js';
 
 export function RenameSessionDialog({
   session,
@@ -137,6 +137,40 @@ export function RemoveWorkspaceDialog({
           fallbackError="Could not remove this workspace."
           onClose={() => onOpenChange(false)}
           onConfirm={() => onConfirm(workspace.id)}
+        />
+      )}
+    </Dialog>
+  );
+}
+
+export function DeleteSessionDialog({
+  session,
+  mode,
+  onOpenChange,
+  onConfirm,
+}: {
+  session: Session | null;
+  mode: ConversationClient['mode'];
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (id: string) => Promise<void>;
+}) {
+  const description = session
+    ? mode === 'connected'
+      ? `“${sessionTitle(session)}” and its Trajectory execution history will be permanently removed and cannot be reopened or recreated with the same ID. Underlying append-only Flue runtime logs on disk are retained until the Host database is reset.`
+      : `“${sessionTitle(session)}” will be removed from this in-memory demo session. Reloading the page restores the sample conversations.`
+    : '';
+  return (
+    <Dialog open={Boolean(session)} onOpenChange={onOpenChange}>
+      {session && (
+        <ConfirmDestructiveContent
+          key={session.id}
+          title="Delete conversation permanently?"
+          description={description}
+          confirmLabel="Delete permanently"
+          pendingLabel="Deleting…"
+          fallbackError="Could not delete this conversation."
+          onClose={() => onOpenChange(false)}
+          onConfirm={() => onConfirm(session.id)}
         />
       )}
     </Dialog>
