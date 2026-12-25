@@ -1,16 +1,19 @@
 import { configureDraftStorage } from '@workspace/client/conversation';
 import {
   DESKTOP_DRAFTS_PATH,
-  DESKTOP_DRAFT_MAX_CHARS,
+  DESKTOP_DRAFT_MAX_BYTES,
   DESKTOP_MAX_DRAFTS,
   type DesktopDraftPatchEntry,
   type DesktopDraftValue,
   desktopDraftKeySchema,
   desktopDraftValueSchema,
+  truncateUtf8,
 } from '@workspace/protocol/host';
 
-const KEEPALIVE_MAX_BYTES = 56 * 1024;
+// Chromium enforces a 64 KiB aggregate body limit across all in-flight keepalive requests.
+const KEEPALIVE_AGGREGATE_MAX_BYTES = 60_000;
 const NORMAL_MAX_BYTES = 256 * 1024;
+const utf8Encoder = new TextEncoder();
 
 function evictDraftCache(cache: Map<string, DesktopDraftValue>) {
   if (cache.size <= DESKTOP_MAX_DRAFTS) {
@@ -25,17 +28,23 @@ function evictDraftCache(cache: Map<string, DesktopDraftValue>) {
   }
 }
 
+function samePatchEntry(
+  left: DesktopDraftPatchEntry | undefined,
+  right: DesktopDraftPatchEntry,
+): boolean {
+  return Boolean(left && left.text === right.text && left.updatedAt === right.updatedAt);
+}
+
 function chunkEntries(
   entries: readonly DesktopDraftPatchEntry[],
   maxBytes: number,
 ): DesktopDraftPatchEntry[][] {
-  const encoder = new TextEncoder();
   const chunks: DesktopDraftPatchEntry[][] = [];
   let current: DesktopDraftPatchEntry[] = [];
   let currentBytes = 16;
 
   for (const entry of entries) {
-    const entryBytes = encoder.encode(JSON.stringify(entry)).byteLength + 1;
+    const entryBytes = utf8Encoder.encode(JSON.stringify(entry)).byteLength + 1;
     if (current.length > 0 && currentBytes + entryBytes > maxBytes) {
       chunks.push(current);
       current = [];
@@ -53,6 +62,32 @@ function chunkEntries(
     chunks.push(current);
   }
   return chunks;
+}
+
+function packSingleKeepalivePayload(
+  entries: readonly DesktopDraftPatchEntry[],
+  maxBytes: number,
+): { entries: DesktopDraftPatchEntry[]; body: string; bytes: number } {
+  const packed: DesktopDraftPatchEntry[] = [];
+  let body = '';
+  let bytes = 0;
+
+  for (const entry of entries) {
+    if (packed.length >= DESKTOP_MAX_DRAFTS) {
+      break;
+    }
+    const candidate = [...packed, entry];
+    const candidateBody = JSON.stringify({ entries: candidate });
+    const candidateBytes = utf8Encoder.encode(candidateBody).byteLength;
+    if (candidateBytes > maxBytes) {
+      continue;
+    }
+    packed.push(entry);
+    body = candidateBody;
+    bytes = candidateBytes;
+  }
+
+  return { entries: packed, body, bytes };
 }
 
 export async function hydrateDesktopDrafts(): Promise<() => void> {
@@ -82,6 +117,9 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
 
   const pending = new Map<string, DesktopDraftPatchEntry>();
   const failed = new Map<string, DesktopDraftPatchEntry>();
+  const inFlight = new Map<string, DesktopDraftPatchEntry>();
+  const keepaliveInFlight = new Map<string, DesktopDraftPatchEntry>();
+  let keepaliveInFlightBytes = 0;
   const lifetime = new AbortController();
   let flushing = false;
 
@@ -89,22 +127,57 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
 
   const flushKeepalive = () => {
     const merged = new Map<string, DesktopDraftPatchEntry>(failed);
+    for (const [key, entry] of inFlight) {
+      merged.set(key, entry);
+    }
     for (const [key, entry] of pending) {
       merged.set(key, entry);
     }
-    pending.clear();
-    failed.clear();
+    for (const [key, entry] of merged) {
+      if (samePatchEntry(keepaliveInFlight.get(key), entry)) {
+        merged.delete(key);
+      }
+    }
     if (merged.size === 0) {
       return;
     }
-    for (const chunk of chunkEntries([...merged.values()], KEEPALIVE_MAX_BYTES)) {
-      void fetch(DESKTOP_DRAFTS_PATH, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entries: chunk }),
-        keepalive: true,
-      }).catch(() => undefined);
+    const remainingBudget = Math.max(0, KEEPALIVE_AGGREGATE_MAX_BYTES - keepaliveInFlightBytes);
+    if (remainingBudget === 0) {
+      return;
     }
+    const sorted = [...merged.values()].sort(
+      (left, right) =>
+        (right.updatedAt ?? Number.MAX_SAFE_INTEGER) - (left.updatedAt ?? Number.MAX_SAFE_INTEGER),
+    );
+    const { entries, body, bytes } = packSingleKeepalivePayload(sorted, remainingBudget);
+    if (entries.length === 0) {
+      return;
+    }
+    for (const entry of entries) {
+      if (samePatchEntry(pending.get(entry.key), entry)) {
+        pending.delete(entry.key);
+      }
+      if (samePatchEntry(failed.get(entry.key), entry)) {
+        failed.delete(entry.key);
+      }
+      keepaliveInFlight.set(entry.key, entry);
+    }
+    keepaliveInFlightBytes += bytes;
+    void fetch(DESKTOP_DRAFTS_PATH, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        keepaliveInFlightBytes = Math.max(0, keepaliveInFlightBytes - bytes);
+        for (const entry of entries) {
+          if (samePatchEntry(keepaliveInFlight.get(entry.key), entry)) {
+            keepaliveInFlight.delete(entry.key);
+          }
+        }
+      });
   };
 
   const flush = async () => {
@@ -117,6 +190,9 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
         const batch = [...pending.values()];
         pending.clear();
         for (const chunk of chunkEntries(batch, NORMAL_MAX_BYTES)) {
+          for (const entry of chunk) {
+            inFlight.set(entry.key, entry);
+          }
           let saved = false;
           try {
             const response = await fetch(DESKTOP_DRAFTS_PATH, {
@@ -128,6 +204,12 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
             saved = response.ok;
           } catch {
             saved = false;
+          } finally {
+            for (const entry of chunk) {
+              if (samePatchEntry(inFlight.get(entry.key), entry)) {
+                inFlight.delete(entry.key);
+              }
+            }
           }
           if (isDisposed()) {
             break;
@@ -155,12 +237,28 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
     }
   };
 
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      for (const [key, entry] of failed) {
+        if (!pending.has(key)) {
+          pending.set(key, entry);
+        }
+      }
+      failed.clear();
+      void flush();
+    }
+  };
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
   configureDraftStorage({
     readAll() {
       return cache;
     },
     patch(entries, options) {
-      if (entries.length === 0) {
+      if (entries.length === 0 && !options?.keepalive) {
         return;
       }
       for (const [key, entry] of failed) {
@@ -179,10 +277,12 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
           pending.set(raw.key, { key: raw.key, text: null });
           continue;
         }
-        const text =
-          raw.text.length > DESKTOP_DRAFT_MAX_CHARS
-            ? raw.text.slice(0, DESKTOP_DRAFT_MAX_CHARS)
-            : raw.text;
+        const text = truncateUtf8(raw.text, DESKTOP_DRAFT_MAX_BYTES);
+        if (text.length === 0) {
+          cache.delete(raw.key);
+          pending.set(raw.key, { key: raw.key, text: null });
+          continue;
+        }
         const updatedAt = raw.updatedAt ?? Date.now();
         cache.delete(raw.key);
         cache.set(raw.key, { text, updatedAt });
@@ -198,10 +298,14 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
   });
 
   return () => {
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
     flushKeepalive();
     lifetime.abort();
     pending.clear();
     failed.clear();
+    inFlight.clear();
     configureDraftStorage(undefined);
   };
 }

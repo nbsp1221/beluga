@@ -1,10 +1,11 @@
 import {
-  DESKTOP_DRAFT_MAX_CHARS,
+  DESKTOP_DRAFT_MAX_BYTES,
   DESKTOP_MAX_DRAFTS,
   type DesktopDraftPatchEntry,
   type DesktopDraftValue,
   type SessionSummary,
   desktopDraftsMapSchema,
+  utf8ByteLength,
 } from '@workspace/protocol/host';
 import { expect, test, vi } from 'vitest';
 import type { HostRequest } from '../src/transport/host-http.js';
@@ -16,6 +17,7 @@ import {
   configureDraftStorage,
   createDraftPersistence,
 } from '../src/features/conversation/data/draft-store.js';
+import { conversationMessages } from '../src/features/conversation/data/flue-client.js';
 import { createConnectedModelProviders } from '../src/features/model-providers/data/connected.js';
 import { createConnectedWorkspaces } from '../src/features/workspaces/data/connected.js';
 import { createDemoWorkspaces } from '../src/features/workspaces/data/demo.js';
@@ -88,11 +90,26 @@ test('draft persistence enforces LRU 50 cap, 32 KiB clamp, host isolation, debou
     expect(localDrafts.readSessionDraft('s1')).toBe('hello local');
     expect(remoteDrafts.readSessionDraft('s1')).toBe('hello remote');
 
-    // Clamp to 32 KiB.
-    const huge = 'x'.repeat(DESKTOP_DRAFT_MAX_CHARS + 500);
+    // Clamp to 32 KiB UTF-8 bytes (both ASCII and multi-byte Korean/emoji without splitting surrogate pairs).
+    const huge = 'x'.repeat(DESKTOP_DRAFT_MAX_BYTES + 500);
     localDrafts.setSessionDraft('huge', huge);
+    const hugeMultibyte = `${'한'.repeat(11_000)}😀`;
+    localDrafts.setSessionDraft('huge-utf8', hugeMultibyte);
     vi.advanceTimersByTime(300);
-    expect(localDrafts.readSessionDraft('huge')).toHaveLength(DESKTOP_DRAFT_MAX_CHARS);
+    expect(localDrafts.readSessionDraft('huge')).toHaveLength(DESKTOP_DRAFT_MAX_BYTES);
+    const clampedUtf8 = localDrafts.readSessionDraft('huge-utf8');
+    expect(utf8ByteLength(clampedUtf8)).toBeLessThanOrEqual(DESKTOP_DRAFT_MAX_BYTES);
+    expect(clampedUtf8.endsWith('\uFFFD')).toBe(false);
+
+    // Long SSH host identities sharing the first 128 chars remain collision-free via UUIDv5 hashing.
+    const longPrefix = `ssh://user@${'very-long-subdomain-segment.'.repeat(5)}example.internal`;
+    const remotePortA = createDraftPersistence(`${longPrefix}:8917`, controller.signal);
+    const remotePortB = createDraftPersistence(`${longPrefix}:8918`, controller.signal);
+    remotePortA.setSessionDraft('s1', 'port A draft');
+    remotePortB.setSessionDraft('s1', 'port B draft');
+    vi.advanceTimersByTime(300);
+    expect(remotePortA.readSessionDraft('s1')).toBe('port A draft');
+    expect(remotePortB.readSessionDraft('s1')).toBe('port B draft');
 
     // Immediate clear without waiting for debounce.
     localDrafts.clearSessionDraft('s1');
@@ -265,4 +282,195 @@ test('demo conversation supports non-destructive branchSession for tip, upToSubm
   expect(
     client.getSnapshot().sessions.find((s) => s.id === beforeFirst?.id)?.messages,
   ).toHaveLength(0);
+});
+
+test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe, transfer ownership on 201, and hydrate in a single read', async ({
+  onTestFinished,
+}) => {
+  const cache = new Map<string, DesktopDraftValue>([
+    ['local:workspace:w1', { text: 'Draft in W1', updatedAt: 100 }],
+    ['local:workspace:w2', { text: 'Draft in W2', updatedAt: 200 }],
+  ]);
+  for (let i = 0; i < 15; i += 1) {
+    cache.set(`local:session:bulk-${i}`, { text: `Saved ${i}`, updatedAt: 300 + i });
+  }
+  let readAllCalls = 0;
+  configureDraftStorage({
+    readAll: () => {
+      readAllCalls += 1;
+      return cache;
+    },
+    patch: (entries) => {
+      for (const entry of entries) {
+        if (entry.text === null) {
+          cache.delete(entry.key);
+        } else {
+          cache.set(entry.key, { text: entry.text, updatedAt: entry.updatedAt ?? Date.now() });
+        }
+      }
+    },
+  });
+
+  const controller = new AbortController();
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost' },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+  onTestFinished(() => {
+    controller.abort();
+    configureDraftStorage(undefined);
+    vi.unstubAllGlobals();
+  });
+
+  let resolveCreate: ((summary: SessionSummary) => void) | undefined;
+  let sendShouldFail = false;
+
+  const request: HostRequest = (path, _body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      return new Promise<SessionSummary>((resolve) => {
+        resolveCreate = resolve;
+      });
+    }
+    return Promise.resolve(undefined);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/api/conversations/activity')) {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    if (sendShouldFail) {
+      return Promise.resolve(Response.json({ error: 'Upstream unavailable' }, { status: 500 }));
+    }
+    return Promise.resolve(Response.json({ submissionId: 'sub-1' }, { status: 202 }));
+  });
+
+  const workspaces = createConnectedWorkspaces(request, [
+    { id: 'w1', name: 'Repo 1', path: '/srv/repo1' },
+    { id: 'w2', name: 'Repo 2', path: '/srv/repo2' },
+  ]);
+  const agentPresets = createConnectedAgentPresets(request, {
+    defaultPresetId: 'coding',
+    presets: [
+      {
+        id: 'coding',
+        name: 'Coding',
+        description: '',
+        instructions: '',
+        capabilities: [],
+        version: 1,
+      },
+    ],
+    capabilities: [],
+  });
+  const modelProviders = createConnectedModelProviders(request, {
+    defaultModel: 'p/m',
+    models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+  });
+
+  const bulkSummaries = Array.from({ length: 15 }, (_, i) =>
+    makeSummary({ id: `bulk-${i}`, workspaceId: 'w1', createdOrder: i + 1 }),
+  );
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: bulkSummaries,
+    workspaces,
+    agentPresets,
+    modelProviders,
+  });
+
+  // Single readAll() hydrated all 15 saved sessions + initial draft.
+  expect(readAllCalls).toBe(1);
+
+  const initialDraft = client.getSnapshot().sessions.find((s) => s.isDraft);
+  if (!initialDraft) {
+    throw new Error('Expected initial draft session.');
+  }
+  expect(initialDraft.workspaceId).toBe('w1');
+  expect(initialDraft.draft).toBe('Draft in W1');
+
+  // Switching workspace from w1 -> w2 preserves w1's draft and loads w2's independent draft.
+  client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
+  expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
+    'Draft in W2',
+  );
+  expect(cache.get('local:workspace:w1')?.text).toBe('Draft in W1');
+
+  // Switching back to w1 restores W1's draft without clobbering W2.
+  client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
+  expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
+    'Draft in W1',
+  );
+  expect(cache.get('local:workspace:w2')?.text).toBe('Draft in W2');
+
+  // Start first send on initialDraft (POST /api/conversations pending).
+  sendShouldFail = true;
+  const sendPromise = client.send(initialDraft.id, { mode: 'Standard mode', attachments: [] });
+
+  // Opening a new draft in w1 while initialDraft is in flight does NOT leak initialDraft's text.
+  const secondDraftId = await client.createSession('w1');
+  expect(client.getSnapshot().sessions.find((s) => s.id === secondDraftId)?.draft).toBe('');
+
+  // Typing an independent draft in secondDraftId claims ownership of w1's workspace draft.
+  client.setDraft(secondDraftId, 'Independent W1 draft');
+
+  // First draft commits 201, then its message send fails with 500:
+  // - first session keeps its unsent text under session:<id>
+  // - secondDraftId's independent workspace draft is NOT wiped!
+  resolveCreate?.(makeSummary({ id: initialDraft.id, workspaceId: 'w1', createdOrder: 20 }));
+  await expect(sendPromise).rejects.toThrow(/Upstream unavailable/i);
+
+  expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.isDraft).toBe(false);
+  expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
+    'Draft in W1',
+  );
+  expect(client.getSnapshot().sessions.find((s) => s.id === secondDraftId)?.draft).toBe(
+    'Independent W1 draft',
+  );
+});
+
+test('conversationMessages marks joined/steered user messages so UI hides Edit message', () => {
+  const projected = conversationMessages({
+    conversationId: 'conv-joined',
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        purpose: 'user',
+        display: 'visible',
+        submissionId: 'sub-1',
+        parts: [{ type: 'text', text: 'Primary prompt', state: 'done' }],
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        purpose: 'user',
+        display: 'visible',
+        submissionId: 'sub-2',
+        parts: [{ type: 'text', text: 'Steered prompt', state: 'done' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        purpose: 'assistant',
+        display: 'visible',
+        submissionId: 'sub-1',
+        parts: [{ type: 'text', text: 'Combined answer', state: 'done' }],
+      },
+    ],
+    settlements: [
+      { submissionId: 'sub-1', outcome: 'completed' },
+      { submissionId: 'sub-2', outcome: 'completed', answeredBySubmissionId: 'sub-1' },
+    ],
+  });
+
+  const userMessages = projected.filter((item) => item.role === 'user');
+  expect(userMessages).toHaveLength(2);
+  expect(userMessages[0]?.joined).toBeUndefined();
+  expect(userMessages[1]?.joined).toBe(true);
 });

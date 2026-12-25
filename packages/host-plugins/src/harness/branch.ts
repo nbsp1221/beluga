@@ -61,7 +61,7 @@ function streamPath(agentName: string, instanceId: string) {
 }
 
 async function readAllRecords(
-  streamStore: ConversationStreamStore,
+  streamStore: Pick<ConversationStreamStore, 'read'>,
   path: string,
 ): Promise<ConversationRecord[]> {
   const records: ConversationRecord[] = [];
@@ -77,6 +77,23 @@ async function readAllRecords(
     offset = page.nextOffset;
   }
   return records;
+}
+
+function assertCompleteSubmissions(sliced: readonly ConversationRecord[]) {
+  const started = new Set<string>();
+  const settled = new Set<string>();
+  for (const record of sliced) {
+    if (record.type === 'user_message' && record.submissionId) {
+      started.add(record.submissionId);
+    } else if (record.type === 'submission_settled' && record.submissionId) {
+      settled.add(record.submissionId);
+    }
+  }
+  for (const submissionId of started) {
+    if (!settled.has(submissionId)) {
+      throw new BranchError(409, 'Cannot branch at an incomplete or joined turn boundary.');
+    }
+  }
 }
 
 function selectRootRecords(
@@ -113,6 +130,7 @@ function selectRootRecords(
     if (!hasPriorTurn) {
       return { empty: true };
     }
+    assertCompleteSubmissions(prefix);
     return { rootConversationId, sliced: prefix };
   }
 
@@ -135,7 +153,25 @@ function selectRootRecords(
     if (settledIndex < 0) {
       throw new BranchError(409, 'Wait for this turn to finish before branching from it.');
     }
-    return { rootConversationId, sliced: scoped.slice(0, settledIndex + 1) };
+    const startedInPrefix = new Set<string>();
+    for (let index = 0; index <= settledIndex; index += 1) {
+      const record = scoped[index];
+      if (record.type === 'user_message' && record.submissionId) {
+        startedInPrefix.add(record.submissionId);
+      }
+    }
+    let endIndex = settledIndex + 1;
+    while (endIndex < scoped.length) {
+      const next = scoped[endIndex];
+      if (next.type === 'submission_settled' && startedInPrefix.has(next.submissionId)) {
+        endIndex += 1;
+        continue;
+      }
+      break;
+    }
+    const sliced = scoped.slice(0, endIndex);
+    assertCompleteSubmissions(sliced);
+    return { rootConversationId, sliced };
   }
 
   let lastSettledIndex = -1;
@@ -152,7 +188,9 @@ function selectRootRecords(
   while (endIndex < scoped.length && scoped[endIndex].submissionId === undefined) {
     endIndex += 1;
   }
-  return { rootConversationId, sliced: scoped.slice(0, endIndex) };
+  const sliced = scoped.slice(0, endIndex);
+  assertCompleteSubmissions(sliced);
+  return { rootConversationId, sliced };
 }
 
 function collectAttachments(records: readonly ConversationRecord[]): AttachmentRef[] {
@@ -199,7 +237,7 @@ export async function branchConversationStream({
   upToSubmissionId,
   beforeSubmissionId,
 }: {
-  streamStore: ConversationStreamStore;
+  streamStore: Pick<ConversationStreamStore, 'getMeta' | 'read' | 'seedStream'>;
   attachmentStore: AttachmentStore;
   agentName: string;
   sourceId: string;

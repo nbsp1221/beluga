@@ -520,6 +520,8 @@ function mountControlRoutes({
           409,
         );
       }
+      const initialSourceAccess = source.accessMode;
+      const initialDefaultAccess = catalog.defaultAccessMode();
       let raw: unknown = {};
       const bodyText = await c.req.text();
       if (bodyText.trim()) {
@@ -590,9 +592,19 @@ function mountControlRoutes({
         return c.json({ error: 'Restore this workspace before branching its conversations.' }, 409);
       }
       const allowedModes = availableAccessModes(capabilityMetadata, preset.capabilities);
-      const accessMode = strictBranchAccessMode(
+      const initialAccessCeiling = strictBranchAccessMode(
+        initialSourceAccess,
+        initialDefaultAccess,
+        allowedModes,
+      );
+      const latestAccessCeiling = strictBranchAccessMode(
         finalSource.accessMode,
         catalog.defaultAccessMode(),
+        allowedModes,
+      );
+      const accessMode = strictBranchAccessMode(
+        initialAccessCeiling,
+        latestAccessCeiling,
         allowedModes,
       );
       const created = catalog.createSession(

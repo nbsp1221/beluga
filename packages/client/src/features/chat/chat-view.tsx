@@ -232,6 +232,7 @@ export function ChatView({
                           ) : null}
                           {editingMessageId === message.id &&
                           message.submissionId &&
+                          !message.joined &&
                           onEditAndBranch ? (
                             <UserMessageEditor
                               initialText={message.text}
@@ -270,6 +271,7 @@ export function ChatView({
                                   canBranch &&
                                   onEditAndBranch &&
                                   message.submissionId &&
+                                  !message.joined &&
                                   message.text &&
                                   !message.attachments?.length
                                     ? () =>

@@ -726,12 +726,47 @@ export type DesktopPreferenceEntry = z.infer<typeof desktopPreferenceEntrySchema
 export type DesktopPreferencePatch = z.infer<typeof desktopPreferencePatchSchema>;
 
 export const DESKTOP_MAX_DRAFTS = 50;
-export const DESKTOP_DRAFT_MAX_CHARS = 32_768;
+export const DESKTOP_DRAFT_MAX_BYTES = 32_768;
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) {
+    return '';
+  }
+  if (utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
+  let bytes = 0;
+  let index = 0;
+  while (index < value.length) {
+    const codePoint = value.codePointAt(index);
+    if (codePoint === undefined) {
+      break;
+    }
+    const charBytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) {
+      break;
+    }
+    bytes += charBytes;
+    index += codePoint > 0xffff ? 2 : 1;
+  }
+  return value.slice(0, index);
+}
 
 export const desktopDraftKeySchema = z.string().regex(/^[^\s\0]{1,256}$/);
 
 export const desktopDraftValueSchema = z.strictObject({
-  text: z.string().min(1).max(DESKTOP_DRAFT_MAX_CHARS),
+  text: z
+    .string()
+    .min(1)
+    .refine((value) => utf8ByteLength(value) <= DESKTOP_DRAFT_MAX_BYTES, {
+      message: 'Draft exceeds maximum byte length.',
+    }),
   updatedAt: z.number().int().nonnegative(),
 });
 
@@ -739,7 +774,12 @@ export const desktopDraftsMapSchema = z.record(desktopDraftKeySchema, desktopDra
 
 export const desktopDraftPatchEntrySchema = z.strictObject({
   key: desktopDraftKeySchema,
-  text: z.string().max(DESKTOP_DRAFT_MAX_CHARS).nullable(),
+  text: z
+    .string()
+    .nullable()
+    .refine((value) => value === null || utf8ByteLength(value) <= DESKTOP_DRAFT_MAX_BYTES, {
+      message: 'Draft exceeds maximum byte length.',
+    }),
   updatedAt: z.number().int().nonnegative().optional(),
 });
 

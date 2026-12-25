@@ -66,6 +66,7 @@ export type Message =
       id: string;
       role: 'user';
       submissionId?: string;
+      joined?: boolean;
       text: string;
       attachments?: readonly MessageAttachment[];
       sentAt?: number;

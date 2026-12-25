@@ -103,7 +103,8 @@ export interface SubmissionClientDeps {
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   onSessionCreated: () => void;
-  onDraftCleared?: (id: string, wasDraft: boolean, originalWorkspaceId: string | null) => void;
+  onDraftCommitted?: (id: string, workspaceId: string | null, draftText: string) => void;
+  onDraftCleared?: (id: string) => void;
   onDraftRestored?: (id: string, text: string) => void;
   refreshCatalog: () => Promise<void>;
   refreshActive: (id: string) => void;
@@ -121,6 +122,7 @@ export function createSubmissionClient({
   agentPresets,
   modelProviders,
   onSessionCreated,
+  onDraftCommitted,
   onDraftCleared,
   onDraftRestored,
   refreshCatalog,
@@ -176,6 +178,9 @@ export function createSubmissionClient({
       const created = sessionSummarySchema.parse(await request(CONVERSATION_PATH, binding));
       draftBindings.delete(id);
       onSessionCreated();
+      const latestDraft =
+        getSnapshot().sessions.find((item) => item.id === id)?.draft ?? session.draft;
+      onDraftCommitted?.(id, session.workspaceId, latestDraft);
       const workspaceRemoved = !workspaces
         .getSnapshot()
         .some((item) => item.id === created.workspaceId);
@@ -239,8 +244,6 @@ export function createSubmissionClient({
       if (session?.compacting) {
         throw new Error('Wait for context compaction to finish before sending.');
       }
-      const wasDraft = Boolean(session?.isDraft);
-      const originalWorkspaceId = session?.workspaceId ?? null;
       const directText = options.text !== undefined;
       if (directText && retryingSessions.has(id)) {
         return;
@@ -360,7 +363,7 @@ export function createSubmissionClient({
           update,
         });
         if (clearedDraft) {
-          onDraftCleared?.(id, wasDraft, originalWorkspaceId);
+          onDraftCleared?.(id);
         }
         refreshActive(id);
         options.onAccepted?.();

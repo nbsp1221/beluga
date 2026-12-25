@@ -1216,6 +1216,24 @@ test('desktop drafts persist across port changes with Origin CSRF guard, LRU 50 
       ])
     )?.status,
   ).toBe(400);
+  // Multi-byte UTF-8 draft exceeding 32,768 bytes (15,000 Korean chars = 45,000 bytes) is rejected; <= 32,768 bytes succeeds.
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:s1', text: '한'.repeat(15_000), updatedAt: 1 },
+      ])
+    )?.status,
+  ).toBe(400);
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:utf8-ok', text: '한'.repeat(10_922), updatedAt: 1 },
+      ])
+    )?.status,
+  ).toBe(200);
+  expect(
+    (await patch(bridge1, desktopOrigin, [{ key: 'local:session:utf8-ok', text: null }]))?.status,
+  ).toBe(200);
 
   // Persist host-scoped drafts, delete one via null, and verify LRU 50 eviction.
   expect(

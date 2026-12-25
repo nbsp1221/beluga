@@ -130,6 +130,12 @@ export function conversationMessages(
             ]
           : [],
       );
+      const joined = Boolean(
+        message.submissionId &&
+        ((result?.answeredBySubmissionId &&
+          result.answeredBySubmissionId !== message.submissionId) ||
+          (result?.outcome === 'completed' && !responses.has(message.submissionId))),
+      );
       const rows: Message[] =
         text || attachments.length
           ? [
@@ -137,6 +143,7 @@ export function conversationMessages(
                 id: message.id,
                 role: 'user',
                 submissionId: message.submissionId,
+                ...(joined ? { joined: true } : {}),
                 text,
                 ...(attachments.length ? { attachments } : {}),
                 sentAt: captureTime(message.timestamp),

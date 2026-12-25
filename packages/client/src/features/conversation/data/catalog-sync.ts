@@ -164,7 +164,8 @@ export function createCatalogSync({
   isFirstSendLocked,
   getBoundAccessMode,
   invalidateModelUsage,
-  readSessionDraft,
+  createDraftReader,
+  onDraftCommitted,
   onSessionRemoved,
   getSnapshot,
   publish,
@@ -180,7 +181,8 @@ export function createCatalogSync({
   isFirstSendLocked: (id: string) => boolean;
   getBoundAccessMode: (id: string) => Session['boundAccessMode'];
   invalidateModelUsage: (id: string) => void;
-  readSessionDraft?: (id: string) => string;
+  createDraftReader?: () => { readSessionDraft(id: string): string };
+  onDraftCommitted?: (id: string, workspaceId: string | null, draftText: string) => void;
   onSessionRemoved?: (id: string) => void;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
@@ -260,6 +262,9 @@ export function createCatalogSync({
       );
     }
 
+    let draftReader: { readSessionDraft(id: string): string } | undefined;
+    const committedDrafts: { id: string; workspaceId: string | null; draftText: string }[] = [];
+
     publish({
       ...current,
       defaultAccessMode: catalog.defaultAccessMode,
@@ -268,10 +273,18 @@ export function createCatalogSync({
         ...catalog.sessions.map((summary) => {
           const existing = local.get(summary.id);
           if (!existing) {
-            return emptySavedSession(summary, readSessionDraft?.(summary.id) ?? '');
+            draftReader ??= createDraftReader?.();
+            return emptySavedSession(summary, draftReader?.readSessionDraft(summary.id) ?? '');
           }
           if (existing.isDraft && isFirstSendActive(summary.id)) {
             return existing;
+          }
+          if (existing.isDraft) {
+            committedDrafts.push({
+              id: summary.id,
+              workspaceId: existing.workspaceId,
+              draftText: existing.draft,
+            });
           }
           return reconcileSavedSession(
             existing,
@@ -283,6 +296,10 @@ export function createCatalogSync({
         }),
       ],
     });
+
+    for (const committed of committedDrafts) {
+      onDraftCommitted?.(committed.id, committed.workspaceId, committed.draftText);
+    }
 
     const knownModels = new Set(modelProviders.getSnapshot().models.map(({ id }) => id));
     if (catalog.sessions.some((summary) => !knownModels.has(summary.runSettings.model))) {

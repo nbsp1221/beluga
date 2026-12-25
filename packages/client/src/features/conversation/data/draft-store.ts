@@ -1,14 +1,17 @@
 import {
-  DESKTOP_DRAFT_MAX_CHARS,
+  DESKTOP_DRAFT_MAX_BYTES,
   DESKTOP_MAX_DRAFTS,
   type DesktopDraftPatchEntry,
   type DesktopDraftValue,
   desktopDraftKeySchema,
   desktopDraftValueSchema,
+  truncateUtf8,
 } from '@workspace/protocol/host';
+import { v5 as uuidv5 } from 'uuid';
 
 export const WEB_DRAFTS_STORAGE_KEY = 'beluga:drafts:v1';
 const DRAFT_DEBOUNCE_MS = 300;
+const DRAFT_SCOPE_NAMESPACE = 'a9e1a6a4-7b1f-4d2e-9c0c-3e8f6b5a4d2c';
 
 export interface DraftStorageAdapter {
   readAll(): ReadonlyMap<string, DesktopDraftValue>;
@@ -16,18 +19,48 @@ export interface DraftStorageAdapter {
 }
 
 let activeAdapter: DraftStorageAdapter | undefined;
+const pendingDrainCallbacks = new Set<() => DesktopDraftPatchEntry[]>();
+let pageHideAttached = false;
+
+function handleGlobalPageHide() {
+  const combined: DesktopDraftPatchEntry[] = [];
+  for (const drain of pendingDrainCallbacks) {
+    combined.push(...drain());
+  }
+  currentAdapter().patch(combined, { keepalive: true });
+}
+
+function syncPageHideListener() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return;
+  }
+  const shouldAttach = Boolean(activeAdapter) || pendingDrainCallbacks.size > 0;
+  if (shouldAttach && !pageHideAttached) {
+    window.addEventListener('pagehide', handleGlobalPageHide);
+    pageHideAttached = true;
+  } else if (!shouldAttach && pageHideAttached) {
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', handleGlobalPageHide);
+    }
+    pageHideAttached = false;
+  }
+}
 
 export function configureDraftStorage(adapter?: DraftStorageAdapter): void {
   activeAdapter = adapter;
+  syncPageHideListener();
 }
 
 function normalizeScope(hostScope: string): string {
-  const encoded = encodeURIComponent(hostScope.trim()).slice(0, 128);
-  return encoded || 'local';
+  const trimmed = hostScope.trim();
+  if (!trimmed || trimmed === 'local') {
+    return 'local';
+  }
+  return `h_${uuidv5(trimmed, DRAFT_SCOPE_NAMESPACE)}`;
 }
 
 function clampDraftText(text: string): string {
-  return text.length > DESKTOP_DRAFT_MAX_CHARS ? text.slice(0, DESKTOP_DRAFT_MAX_CHARS) : text;
+  return truncateUtf8(text, DESKTOP_DRAFT_MAX_BYTES);
 }
 
 function evictDraftMap(map: Map<string, DesktopDraftValue>): void {
@@ -111,9 +144,13 @@ function currentAdapter(): DraftStorageAdapter {
   return activeAdapter ?? webDraftStorage;
 }
 
-export interface DraftPersistence {
+export interface DraftReader {
   readSessionDraft(id: string): string;
   readWorkspaceDraft(workspaceId: string | null): string;
+}
+
+export interface DraftPersistence extends DraftReader {
+  createReader(): DraftReader;
   setSessionDraft(id: string, text: string): void;
   setWorkspaceDraft(workspaceId: string | null, text: string): void;
   clearSessionDraft(id: string): void;
@@ -134,16 +171,24 @@ export function createDraftPersistence(
   const workspaceKey = (workspaceId: string | null) =>
     `${scope}:workspace:${encodeURIComponent(workspaceId ?? 'none')}`.slice(0, 256);
 
-  const flush = (keepalive = false) => {
+  const drainPending = (): DesktopDraftPatchEntry[] => {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
     if (pending.size === 0) {
-      return;
+      return [];
     }
     const entries = [...pending.values()];
     pending.clear();
+    return entries;
+  };
+
+  const flush = (keepalive = false) => {
+    const entries = drainPending();
+    if (entries.length === 0) {
+      return;
+    }
     currentAdapter().patch(entries, keepalive ? { keepalive: true } : undefined);
   };
 
@@ -189,23 +234,35 @@ export function createDraftPersistence(
     currentAdapter().patch([{ key, text: null }]);
   };
 
-  const onPageHide = () => flush(true);
-
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', onPageHide);
-  }
+  pendingDrainCallbacks.add(drainPending);
+  syncPageHideListener();
   signal?.addEventListener(
     'abort',
     () => {
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('pagehide', onPageHide);
-      }
+      pendingDrainCallbacks.delete(drainPending);
+      syncPageHideListener();
       flush(true);
     },
     { once: true },
   );
 
   return {
+    createReader(): DraftReader {
+      const stored = currentAdapter().readAll();
+
+      const readFrom = (key: string): string => {
+        const queued = pending.get(key);
+        if (queued) {
+          return queued.text ?? '';
+        }
+        return stored.get(key)?.text ?? '';
+      };
+
+      return {
+        readSessionDraft: (id) => readFrom(sessionKey(id)),
+        readWorkspaceDraft: (workspaceId) => readFrom(workspaceKey(workspaceId)),
+      };
+    },
     readSessionDraft: (id) => readByKey(sessionKey(id)),
     readWorkspaceDraft: (workspaceId) => readByKey(workspaceKey(workspaceId)),
     setSessionDraft: (id, text) => writeByKey(sessionKey(id), text),

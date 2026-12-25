@@ -187,10 +187,11 @@ test('manual compaction supports custom instructions, skips empty/repeat, record
   );
   expect(activity[session.id]?.unreadCompletion).toBeUndefined();
 
-  // Trajectory recorded the manual compaction entry.
+  // Trajectory recorded ONLY the 2 user turns + 1 real manual compaction (zero phantom turns for empty/single-turn/repeat nothing-to-compact).
   const trajectory = await readTrajectory(
     fetch(`${origin}/api/conversations/${session.id}/trajectory`),
   );
+  expect(trajectory).toHaveLength(3);
   const compactionRecords = trajectory.flatMap((req) =>
     req.records.filter((record) => record.kind === 'compaction'),
   );
@@ -365,4 +366,347 @@ test('non-destructive branch supports tip, upToSubmissionId, beforeSubmissionId,
     .filter((m) => m.role === 'user' && m.display === 'visible')
     .map((m) => m.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join(''));
   expect(before1UserTexts).toEqual(['Edited first prompt']);
+});
+
+test('split-turn manual compaction passes customInstructions to turn-prefix summarization', async (context) => {
+  const summaryPrompts: string[] = [];
+  let toolCallSent = false;
+  const { project, prepareWorkspace, createPreset, create, post, sdk } = await setupHarness(
+    context,
+    allCapabilities,
+    undefined,
+    (observed) => {
+      const base = fixtureProvider(observed);
+      const [model] = base.getModels();
+      return {
+        ...base,
+        streamSimple(selected, ctx, options) {
+          const lastUser = ctx.messages.findLast((message) => {
+            if (message.role !== 'user') {
+              return false;
+            }
+            const text =
+              typeof message.content === 'string'
+                ? message.content
+                : message.content.find((part) => part.type === 'text')?.text;
+            return !text?.startsWith('<system-reminder ');
+          });
+          const userText =
+            typeof lastUser?.content === 'string'
+              ? lastUser.content
+              : (lastUser?.content
+                  .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+                  .join('\n') ?? '');
+          const isSummary = userText.includes('<conversation>');
+          if (isSummary) {
+            summaryPrompts.push(userText);
+          }
+          const stream = createAssistantMessageEventStream();
+          const shouldCallTool = !isSummary && !toolCallSent;
+          if (shouldCallTool) {
+            toolCallSent = true;
+          }
+          const toolCall = shouldCallTool
+            ? {
+                type: 'toolCall' as const,
+                id: 'call_split_1',
+                name: 'read',
+                arguments: { path: 'big.txt' },
+              }
+            : undefined;
+          const message: AssistantMessage = toolCall
+            ? {
+                role: 'assistant',
+                content: [toolCall],
+                api: selected.api,
+                provider: selected.provider,
+                model: selected.id,
+                timestamp: Date.now(),
+                stopReason: 'toolUse',
+                usage: {
+                  input: 200,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: 25,
+                  totalTokens: 225,
+                  cost: { ...model.cost, total: 0 },
+                },
+              }
+            : {
+                role: 'assistant',
+                content: [
+                  {
+                    type: 'text',
+                    text: isSummary
+                      ? 'Split-turn summary preserving custom focus.'
+                      : `Final large answer ${'summary-tail '.repeat(10_000)}`,
+                  },
+                ],
+                api: selected.api,
+                provider: selected.provider,
+                model: selected.id,
+                timestamp: Date.now(),
+                stopReason: 'stop',
+                usage: {
+                  input: 200,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: 25,
+                  totalTokens: 225,
+                  cost: { ...model.cost, total: 0 },
+                },
+              };
+          queueMicrotask(() => {
+            if (options?.signal?.aborted) {
+              stream.push({
+                type: 'error',
+                reason: 'aborted',
+                error: { ...message, stopReason: 'aborted' },
+              });
+              return;
+            }
+            stream.push({ type: 'start', partial: message });
+            if (toolCall) {
+              stream.push({ type: 'toolcall_end', contentIndex: 0, toolCall, partial: message });
+            }
+            stream.push({ type: 'done', reason: toolCall ? 'toolUse' : 'stop', message });
+          });
+          return stream;
+        },
+      };
+    },
+  );
+
+  await writeFile(join(project, 'big.txt'), 'line of context\n'.repeat(8_000), 'utf8');
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read']);
+  const session = await create(workspace.id, preset.id);
+  const client = sdk(session.id);
+
+  // Single oversized turn with tool call + huge final reply forces split-turn compaction (turn prefix summarization path).
+  const hugeTurn = await client.send({
+    message: { kind: 'user', body: `Huge single turn ${'context '.repeat(4_000)}` },
+    idempotencyKey: crypto.randomUUID(),
+    signal: context.signal,
+  });
+  await client.wait(hugeTurn, { signal: context.signal });
+
+  const compactRes = await post(`/api/conversations/${session.id}/compact`, {
+    instructions: 'Keep SQL migration checksum intact',
+  });
+  expect(compactRes.status).toBe(200);
+  expect(compactConversationResponseSchema.parse(await compactRes.json())).toEqual({
+    compacted: true,
+  });
+  expect(summaryPrompts).toHaveLength(1);
+  expect(summaryPrompts[0]).toContain('<additional-instructions>');
+  expect(summaryPrompts[0]).toContain('Keep SQL migration checksum intact');
+});
+
+test('branch enforces pre-await downward-only permission ceiling and rejects incomplete or joined turn boundaries', async (context) => {
+  const { prepareWorkspace, createPreset, create, fetch, post, sdk } = await setupHarness(
+    context,
+    allCapabilities,
+    undefined,
+    makeWave2Provider(),
+  );
+
+  const workspace = await prepareWorkspace();
+  const preset = await createPreset(['file.read', 'file.write', 'shell.exec']);
+
+  // 1. Pre-await ceiling cannot escalate mid-flight when source + default accessMode are raised concurrently.
+  const lockedSource = await create(workspace.id, preset.id, 'read-only');
+  expect(lockedSource.accessMode).toBe('read-only');
+  const branchPromise = post(`/api/conversations/${lockedSource.id}/branch`, {});
+  const escalateDefault = fetch(`${origin}/api/conversations/default-access-mode`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'full-access' }),
+  });
+  const escalateSource = fetch(`${origin}/api/conversations/${lockedSource.id}/access-mode`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'full-access' }),
+  });
+  const [branchRes, defaultRes, sourceRes] = await Promise.all([
+    branchPromise,
+    escalateDefault,
+    escalateSource,
+  ]);
+  expect(defaultRes.status).toBe(200);
+  expect(sourceRes.status).toBe(200);
+  expect(branchRes.status).toBe(201);
+  expect(sessionSummarySchema.parse(await branchRes.json()).accessMode).toBe('read-only');
+
+  // 2. Joined/steered submission boundary: unit-verify branchConversationStream directly.
+  const { branchConversationStream, BranchError } = await import('../src/harness/branch.js');
+  const { InMemoryAttachmentStore } = await import('@flue/runtime/adapter');
+
+  type StreamStore = Parameters<typeof branchConversationStream>[0]['streamStore'];
+
+  type StreamRecord = Awaited<
+    ReturnType<StreamStore['read']>
+  >['batches'][number]['records'][number];
+
+  const streams = new Map<string, StreamRecord[]>();
+  const streamStore: StreamStore = {
+    getMeta: (path: string) =>
+      Promise.resolve(
+        streams.has(path)
+          ? {
+              identity: { agentName: 'coding', instanceId: path },
+              nextOffset: String(streams.get(path)?.length ?? 0),
+              producerId: null,
+              producerEpoch: 0,
+              nextProducerSequence: 0,
+              incarnation: 'inc_1',
+            }
+          : null,
+      ),
+    read: (path: string) => {
+      const records = streams.get(path) ?? [];
+      return Promise.resolve({
+        batches: records.length ? [{ offset: '0', nextOffset: '1', records }] : [],
+        nextOffset: records.length ? '1' : '0',
+        upToDate: true,
+        incarnation: 'inc_1',
+      });
+    },
+    seedStream: (
+      path: string,
+      _identity: { agentName: string; instanceId: string },
+      batches: readonly (readonly StreamRecord[])[],
+    ) => {
+      streams.set(
+        path,
+        batches.flatMap((batch) => [...batch]),
+      );
+      return Promise.resolve();
+    },
+  };
+  const attachmentStore = new InMemoryAttachmentStore();
+  const sourcePath = 'agents/coding/joined-source';
+  const convId = 'conv_joined';
+  const now = new Date().toISOString();
+  const baseEnvelope = {
+    v: 1 as const,
+    conversationId: convId,
+    harness: 'default',
+    session: 'default',
+    timestamp: now,
+  };
+  await streamStore.seedStream?.(sourcePath, { agentName: 'coding', instanceId: 'joined-source' }, [
+    [
+      {
+        ...baseEnvelope,
+        id: 'r0',
+        type: 'conversation_created',
+        kind: 'root',
+        affinityKey: 'aff_source',
+        createdAt: now,
+      },
+      {
+        ...baseEnvelope,
+        id: 'r1',
+        type: 'user_message',
+        submissionId: 'sub-1',
+        messageId: 'm1',
+        parentId: null,
+        content: [{ type: 'text', text: 'Turn 1' }],
+      },
+      {
+        ...baseEnvelope,
+        id: 'r2',
+        type: 'submission_settled',
+        submissionId: 'sub-1',
+        outcome: 'completed',
+      },
+      {
+        ...baseEnvelope,
+        id: 'r3',
+        type: 'user_message',
+        submissionId: 'sub-2',
+        messageId: 'm2',
+        parentId: 'm1',
+        content: [{ type: 'text', text: 'Turn 2 primary' }],
+      },
+      {
+        ...baseEnvelope,
+        id: 'r4',
+        type: 'user_message',
+        submissionId: 'sub-3',
+        messageId: 'm3',
+        parentId: 'm2',
+        content: [{ type: 'text', text: 'Turn 2 steered join' }],
+      },
+      {
+        ...baseEnvelope,
+        id: 'r5',
+        type: 'submission_settled',
+        submissionId: 'sub-2',
+        outcome: 'completed',
+      },
+      {
+        ...baseEnvelope,
+        id: 'r6',
+        type: 'submission_settled',
+        submissionId: 'sub-3',
+        outcome: 'completed',
+      },
+    ],
+  ]);
+
+  // beforeSubmissionId on joined sub-3 would leave sub-2 unsettled -> 409.
+  await expect(
+    branchConversationStream({
+      streamStore,
+      attachmentStore,
+      agentName: 'coding',
+      sourceId: 'joined-source',
+      branchId: 'branch-bad',
+      beforeSubmissionId: 'sub-3',
+    }),
+  ).rejects.toMatchObject({ status: 409, name: BranchError.name });
+
+  // upToSubmissionId on sub-2 carries the joined sub-3 settlement cleanly.
+  const upToResult = await branchConversationStream({
+    streamStore,
+    attachmentStore,
+    agentName: 'coding',
+    sourceId: 'joined-source',
+    branchId: 'branch-up-to',
+    upToSubmissionId: 'sub-2',
+  });
+  expect(upToResult).toEqual({ copied: true });
+  const copiedPage = await streamStore.read('agents/coding/branch-up-to', { limit: 100 });
+  const copiedRecords = copiedPage.batches.flatMap((batch) => batch.records);
+  const settledIds = copiedRecords
+    .filter((record) => record.type === 'submission_settled')
+    .map((record) => record.submissionId);
+  expect(settledIds).toEqual(['sub-1', 'sub-2', 'sub-3']);
+
+  // beforeSubmissionId on sub-2 cleanly keeps turn 1 only.
+  const beforeResult = await branchConversationStream({
+    streamStore,
+    attachmentStore,
+    agentName: 'coding',
+    sourceId: 'joined-source',
+    branchId: 'branch-before',
+    beforeSubmissionId: 'sub-2',
+  });
+  expect(beforeResult).toEqual({ copied: true });
+  const beforePage = await streamStore.read('agents/coding/branch-before', { limit: 100 });
+  const beforeUserIds = beforePage.batches
+    .flatMap((batch) => batch.records)
+    .filter((record) => record.type === 'user_message')
+    .map((record) => record.submissionId);
+  expect(beforeUserIds).toEqual(['sub-1']);
+
+  // Confirm lockedSource can still run normally after branch checks.
+  const checkTurn = await sdk(lockedSource.id).send({
+    message: { kind: 'user', body: 'Post-branch sanity check' },
+    idempotencyKey: crypto.randomUUID(),
+    signal: context.signal,
+  });
+  await sdk(lockedSource.id).wait(checkTurn, { signal: context.signal });
 });

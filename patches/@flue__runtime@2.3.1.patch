@@ -55,7 +55,7 @@ index c9814eee223d3e933e0f2affa778160245f86184..a8fe4adba101f56d4ab595b0187160ac
  /** One `useAgentFinish` declaration; identity is the declaration index. */
  interface AgentFinishDeclaration {
 diff --git a/dist/builtin-providers-2ursdEdK.mjs b/dist/builtin-providers-2ursdEdK.mjs
-index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b232b6bcea 100644
+index 77eef845c3e1d987aeebeca741643410e302136b..f2715bf2d5402c0e6a9e707491bc643f4c1a885a 100644
 --- a/dist/builtin-providers-2ursdEdK.mjs
 +++ b/dist/builtin-providers-2ursdEdK.mjs
 @@ -1,12 +1,12 @@
@@ -107,7 +107,7 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
  			let hasInactive = false;
  			for (const submissionId of affected) {
  				const active = activeSubmissions.get(submissionId);
-@@ -1349,6 +1357,72 @@ function createNodeAgentCoordinator(options) {
+@@ -1349,6 +1357,78 @@ function createNodeAgentCoordinator(options) {
  			});
  			return true;
  		},
@@ -142,19 +142,23 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
 +				if (!reduced || reduced.conversations.size === 0) return { compacted: false };
 +				const ctx = makeSubmissionContext(syntheticInput, writer)(syntheticInput.submissionId);
 +				const mergedSignal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
-+				ctx.emitEvent({
-+					type: "submission_running",
-+					submissionId: syntheticInput.submissionId,
-+					kind: "manual-compact",
-+					attemptCount: 1,
-+					maxAttempts: 1
-+				});
++				let started = false;
 +				try {
 +					const compacted = await compactAgentInstanceSession(ctx, agent, syntheticInput, {
 +						instructions: options.instructions,
-+						signal: mergedSignal
++						signal: mergedSignal,
++						onStart: () => {
++							started = true;
++							ctx.emitEvent({
++								type: "submission_running",
++								submissionId: syntheticInput.submissionId,
++								kind: "manual-compact",
++								attemptCount: 1,
++								maxAttempts: 1
++							});
++						}
 +					});
-+					ctx.emitEvent({
++					if (started) ctx.emitEvent({
 +						type: "submission_settled",
 +						submissionId: syntheticInput.submissionId,
 +						kind: "manual-compact",
@@ -162,14 +166,16 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
 +					});
 +					return { compacted };
 +				} catch (error) {
-+					const aborted = mergedSignal.aborted || error instanceof SubmissionAbortedError;
-+					ctx.emitEvent({
-+						type: "submission_settled",
-+						submissionId: syntheticInput.submissionId,
-+						kind: "manual-compact",
-+						outcome: aborted ? "aborted" : "failed",
-+						error: serializeSubmissionError(error)
-+					}, { errorInfo: classifyError(error) });
++					if (started) {
++						const aborted = mergedSignal.aborted || error instanceof SubmissionAbortedError;
++						ctx.emitEvent({
++							type: "submission_settled",
++							submissionId: syntheticInput.submissionId,
++							kind: "manual-compact",
++							outcome: aborted ? "aborted" : "failed",
++							error: serializeSubmissionError(error)
++						}, { errorInfo: classifyError(error) });
++					}
 +					throw error;
 +				}
 +			} finally {
@@ -180,7 +186,7 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
  		createAdmission(agentName, instanceId) {
  			return async (message, options = {}) => {
  				const { traceCarrier, initialData, uid, idempotencyKey } = options;
-@@ -1460,6 +1534,7 @@ function createNodeAgentCoordinator(options) {
+@@ -1460,6 +1540,7 @@ function createNodeAgentCoordinator(options) {
  			if (claimLoopDone) await claimLoopDone;
  			if (reconcilePassInFlight) await reconcilePassInFlight.catch(() => {});
  			for (const { abort } of activeSubmissions.values()) abort.abort(new DOMException("Coordinator shutting down.", "AbortError"));
@@ -188,7 +194,7 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
  			if (activeSubmissions.size > 0) {
  				const settlement = Promise.allSettled([...activeSubmissions.values()].map((s) => s.task));
  				const timeout = new Promise((resolve) => {
-@@ -1597,6 +1672,7 @@ async function assembleNodeAgentRuntime(options) {
+@@ -1597,6 +1678,7 @@ async function assembleNodeAgentRuntime(options) {
  		activityGate,
  		createAgentAdmission: (agentName, instanceId) => coordinator.createAdmission(agentName, instanceId),
  		abortAgentInstance: (agentName, instanceId) => coordinator.abortInstance(agentName, instanceId),
@@ -197,7 +203,7 @@ index 77eef845c3e1d987aeebeca741643410e302136b..b72aaeed8449e9d0d56721c9552a35b2
  		attachmentStore
  	};
 diff --git a/dist/conversation-stream-store-BJbg7IHa.mjs b/dist/conversation-stream-store-BJbg7IHa.mjs
-index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6ffa538744 100644
+index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..10802b1670aeb1988d83505ddc46d0071b3dc51d 100644
 --- a/dist/conversation-stream-store-BJbg7IHa.mjs
 +++ b/dist/conversation-stream-store-BJbg7IHa.mjs
 @@ -1,7 +1,7 @@
@@ -344,7 +350,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
 +	async compact(options) {
 +		let compacted = false;
 +		await this.runOperation("compact", options?.signal, async () => {
-+			compacted = await this.runCompaction("manual", options?.maxRetainedTokens, void 0, options?.instructions);
++			compacted = await this.runCompaction("manual", options?.maxRetainedTokens, void 0, options?.instructions, options?.onStart);
  		});
 +		return compacted;
  	}
@@ -431,7 +437,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  	* triggered compaction.
  	*/
 -	async runCompaction(reason) {
-+	async runCompaction(reason, maxRetainedTokens, beforeEntryId, customInstructions) {
++	async runCompaction(reason, maxRetainedTokens, beforeEntryId, customInstructions, onStart) {
  		this.compactionAbortController = new AbortController();
  		const messagesBefore = this.agentLoop.state.messages.length;
  		const compactionStartMs = Date.now();
@@ -461,7 +467,14 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  			if (!preparation) {
  				this.internalLog("info", "[flue:compaction] Nothing to compact (no valid cut point found)");
  				return false;
-@@ -4230,7 +4290,14 @@ var Session = class {
+@@ -4224,13 +4284,21 @@ var Session = class {
+ 			}
+ 			this.internalLog("info", `[flue:compaction] Summarizing ${preparation.messagesToSummarize.length} messages` + (preparation.isSplitTurn ? ` (split turn: ${preparation.turnPrefixMessages.length} prefix messages)` : "") + `, keeping messages from index ${preparation.firstKeptIndex}`);
+ 			const estimatedTokens = preparation.tokensBefore;
++			onStart?.();
+ 			this.emit({
+ 				type: "compaction_start",
+ 				reason,
  				estimatedTokens
  			});
  			terminalPending = true;
@@ -477,7 +490,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  				start: (purpose, model, context, options) => {
  					const handle = { turnId: generateTurnId() };
  					this.emitTurnRequest(handle.turnId, purpose, model, context, options);
-@@ -4249,7 +4316,7 @@ var Session = class {
+@@ -4249,7 +4317,7 @@ var Session = class {
  					this.emitTurn(handle.turnId, purpose, response, request.info, error);
  					this.modelRequests.delete(handle.turnId);
  				}
@@ -486,7 +499,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  			if (this.compactionAbortController.signal.aborted) {
  				const abortError = abortErrorFor(this.compactionAbortController.signal);
  				this.emit({
-@@ -4409,6 +4476,7 @@ var Session = class {
+@@ -4409,6 +4477,7 @@ var Session = class {
  		}) };
  		return this.runPersistedContextInput({
  			inputEntryId: submissionEntryId(input.kind, input.submissionId),
@@ -494,7 +507,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  			createCanonicalInput: (parentId) => this.buildSubmissionInputRecord(input, parentId),
  			errorLabel: `${input.kind}(${input.submissionId})`,
  			onInputApplied: options?.onInputApplied,
-@@ -4464,7 +4532,10 @@ var Session = class {
+@@ -4464,7 +4533,10 @@ var Session = class {
  			signalType: message.type,
  			...message.tagName ? { tagName: message.tagName } : {},
  			content: message.body,
@@ -506,7 +519,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  		};
  	}
  	/**
-@@ -4601,6 +4672,17 @@ var Session = class {
+@@ -4601,6 +4673,17 @@ var Session = class {
  				await this.rebuildCanonicalContext();
  				await options.onInputApplied?.(durability);
  				await this.beginResponseOutput();
@@ -524,7 +537,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  				await this.repairResumableTail(options.inputEntryId, options.signal);
  				await this.narrateResourceDelta();
  				await this.narrateMcpUnavailable();
-@@ -5118,6 +5200,7 @@ async function settleUnclaimableSubmission(submissions, submission, outcome, err
+@@ -5118,6 +5201,7 @@ async function settleUnclaimableSubmission(submissions, submission, outcome, err
  	emitCoordinatorEvent({
  		type: "submission_settled",
  		submissionId: submission.submissionId,
@@ -532,7 +545,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  		outcome,
  		error: serializeSubmissionError(error)
  	}, errorInfo);
-@@ -5310,6 +5393,7 @@ async function settleSubmissionWithRecord(submissions, kind, attempt, ctx, outco
+@@ -5310,6 +5394,7 @@ async function settleSubmissionWithRecord(submissions, kind, attempt, ctx, outco
  	const event = ctx.createEvent({
  		type: "submission_settled",
  		submissionId: attempt.submissionId,
@@ -540,7 +553,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  		outcome,
  		...outcome === "completed" ? {} : { error: serializeSubmissionError(error) }
  	});
-@@ -5419,6 +5503,7 @@ async function finalizePendingSettlement(submissions, writer, pending, emitCoord
+@@ -5419,6 +5504,7 @@ async function finalizePendingSettlement(submissions, writer, pending, emitCoord
  	emitCoordinatorEvent?.({
  		type: "submission_settled",
  		submissionId: pending.submissionId,
@@ -548,7 +561,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  		outcome: pending.record.outcome,
  		...pending.record.outcome === "completed" || pending.record.error === void 0 ? {} : { error: pending.record.error }
  	});
-@@ -5458,6 +5543,18 @@ async function openAgentSubmissionSession(ctx, agent, input) {
+@@ -5458,6 +5544,18 @@ async function openAgentSubmissionSession(ctx, agent, input) {
  	const session = await (await ctx.initializeRootHarness(agent, input.message, input.initialData)).session(SUBMISSION_SESSION_NAME);
  	return getInternalSession(session) ?? session;
  }
@@ -567,7 +580,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  //#endregion
  //#region src/runtime/conversation-stream-store.ts
  const CREATE_STREAMS_TABLE = `
-@@ -5768,6 +5865,29 @@ var SqliteConversationStreamStore = class {
+@@ -5768,6 +5866,29 @@ var SqliteConversationStreamStore = class {
  			this.sql.exec("INSERT INTO flue_conversation_streams (path, identity_json, incarnation) VALUES (?, ?, ?)", path, data, generateIncarnationId());
  		});
  	}
@@ -597,14 +610,14 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..09f1fdb9f06afb27e1983d6481384f6f
  	async acquireProducer(path, producerId) {
  		return this.runTransaction(() => {
  			const row = this.sql.exec(`UPDATE flue_conversation_streams
-@@ -5977,4 +6097,4 @@ var SqliteConversationStreamStore = class {
+@@ -5977,4 +6098,4 @@ var SqliteConversationStreamStore = class {
  	}
  };
  //#endregion
 -export { clampLimit as A, renderAgentFunctionWithStructure as C, SUBMISSION_HARNESS_NAME as D, skillCatalogEntries as E, prepareSubmissionAttachments as F, sameSubmissionChunks as I, DURABILITY_DEFAULT_MAX_ATTEMPTS as L, parseAcceptedAt as M, hydratePersistedSubmissionAttachments as N, SUBMISSION_SESSION_NAME as O, matchesPersistedSubmissionAttachments as P, DURABILITY_DEFAULT_TIMEOUT_MS as R, assertRenderStructureInvariance as S, discoverSessionContext as T, submissionSyntheticRequest as _, admitInstanceContact as a, createPublicSession as b, createDispatchAgentSubmissionInput as c, isInstanceContactRejection as d, materializeSubmissionAttachments as f, settleUnclaimableSubmission as g, serializeSubmissionError as h, ensureSqlConversationStreamTables as i, isSubmissionPayload as j, admitSubmissionWithBackend as k, ensureInstanceIdentity as l, reconcileInterruptedSubmission as m, SqliteConversationStreamStore as n, adoptKeyedSubmissionReplay as o, processSubmission as p, StreamListenerRegistry as r, createDirectAgentSubmissionInput as s, InMemoryConversationStreamStore as t, finalizePendingSettlement as u, unreadySubmissionDeadline as v, EMPTY_HARNESS_TOOL_LINEAGE as w, digestInstructions as x, Session as y, LEASE_DURATION_MS as z };
 +export { clampLimit as A, compactAgentInstanceSession, renderAgentFunctionWithStructure as C, SUBMISSION_HARNESS_NAME as D, skillCatalogEntries as E, prepareSubmissionAttachments as F, sameSubmissionChunks as I, DURABILITY_DEFAULT_MAX_ATTEMPTS as L, parseAcceptedAt as M, hydratePersistedSubmissionAttachments as N, SUBMISSION_SESSION_NAME as O, matchesPersistedSubmissionAttachments as P, DURABILITY_DEFAULT_TIMEOUT_MS as R, assertRenderStructureInvariance as S, discoverSessionContext as T, submissionSyntheticRequest as _, admitInstanceContact as a, createPublicSession as b, createDispatchAgentSubmissionInput as c, isInstanceContactRejection as d, materializeSubmissionAttachments as f, settleUnclaimableSubmission as g, serializeSubmissionError as h, ensureSqlConversationStreamTables as i, isSubmissionPayload as j, admitSubmissionWithBackend as k, ensureInstanceIdentity as l, reconcileInterruptedSubmission as m, SqliteConversationStreamStore as n, adoptKeyedSubmissionReplay as o, processSubmission as p, StreamListenerRegistry as r, createDirectAgentSubmissionInput as s, InMemoryConversationStreamStore as t, finalizePendingSettlement as u, unreadySubmissionDeadline as v, EMPTY_HARNESS_TOOL_LINEAGE as w, digestInstructions as x, Session as y, LEASE_DURATION_MS as z };
 diff --git a/dist/dispatch-DTmMreLV.mjs b/dist/dispatch-DTmMreLV.mjs
-index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d161fc5d618 100644
+index 4af08391f41d94893ede44aede6614283528b44a..5144795fd9c21b5bd2e640358a58a63dd4048fda 100644
 --- a/dist/dispatch-DTmMreLV.mjs
 +++ b/dist/dispatch-DTmMreLV.mjs
 @@ -354,9 +354,10 @@ function isPlainObject(value) {
@@ -786,7 +799,7 @@ index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d16
  		fileOps,
  		settings
  	};
-@@ -2035,25 +2092,27 @@ async function runSummarizationCall(purpose, promptText, maxTokens, model, signa
+@@ -2035,25 +2092,29 @@ async function runSummarizationCall(purpose, promptText, maxTokens, model, signa
  		throw error;
  	}
  	if (response.stopReason === "error") throw new Error(`${errorPrefix}: ${response.errorMessage || "Unknown error"}`);
@@ -809,9 +822,13 @@ index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d16
 +	if (customInstructions && customInstructions.trim()) promptText += `\n\n<additional-instructions>\n${customInstructions.trim()}\n</additional-instructions>`;
  	return runSummarizationCall("compaction", promptText, maxTokens, model, signal, observer, "Summarization failed");
  }
- async function generateTurnPrefixSummary(messages, model, reserveTokens, signal, observer) {
+-async function generateTurnPrefixSummary(messages, model, reserveTokens, signal, observer) {
++async function generateTurnPrefixSummary(messages, model, reserveTokens, signal, observer, customInstructions) {
  	const maxTokens = Math.min(Math.floor(.5 * reserveTokens), 16e3);
- 	return runSummarizationCall("compaction_prefix", `<conversation>\n${serializeConversation(messages)}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`, maxTokens, model, signal, observer, "Turn prefix summarization failed");
+-	return runSummarizationCall("compaction_prefix", `<conversation>\n${serializeConversation(messages)}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`, maxTokens, model, signal, observer, "Turn prefix summarization failed");
++	let promptText = `<conversation>\n${serializeConversation(messages)}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
++	if (customInstructions && customInstructions.trim()) promptText += `\n\n<additional-instructions>\n${customInstructions.trim()}\n</additional-instructions>`;
++	return runSummarizationCall("compaction_prefix", promptText, maxTokens, model, signal, observer, "Turn prefix summarization failed");
  }
 -async function compact(preparation, model, signal, observer) {
 -	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, tokensBefore, previousSummary, fileOps, settings } = preparation;
@@ -821,7 +838,7 @@ index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d16
  	let summary;
  	let aggregateUsage;
  	const addCallUsage = (usage) => {
-@@ -2062,15 +2121,23 @@ async function compact(preparation, model, signal, observer) {
+@@ -2062,15 +2123,23 @@ async function compact(preparation, model, signal, observer) {
  		aggregateUsage = aggregateUsage ? addUsage(aggregateUsage, normalized) : normalized;
  	};
  	if (isSplitTurn && turnPrefixMessages.length > 0) {
@@ -842,7 +859,7 @@ index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d16
 +			if (fileLists && history.endsWith(fileLists)) history = history.slice(0, -fileLists.length);
 +		}
 +		signal?.throwIfAborted();
-+		const turnPrefixResult = await generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, signal, observer);
++		const turnPrefixResult = await generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, signal, observer, customInstructions);
  		addCallUsage(turnPrefixResult.usage);
 -		summary = `${historyResult.text}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
 +		summary = `${history}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
@@ -852,7 +869,7 @@ index 4af08391f41d94893ede44aede6614283528b44a..9de9ee4cce234a4157019f53497b7d16
  		addCallUsage(historyResult.usage);
  		summary = historyResult.text;
  	}
-@@ -4243,4 +4310,4 @@ function validateDispatchRequest(request, agent) {
+@@ -4243,4 +4312,4 @@ function validateDispatchRequest(request, agent) {
  	return parseDeliveredMessage(request.message);
  }
  //#endregion

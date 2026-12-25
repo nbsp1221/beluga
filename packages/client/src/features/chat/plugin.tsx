@@ -87,28 +87,45 @@ function ChatPane({
                   title: 'Branched conversation',
                   description: 'Workspace files on disk are unchanged.',
                 });
-                let accepted = false;
-                void client
-                  .send(branched.id, {
-                    mode: 'Standard mode',
-                    attachments: [],
-                    text: editedText,
-                    onAccepted: () => {
-                      accepted = true;
-                    },
-                  })
-                  .catch((caught: unknown) => {
-                    if (!accepted) {
-                      client.setDraft(branched.id, editedText);
-                    }
-                    toast.add({
-                      type: 'error',
-                      title:
-                        caught instanceof Error && caught.message
-                          ? caught.message
-                          : 'Could not send the edited message.',
+
+                const sendEdited = (branchId: string, text: string) => {
+                  let accepted = false;
+                  void client
+                    .send(branchId, {
+                      mode: 'Standard mode',
+                      attachments: [],
+                      text,
+                      onAccepted: () => {
+                        accepted = true;
+                      },
+                    })
+                    .catch((caught: unknown) => {
+                      const latest = client
+                        .getSnapshot()
+                        .sessions.find((item) => item.id === branchId);
+                      const restoreDraft = !accepted && Boolean(latest) && !latest?.draft.trim();
+                      if (restoreDraft) {
+                        client.setDraft(branchId, text);
+                      }
+                      toast.add({
+                        type: 'error',
+                        title:
+                          caught instanceof Error && caught.message
+                            ? caught.message
+                            : 'Could not send the edited message.',
+                        ...(!accepted && !restoreDraft && Boolean(latest)
+                          ? {
+                              actionProps: {
+                                children: 'Retry',
+                                onClick: () => sendEdited(branchId, text),
+                              },
+                            }
+                          : {}),
+                      });
                     });
-                  });
+                };
+
+                sendEdited(branched.id, editedText);
               },
             }
           : {}),
