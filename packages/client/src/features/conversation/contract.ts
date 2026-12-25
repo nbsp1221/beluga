@@ -143,6 +143,7 @@ export interface SendOptions {
   attachments: readonly string[];
   text?: string;
   onAccepted?: () => void;
+  onSuperseded?: () => void;
 }
 
 // Client projection contract. A future transport can publish Host snapshots here.

@@ -34,6 +34,7 @@ import {
 import { createDraftLockState, createSubmissionClient } from './connected-submission.js';
 import { createDraftPersistence } from './draft-store.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
+import { createWorkspaceDraftStore } from './workspace-drafts.js';
 
 export { loadConversationCatalog };
 
@@ -91,7 +92,7 @@ export function createConnectedConversation({
     );
   };
 
-  const draftOwnership = createWorkspaceDraftOwnership(drafts);
+  const workspaceDrafts = createWorkspaceDraftStore(drafts, signal);
 
   function createDraftSession(
     workspaceId: string | null,
@@ -99,10 +100,12 @@ export function createConnectedConversation({
     skipHydrate: boolean,
   ): Session {
     const id = uuid();
-    const draft = skipHydrate ? '' : reader.readWorkspaceDraft(workspaceId);
-    if (draft) {
-      draftOwnership.claim(workspaceId, id);
-    }
+    const { draft, draftAttachments } = workspaceDrafts.hydrateNewDraft(
+      id,
+      workspaceId,
+      reader,
+      skipHydrate,
+    );
     return {
       id,
       workspaceId,
@@ -110,7 +113,7 @@ export function createConnectedConversation({
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
       isDraft: true,
       draft,
-      draftAttachments: [],
+      draftAttachments,
       messages: [],
     };
   }
@@ -161,7 +164,7 @@ export function createConnectedConversation({
   const clearRemovedSession = (id: string) => {
     usageEtags.delete(id);
     drafts.clearSessionDraft(id);
-    draftOwnership.releaseOwner(id);
+    workspaceDrafts.releaseSession(id);
     clearSettingsSession?.(id);
     clearSubmissionSession?.(id);
     clearControlSession?.(id);
@@ -191,7 +194,7 @@ export function createConnectedConversation({
     getBoundAccessMode: draftLock.getBoundAccessMode,
     invalidateModelUsage,
     createDraftReader: () => drafts.createReader(),
-    onDraftCommitted: draftOwnership.commit,
+    onDraftCommitted: workspaceDrafts.commit,
     onSessionRemoved: clearRemovedSession,
     getSnapshot,
     publish,
@@ -219,7 +222,7 @@ export function createConnectedConversation({
     agentPresets,
     modelProviders,
     onSessionCreated: () => catalogSync.markMutated(),
-    onDraftCommitted: draftOwnership.commit,
+    onDraftCommitted: workspaceDrafts.commit,
     onDraftCleared: (id) => drafts.clearSessionDraft(id),
     onDraftRestored: (id, text) => drafts.setSessionDraft(id, text),
     refreshCatalog: () => catalogSync.refreshCatalog(),
@@ -255,6 +258,7 @@ export function createConnectedConversation({
     getSnapshot,
     update,
     (sessionId, attachmentId) => submission.retireAttachment(sessionId, attachmentId),
+    (session) => workspaceDrafts.touchAttachments(session),
   );
 
   const lifecycleActions = createSessionLifecycleActions({
@@ -299,15 +303,22 @@ export function createConnectedConversation({
         return;
       }
       rememberWorkspace(workspaceId);
-      const nextDraft =
+      const next =
         current.workspaceId === workspaceId
-          ? current.draft
-          : draftOwnership.switchWorkspace(id, current.workspaceId, workspaceId, current.draft);
+          ? { draft: current.draft, draftAttachments: current.draftAttachments ?? [] }
+          : workspaceDrafts.switchWorkspace(
+              id,
+              current.workspaceId,
+              workspaceId,
+              current.draft,
+              current.draftAttachments ?? [],
+            );
       update(id, (session) => ({
         ...session,
         workspaceId,
         agentPresetId,
-        draft: nextDraft,
+        draft: next.draft,
+        draftAttachments: next.draftAttachments,
         accessMode:
           session.workspaceId === workspaceId && session.agentPresetId === agentPresetId
             ? session.accessMode
@@ -326,7 +337,7 @@ export function createConnectedConversation({
       const target = getSnapshot().sessions.find((session) => session.id === id);
       update(id, (session) => ({ ...session, draft }));
       if (target) {
-        draftOwnership.writeDraft(target, draft);
+        workspaceDrafts.writeDraft(target, draft);
       }
     },
     ...draftAttachmentActions,
@@ -361,75 +372,6 @@ export function createConnectedConversation({
     },
     send: submission.send,
     stop: submission.stop,
-  };
-}
-
-function createWorkspaceDraftOwnership(drafts: ReturnType<typeof createDraftPersistence>) {
-  const owners = new Map<string, string>();
-
-  const keyFor = (workspaceId: string | null) => workspaceId ?? '__none__';
-
-  return {
-    claim(workspaceId: string | null, sessionId: string) {
-      owners.set(keyFor(workspaceId), sessionId);
-    },
-    releaseOwner(sessionId: string) {
-      for (const [key, ownerId] of owners) {
-        if (ownerId === sessionId) {
-          owners.delete(key);
-        }
-      }
-    },
-    commit: (id: string, workspaceId: string | null, draftText: string) => {
-      if (draftText) {
-        drafts.setSessionDraft(id, draftText);
-      }
-      const key = keyFor(workspaceId);
-      if (owners.get(key) === id) {
-        drafts.clearWorkspaceDraft(workspaceId);
-        owners.delete(key);
-      }
-    },
-    switchWorkspace(
-      id: string,
-      fromWorkspaceId: string | null,
-      toWorkspaceId: string | null,
-      currentDraft: string,
-    ): string {
-      const previousKey = keyFor(fromWorkspaceId);
-      if (fromWorkspaceId === null && toWorkspaceId !== null && currentDraft) {
-        if (owners.get(previousKey) === id) {
-          drafts.clearWorkspaceDraft(null);
-          owners.delete(previousKey);
-        }
-        if (!drafts.readWorkspaceDraft(toWorkspaceId)) {
-          owners.set(keyFor(toWorkspaceId), id);
-          drafts.setWorkspaceDraft(toWorkspaceId, currentDraft);
-        }
-        return currentDraft;
-      }
-      if (owners.get(previousKey) === id) {
-        owners.delete(previousKey);
-      }
-      const nextDraft = drafts.readWorkspaceDraft(toWorkspaceId);
-      if (nextDraft) {
-        owners.set(keyFor(toWorkspaceId), id);
-      }
-      return nextDraft;
-    },
-    writeDraft(target: Session, draft: string) {
-      if (target.isDraft) {
-        const key = keyFor(target.workspaceId);
-        if (draft) {
-          owners.set(key, target.id);
-        } else if (owners.get(key) === target.id) {
-          owners.delete(key);
-        }
-        drafts.setWorkspaceDraft(target.workspaceId, draft);
-      } else {
-        drafts.setSessionDraft(target.id, draft);
-      }
-    },
   };
 }
 

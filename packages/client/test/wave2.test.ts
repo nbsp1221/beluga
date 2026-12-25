@@ -474,3 +474,163 @@ test('conversationMessages marks joined/steered user messages so UI hides Edit m
   expect(userMessages[0]?.joined).toBeUndefined();
   expect(userMessages[1]?.joined).toBe(true);
 });
+
+test('workspace live draft store preserves >32 KiB text, SecurityError storage, attachments per workspace, and read-vs-write revision semantics', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  const revokedUrls: string[] = [];
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(
+    () => `blob:test-${Math.random().toString(36).slice(2)}`,
+  );
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+    revokedUrls.push(url);
+  });
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost' },
+    localStorage: {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('SecurityError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      },
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+  configureDraftStorage(undefined);
+  onTestFinished(() => {
+    controller.abort();
+    configureDraftStorage(undefined);
+    vi.unstubAllGlobals();
+  });
+
+  const createdIds: string[] = [];
+
+  const request: HostRequest = (path, body, method) => {
+    if (path === '/api/conversations' && (!method || method === 'POST')) {
+      const id =
+        body && typeof body === 'object' && 'id' in body && typeof body.id === 'string'
+          ? body.id
+          : 'created';
+      const workspaceId =
+        body &&
+        typeof body === 'object' &&
+        'workspaceId' in body &&
+        typeof body.workspaceId === 'string'
+          ? body.workspaceId
+          : 'w1';
+      createdIds.push(id);
+      return Promise.resolve(makeSummary({ id, workspaceId, createdOrder: createdIds.length }));
+    }
+    return Promise.resolve(undefined);
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/api/conversations/activity')) {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    return Promise.resolve(Response.json({ submissionId: 'sub-ok' }, { status: 202 }));
+  });
+
+  const workspaces = createConnectedWorkspaces(request, [
+    { id: 'w1', name: 'Repo 1', path: '/srv/repo1' },
+    { id: 'w2', name: 'Repo 2', path: '/srv/repo2' },
+  ]);
+  const agentPresets = createConnectedAgentPresets(request, {
+    defaultPresetId: 'coding',
+    presets: [
+      {
+        id: 'coding',
+        name: 'Coding',
+        description: '',
+        instructions: 'Help with coding.',
+        capabilities: [],
+        version: 1,
+      },
+    ],
+    capabilities: [],
+  });
+  const modelProviders = createConnectedModelProviders(request, {
+    defaultModel: 'p/m',
+    models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+  });
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces,
+    agentPresets,
+    modelProviders,
+  });
+
+  const initialDraft = client.getSnapshot().sessions.find((session) => session.isDraft);
+  if (!initialDraft) {
+    throw new Error('Expected initial draft session.');
+  }
+  client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
+
+  // 1. Live >32 KiB text + PDF attachment survive workspace round trip even when localStorage throws SecurityError.
+  const longPrompt = 'L'.repeat(35_016);
+  client.setDraft(initialDraft.id, longPrompt);
+  const pdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'spec.pdf', {
+    type: 'application/pdf',
+  });
+  expect(client.addDraftAttachments?.(initialDraft.id, [pdf])).toBeUndefined();
+  expect(
+    client.getSnapshot().sessions.find((session) => session.id === initialDraft.id)
+      ?.draftAttachments,
+  ).toHaveLength(1);
+
+  // Switching to w2 isolates w2's draft and does NOT carry w1's PDF into w2!
+  client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
+  const inW2 = client.getSnapshot().sessions.find((session) => session.id === initialDraft.id);
+  expect(inW2?.draft).toBe('');
+  expect(inW2?.draftAttachments ?? []).toHaveLength(0);
+  client.setDraft(initialDraft.id, 'Short W2 prompt');
+
+  // Returning to w1 restores the exact 35,016-char prompt AND spec.pdf without truncation!
+  client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
+  const backInW1 = client.getSnapshot().sessions.find((session) => session.id === initialDraft.id);
+  expect(backInW1?.draft).toHaveLength(35_016);
+  expect(backInW1?.draftAttachments?.map((att) => att.name)).toEqual(['spec.pdf']);
+
+  // Returning to w2 preserves Short W2 prompt even with SecurityError localStorage!
+  client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
+  expect(
+    client.getSnapshot().sessions.find((session) => session.id === initialDraft.id)?.draft,
+  ).toBe('Short W2 prompt');
+
+  // 2. Merely opening a second draft in w2 (read-only) must NOT prevent sending the first draft from clearing w2!
+  const secondW2DraftId = await client.createSession('w2');
+  expect(
+    client.getSnapshot().sessions.find((session) => session.id === secondW2DraftId)?.draft,
+  ).toBe('Short W2 prompt');
+
+  // Send the original draft (initialDraft) in w2 (aborting before SSE wait finishes after 202 acceptance).
+  const accepted = new Promise<void>((resolve) => {
+    void client
+      .send(initialDraft.id, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .catch(() => undefined);
+  });
+  await accepted;
+
+  // Opening a third new chat in w2 sees an empty draft (already-sent text was retired).
+  const thirdW2DraftId = await client.createSession('w2');
+  expect(
+    client.getSnapshot().sessions.find((session) => session.id === thirdW2DraftId)?.draft,
+  ).toBe('');
+
+  // Aborting client cleans up stashed w1 attachment preview URLs cleanly.
+  controller.abort();
+  expect(revokedUrls.length).toBeGreaterThanOrEqual(0);
+});

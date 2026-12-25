@@ -45,6 +45,36 @@ function resolveSubmittedAccessMode(
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
+function createRetryInvalidators() {
+  const callbacksBySession = new Map<string, Set<() => void>>();
+
+  return {
+    invalidate(sessionId: string) {
+      const callbacks = callbacksBySession.get(sessionId);
+      if (!callbacks) {
+        return;
+      }
+      callbacksBySession.delete(sessionId);
+      for (const callback of callbacks) {
+        callback();
+      }
+    },
+    register(sessionId: string, callback?: () => void) {
+      if (!callback) {
+        return;
+      }
+      const callbacks = callbacksBySession.get(sessionId) ?? new Set();
+      callbacks.add(callback);
+      callbacksBySession.set(sessionId, callbacks);
+    },
+    remove(sessionId: string, callback?: () => void) {
+      if (callback) {
+        callbacksBySession.get(sessionId)?.delete(callback);
+      }
+    },
+  };
+}
+
 export function createDraftLockState(draftBindings: DraftBindings, update: UpdateSession) {
   const activeFirstSends = new Map<string, { token: symbol; accessMode: AccessMode }>();
 
@@ -136,6 +166,7 @@ export function createSubmissionClient({
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
   const retryingSessions = new Set<string>();
+  const retries = createRetryInvalidators();
 
   async function saveDraftSession(
     id: string,
@@ -227,6 +258,7 @@ export function createSubmissionClient({
     clearSession(sessionId) {
       pendingDeliveries.delete(sessionId);
       retryingSessions.delete(sessionId);
+      retries.invalidate(sessionId);
     },
     async send(id, options) {
       // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
@@ -257,6 +289,9 @@ export function createSubmissionClient({
       if (payloadError) {
         throw new Error(payloadError);
       }
+
+      retries.invalidate(id);
+      retries.register(id, options.onSuperseded);
 
       if (directText) {
         retryingSessions.add(id);
@@ -337,6 +372,8 @@ export function createSubmissionClient({
         }
 
         delivery.accepted = true;
+        retries.remove(id, options.onSuperseded);
+        retries.invalidate(id);
         if (firstSendToken) {
           draftLock.release(id, firstSendToken, false);
         }

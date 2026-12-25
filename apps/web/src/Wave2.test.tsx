@@ -512,6 +512,324 @@ test('joined user messages hide Edit message and failed edit-and-branch preserve
   const retryButton = await screen.findByRole('button', { name: 'Retry' });
   expect(composer).toHaveValue('New unsent note');
 
+  // Clicking Retry closes the single-use toast immediately and submits once (never a third time).
   await user.click(retryButton);
   await waitFor(() => expect(branchSendAttempts).toBe(2));
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument(),
+  );
+  expect(branchSendAttempts).toBe(2);
+});
+
+test('edit-and-branch Retry invalidates on follow-up send and reuses idempotency key on 504 retry', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const summary: SessionSummary = {
+    id: 'sess-504',
+    workspaceId: 'ws-1',
+    title: '504 session',
+    agentPresetId: 'coding',
+    agentPresetName: 'Coding',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'p/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: null,
+  };
+  const branchedA: SessionSummary = {
+    ...summary,
+    id: 'sess-branch-a',
+    title: '504 session (branch)',
+    createdOrder: 2,
+  };
+  const branchedB: SessionSummary = {
+    ...summary,
+    id: 'sess-branch-b',
+    title: '504 session (branch)',
+    createdOrder: 3,
+  };
+
+  let branchCount = 0;
+  const branchAKeys: string[] = [];
+  let resolveBranchAFirst: ((response: Response) => void) | undefined;
+  let resolveBranchBFirst: ((response: Response) => void) | undefined;
+  let branchBAttempts = 0;
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.origin);
+    if (url.pathname === '/api/conversations' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/srv/repo' }],
+          sessions: [summary],
+          models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+          defaultModel: 'p/m',
+          defaultAccessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'coding',
+          presets: [
+            {
+              id: 'coding',
+              name: 'Coding',
+              description: '',
+              instructions: 'Help with coding.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+          capabilities: [],
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    if (url.pathname === '/api/conversations/sess-504/branch' && init?.method === 'POST') {
+      branchCount += 1;
+      return Promise.resolve(
+        Response.json(branchCount === 1 ? branchedA : branchedB, { status: 201 }),
+      );
+    }
+    if (
+      url.pathname === '/api/conversations/sess-504' &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return Promise.resolve(
+        Response.json({
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Original prompt' }],
+            },
+            {
+              id: 'a1',
+              role: 'assistant',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Original reply' }],
+            },
+          ],
+          settlements: [{ submissionId: 'sub-1', outcome: 'completed' }],
+        }),
+      );
+    }
+    if (
+      (url.pathname === '/api/conversations/sess-branch-a' ||
+        url.pathname === '/api/conversations/sess-branch-b') &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return Promise.resolve(Response.json({ messages: [], settlements: [] }));
+    }
+    if (url.pathname === '/api/conversations/sess-branch-a' && init?.method === 'POST') {
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      const key =
+        parsed &&
+        typeof parsed === 'object' &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.idempotencyKey === 'string'
+          ? parsed.idempotencyKey
+          : '';
+      branchAKeys.push(key);
+      if (branchAKeys.length === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveBranchAFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-a-ok' }, { status: 202 }));
+    }
+    if (url.pathname === '/api/conversations/sess-branch-b' && init?.method === 'POST') {
+      branchBAttempts += 1;
+      if (branchBAttempts === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveBranchBFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-b-followup' }, { status: 202 }));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(async () => {
+    await product.dispose();
+  });
+  renderApp(product, ['/chat/sess-504']);
+
+  // Case A: 504 uncertain response + Retry (without intervening send) reuses exact idempotencyKey.
+  await screen.findByText('Original prompt', undefined, { timeout: 5000 });
+  await user.click(screen.getByRole('button', { name: 'Edit message' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
+    target: { value: 'Edited A' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
+
+  await waitFor(() => expect(screen.queryByText('Original prompt')).not.toBeInTheDocument());
+  await waitFor(() => expect(branchAKeys).toHaveLength(1));
+  const composerA = await screen.findByRole('textbox', { name: 'Message' });
+  fireEvent.change(composerA, { target: { value: 'Draft note A' } });
+
+  resolveBranchAFirst?.(Response.json({ error: 'Gateway timeout' }, { status: 504 }));
+  const retryA = await screen.findByRole('button', { name: 'Retry' });
+  await user.click(retryA);
+  await waitFor(() => expect(branchAKeys).toHaveLength(2));
+  expect(branchAKeys[1]).toBe(branchAKeys[0]);
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument(),
+  );
+
+  // Case B: 504 uncertain response + separate follow-up send immediately invalidates & dismisses stale Retry toast.
+  await user.click(screen.getByRole('link', { name: '504 session' }));
+  await screen.findByText('Original prompt', undefined, { timeout: 5000 });
+  await user.click(screen.getByRole('button', { name: 'Edit message' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
+    target: { value: 'Edited B' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
+
+  await waitFor(() => expect(screen.queryByText('Original prompt')).not.toBeInTheDocument());
+  await waitFor(() => expect(branchBAttempts).toBe(1));
+  const composerB = await screen.findByRole('textbox', { name: 'Message' });
+  fireEvent.change(composerB, { target: { value: 'Separate follow-up' } });
+
+  resolveBranchBFirst?.(Response.json({ error: 'Gateway timeout B' }, { status: 504 }));
+  expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+  // Sending a separate follow-up supersedes and closes the stale Retry toast automatically.
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(branchBAttempts).toBe(2));
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument(),
+  );
+});
+
+test('hydrateDesktopDrafts never replays a superseded in-flight normal PATCH after a newer keepalive flush', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  let resolveOldNormal: ((value: Response) => void) | undefined;
+  const keepaliveTexts: string[] = [];
+  let normalPatchCalls = 0;
+
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    expect(url).toBe(DESKTOP_DRAFTS_PATH);
+    const method = init?.method ?? 'GET';
+    if (method === 'GET') {
+      return Promise.resolve(Response.json({}));
+    }
+    const parsed = desktopDraftPatchSchema.parse(
+      JSON.parse(typeof init?.body === 'string' ? init.body : '{}'),
+    );
+    if (init?.keepalive) {
+      for (const entry of parsed.entries) {
+        keepaliveTexts.push(entry.text ?? '');
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    }
+    normalPatchCalls += 1;
+    return new Promise<Response>((resolve) => {
+      resolveOldNormal = resolve;
+    });
+  });
+
+  const summary: SessionSummary = {
+    id: 's-order',
+    workspaceId: 'ws-1',
+    title: 'Order test',
+    agentPresetId: 'coding',
+    agentPresetName: 'Coding',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'p/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: null,
+  };
+
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.origin);
+    if (url.pathname === '/api/conversations') {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/srv/repo' }],
+          sessions: [summary],
+          models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+          defaultModel: 'p/m',
+          defaultAccessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'coding',
+          presets: [
+            {
+              id: 'coding',
+              name: 'Coding',
+              description: '',
+              instructions: 'Help with coding.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+          capabilities: [],
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const disposeDesktop = await hydrateDesktopDrafts();
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(async () => {
+    await product.dispose();
+    disposeDesktop();
+    vi.useRealTimers();
+  });
+
+  const conversation = product.get('conversation');
+
+  // 1. Start older normal PATCH (rev 1) that remains unresolved in-flight.
+  conversation.setDraft('s-order', 'older text');
+  vi.advanceTimersByTime(300);
+  expect(normalPatchCalls).toBe(1);
+
+  // 2. Edit the same draft to newer text (rev 2), then dispose remote runtime -> emits keepalive('newer text').
+  conversation.setDraft('s-order', 'newer text');
+  await product.dispose();
+  // Let the keepalive promise settle (200 OK).
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(keepaliveTexts).toEqual(['newer text']);
+
+  // 3. Dispatch pagehide while older normal PATCH (rev 1) is STILL unresolved -> must NOT replay 'older text'!
+  window.dispatchEvent(new Event('pagehide'));
+  expect(keepaliveTexts).toEqual(['newer text']);
+
+  // 4. Older normal PATCH finally fails with 500 -> superseded rev 1 must NOT enter failed queue or retry.
+  resolveOldNormal?.(new Response(null, { status: 500 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  window.dispatchEvent(new Event('pagehide'));
+  expect(keepaliveTexts).toEqual(['newer text']);
 });

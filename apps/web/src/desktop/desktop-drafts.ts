@@ -15,6 +15,11 @@ const KEEPALIVE_AGGREGATE_MAX_BYTES = 60_000;
 const NORMAL_MAX_BYTES = 256 * 1024;
 const utf8Encoder = new TextEncoder();
 
+interface RevisionedEntry {
+  readonly entry: DesktopDraftPatchEntry;
+  readonly rev: number;
+}
+
 function evictDraftCache(cache: Map<string, DesktopDraftValue>) {
   if (cache.size <= DESKTOP_MAX_DRAFTS) {
     return;
@@ -28,29 +33,19 @@ function evictDraftCache(cache: Map<string, DesktopDraftValue>) {
   }
 }
 
-function samePatchEntry(
-  left: DesktopDraftPatchEntry | undefined,
-  right: DesktopDraftPatchEntry,
-): boolean {
-  return Boolean(left && left.text === right.text && left.updatedAt === right.updatedAt);
-}
-
-function chunkEntries(
-  entries: readonly DesktopDraftPatchEntry[],
-  maxBytes: number,
-): DesktopDraftPatchEntry[][] {
-  const chunks: DesktopDraftPatchEntry[][] = [];
-  let current: DesktopDraftPatchEntry[] = [];
+function chunkItems(items: readonly RevisionedEntry[], maxBytes: number): RevisionedEntry[][] {
+  const chunks: RevisionedEntry[][] = [];
+  let current: RevisionedEntry[] = [];
   let currentBytes = 16;
 
-  for (const entry of entries) {
-    const entryBytes = utf8Encoder.encode(JSON.stringify(entry)).byteLength + 1;
+  for (const item of items) {
+    const entryBytes = utf8Encoder.encode(JSON.stringify(item.entry)).byteLength + 1;
     if (current.length > 0 && currentBytes + entryBytes > maxBytes) {
       chunks.push(current);
       current = [];
       currentBytes = 16;
     }
-    current.push(entry);
+    current.push(item);
     currentBytes += entryBytes;
     if (current.length >= DESKTOP_MAX_DRAFTS) {
       chunks.push(current);
@@ -65,29 +60,29 @@ function chunkEntries(
 }
 
 function packSingleKeepalivePayload(
-  entries: readonly DesktopDraftPatchEntry[],
+  items: readonly RevisionedEntry[],
   maxBytes: number,
-): { entries: DesktopDraftPatchEntry[]; body: string; bytes: number } {
-  const packed: DesktopDraftPatchEntry[] = [];
+): { items: RevisionedEntry[]; body: string; bytes: number } {
+  const packed: RevisionedEntry[] = [];
   let body = '';
   let bytes = 0;
 
-  for (const entry of entries) {
+  for (const item of items) {
     if (packed.length >= DESKTOP_MAX_DRAFTS) {
       break;
     }
-    const candidate = [...packed, entry];
-    const candidateBody = JSON.stringify({ entries: candidate });
+    const candidate = [...packed, item];
+    const candidateBody = JSON.stringify({ entries: candidate.map((value) => value.entry) });
     const candidateBytes = utf8Encoder.encode(candidateBody).byteLength;
     if (candidateBytes > maxBytes) {
       continue;
     }
-    packed.push(entry);
+    packed.push(item);
     body = candidateBody;
     bytes = candidateBytes;
   }
 
-  return { entries: packed, body, bytes };
+  return { items: packed, body, bytes };
 }
 
 export async function hydrateDesktopDrafts(): Promise<() => void> {
@@ -115,28 +110,68 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
   }
   evictDraftCache(cache);
 
-  const pending = new Map<string, DesktopDraftPatchEntry>();
-  const failed = new Map<string, DesktopDraftPatchEntry>();
-  const inFlight = new Map<string, DesktopDraftPatchEntry>();
-  const keepaliveInFlight = new Map<string, DesktopDraftPatchEntry>();
+  let nextRev = 0;
+  const latestRev = new Map<string, number>();
+  const ackedRev = new Map<string, number>();
+  const pending = new Map<string, RevisionedEntry>();
+  const failed = new Map<string, RevisionedEntry>();
+  const inFlight = new Map<string, RevisionedEntry>();
+  const keepaliveInFlight = new Map<string, RevisionedEntry>();
   let keepaliveInFlightBytes = 0;
   const lifetime = new AbortController();
   let flushing = false;
 
   const isDisposed = () => lifetime.signal.aborted;
 
-  const flushKeepalive = () => {
-    const merged = new Map<string, DesktopDraftPatchEntry>(failed);
-    for (const [key, entry] of inFlight) {
-      merged.set(key, entry);
-    }
-    for (const [key, entry] of pending) {
-      merged.set(key, entry);
-    }
-    for (const [key, entry] of merged) {
-      if (samePatchEntry(keepaliveInFlight.get(key), entry)) {
-        merged.delete(key);
+  const isCurrentUnacked = (item: RevisionedEntry): boolean =>
+    item.rev === latestRev.get(item.entry.key) && item.rev > (ackedRev.get(item.entry.key) ?? 0);
+
+  const markAcked = (items: readonly RevisionedEntry[]) => {
+    for (const item of items) {
+      const key = item.entry.key;
+      ackedRev.set(key, Math.max(ackedRev.get(key) ?? 0, item.rev));
+      if ((failed.get(key)?.rev ?? 0) <= item.rev) {
+        failed.delete(key);
       }
+    }
+  };
+
+  const markFailed = (items: readonly RevisionedEntry[]) => {
+    if (isDisposed()) {
+      return;
+    }
+    for (const item of items) {
+      if (isCurrentUnacked(item) && !pending.has(item.entry.key)) {
+        failed.set(item.entry.key, item);
+      }
+    }
+  };
+
+  const flushKeepalive = () => {
+    const merged = new Map<string, RevisionedEntry>();
+
+    const consider = (item: RevisionedEntry) => {
+      if (!isCurrentUnacked(item)) {
+        return;
+      }
+      const key = item.entry.key;
+      if ((keepaliveInFlight.get(key)?.rev ?? 0) >= item.rev) {
+        return;
+      }
+      const existing = merged.get(key);
+      if (!existing || item.rev > existing.rev) {
+        merged.set(key, item);
+      }
+    };
+
+    for (const item of failed.values()) {
+      consider(item);
+    }
+    for (const item of inFlight.values()) {
+      consider(item);
+    }
+    for (const item of pending.values()) {
+      consider(item);
     }
     if (merged.size === 0) {
       return;
@@ -145,22 +180,25 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
     if (remainingBudget === 0) {
       return;
     }
-    const sorted = [...merged.values()].sort(
-      (left, right) =>
-        (right.updatedAt ?? Number.MAX_SAFE_INTEGER) - (left.updatedAt ?? Number.MAX_SAFE_INTEGER),
-    );
-    const { entries, body, bytes } = packSingleKeepalivePayload(sorted, remainingBudget);
-    if (entries.length === 0) {
+    const sorted = [...merged.values()].sort((left, right) => {
+      const timeDiff =
+        (right.entry.updatedAt ?? Number.MAX_SAFE_INTEGER) -
+        (left.entry.updatedAt ?? Number.MAX_SAFE_INTEGER);
+      return timeDiff !== 0 ? timeDiff : right.rev - left.rev;
+    });
+    const { items, body, bytes } = packSingleKeepalivePayload(sorted, remainingBudget);
+    if (items.length === 0) {
       return;
     }
-    for (const entry of entries) {
-      if (samePatchEntry(pending.get(entry.key), entry)) {
-        pending.delete(entry.key);
+    for (const item of items) {
+      const key = item.entry.key;
+      if (pending.get(key)?.rev === item.rev) {
+        pending.delete(key);
       }
-      if (samePatchEntry(failed.get(entry.key), entry)) {
-        failed.delete(entry.key);
+      if (failed.get(key)?.rev === item.rev) {
+        failed.delete(key);
       }
-      keepaliveInFlight.set(entry.key, entry);
+      keepaliveInFlight.set(key, item);
     }
     keepaliveInFlightBytes += bytes;
     void fetch(DESKTOP_DRAFTS_PATH, {
@@ -169,12 +207,21 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
       body,
       keepalive: true,
     })
-      .catch(() => undefined)
+      .then((response) => {
+        if (response.ok) {
+          markAcked(items);
+        } else {
+          markFailed(items);
+        }
+      })
+      .catch(() => {
+        markFailed(items);
+      })
       .finally(() => {
         keepaliveInFlightBytes = Math.max(0, keepaliveInFlightBytes - bytes);
-        for (const entry of entries) {
-          if (samePatchEntry(keepaliveInFlight.get(entry.key), entry)) {
-            keepaliveInFlight.delete(entry.key);
+        for (const item of items) {
+          if (keepaliveInFlight.get(item.entry.key)?.rev === item.rev) {
+            keepaliveInFlight.delete(item.entry.key);
           }
         }
       });
@@ -187,45 +234,41 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
     flushing = true;
     try {
       while (!isDisposed() && pending.size > 0) {
-        const batch = [...pending.values()];
+        const batch = [...pending.values()].filter(isCurrentUnacked);
         pending.clear();
-        for (const chunk of chunkEntries(batch, NORMAL_MAX_BYTES)) {
-          for (const entry of chunk) {
-            inFlight.set(entry.key, entry);
+        for (const chunk of chunkItems(batch, NORMAL_MAX_BYTES)) {
+          const activeChunk = chunk.filter(isCurrentUnacked);
+          if (activeChunk.length === 0) {
+            continue;
+          }
+          for (const item of activeChunk) {
+            inFlight.set(item.entry.key, item);
           }
           let saved = false;
           try {
             const response = await fetch(DESKTOP_DRAFTS_PATH, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ entries: chunk }),
+              body: JSON.stringify({ entries: activeChunk.map((item) => item.entry) }),
               signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]),
             });
             saved = response.ok;
           } catch {
             saved = false;
           } finally {
-            for (const entry of chunk) {
-              if (samePatchEntry(inFlight.get(entry.key), entry)) {
-                inFlight.delete(entry.key);
+            for (const item of activeChunk) {
+              if (inFlight.get(item.entry.key)?.rev === item.rev) {
+                inFlight.delete(item.entry.key);
               }
             }
+          }
+          if (saved) {
+            markAcked(activeChunk);
+          } else {
+            markFailed(activeChunk);
           }
           if (isDisposed()) {
             break;
-          }
-          if (saved) {
-            for (const entry of chunk) {
-              if (!pending.has(entry.key)) {
-                failed.delete(entry.key);
-              }
-            }
-          } else {
-            for (const entry of chunk) {
-              if (!pending.has(entry.key)) {
-                failed.set(entry.key, entry);
-              }
-            }
           }
         }
       }
@@ -239,9 +282,9 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
 
   const onVisibilityChange = () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      for (const [key, entry] of failed) {
-        if (!pending.has(key)) {
-          pending.set(key, entry);
+      for (const [key, item] of failed) {
+        if (isCurrentUnacked(item) && !pending.has(key)) {
+          pending.set(key, item);
         }
       }
       failed.clear();
@@ -261,9 +304,9 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
       if (entries.length === 0 && !options?.keepalive) {
         return;
       }
-      for (const [key, entry] of failed) {
-        if (!pending.has(key)) {
-          pending.set(key, entry);
+      for (const [key, item] of failed) {
+        if (isCurrentUnacked(item) && !pending.has(key)) {
+          pending.set(key, item);
         }
       }
       failed.clear();
@@ -272,21 +315,24 @@ export async function hydrateDesktopDrafts(): Promise<() => void> {
         if (!desktopDraftKeySchema.safeParse(raw.key).success) {
           continue;
         }
+        const rev = ++nextRev;
+        latestRev.set(raw.key, rev);
+        failed.delete(raw.key);
         if (raw.text === null || raw.text.length === 0) {
           cache.delete(raw.key);
-          pending.set(raw.key, { key: raw.key, text: null });
+          pending.set(raw.key, { entry: { key: raw.key, text: null }, rev });
           continue;
         }
         const text = truncateUtf8(raw.text, DESKTOP_DRAFT_MAX_BYTES);
         if (text.length === 0) {
           cache.delete(raw.key);
-          pending.set(raw.key, { key: raw.key, text: null });
+          pending.set(raw.key, { entry: { key: raw.key, text: null }, rev });
           continue;
         }
         const updatedAt = raw.updatedAt ?? Date.now();
         cache.delete(raw.key);
         cache.set(raw.key, { text, updatedAt });
-        pending.set(raw.key, { key: raw.key, text, updatedAt });
+        pending.set(raw.key, { entry: { key: raw.key, text, updatedAt }, rev });
       }
       evictDraftCache(cache);
       if (options?.keepalive) {
