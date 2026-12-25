@@ -103,6 +103,8 @@ export interface SubmissionClientDeps {
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   onSessionCreated: () => void;
+  onDraftCleared?: (id: string, wasDraft: boolean, originalWorkspaceId: string | null) => void;
+  onDraftRestored?: (id: string, text: string) => void;
   refreshCatalog: () => Promise<void>;
   refreshActive: (id: string) => void;
 }
@@ -119,6 +121,8 @@ export function createSubmissionClient({
   agentPresets,
   modelProviders,
   onSessionCreated,
+  onDraftCleared,
+  onDraftRestored,
   refreshCatalog,
   refreshActive,
 }: SubmissionClientDeps): Pick<ConversationClient, 'send' | 'stop'> & {
@@ -232,6 +236,11 @@ export function createSubmissionClient({
       if (session?.savingRunSettings || session?.savingAccessMode) {
         throw new Error('Wait for model or permission changes to finish before sending.');
       }
+      if (session?.compacting) {
+        throw new Error('Wait for context compaction to finish before sending.');
+      }
+      const wasDraft = Boolean(session?.isDraft);
+      const originalWorkspaceId = session?.workspaceId ?? null;
       const directText = options.text !== undefined;
       if (directText && retryingSessions.has(id)) {
         return;
@@ -340,36 +349,19 @@ export function createSubmissionClient({
           revokeDraftAttachment(item);
         }
         const queuedSubmissionId = receipt.submissionId;
-        update(id, (current) => {
-          const shouldQueueIndicator =
-            Boolean(current.activeSubmissionId) &&
-            Boolean(queuedSubmissionId) &&
-            current.activeSubmissionId !== queuedSubmissionId &&
-            !(current.queuedMessages ?? []).some(
-              (item) => item.submissionId === queuedSubmissionId,
-            );
-          return {
-            ...current,
-            savingDraft: draftLock.isLocked(id),
-            submittingDraft: draftLock.isActive(id),
-            draft: !directText && current.draft.trim() === text ? '' : current.draft,
-            draftAttachments: (current.draftAttachments ?? []).filter(
-              (item) => !sentIds.has(item.id),
-            ),
-            ...(shouldQueueIndicator
-              ? {
-                  queuedMessages: [
-                    ...(current.queuedMessages ?? []),
-                    {
-                      submissionId: queuedSubmissionId,
-                      text,
-                      attachmentCount: draftAttachments.length,
-                    },
-                  ],
-                }
-              : {}),
-          };
+        const clearedDraft = applyAcceptedSubmission({
+          id,
+          text,
+          directText,
+          draftAttachments,
+          sentIds,
+          queuedSubmissionId,
+          draftLock,
+          update,
         });
+        if (clearedDraft) {
+          onDraftCleared?.(id, wasDraft, originalWorkspaceId);
+        }
         refreshActive(id);
         options.onAccepted?.();
 
@@ -382,6 +374,7 @@ export function createSubmissionClient({
           directText,
           queuedSubmissionId,
           update,
+          onDraftRestored,
         });
       } finally {
         if (directText) {
@@ -419,6 +412,7 @@ async function waitForSubmissionSettlement({
   directText,
   queuedSubmissionId,
   update,
+  onDraftRestored,
 }: {
   client: ReturnType<typeof connectConversation>;
   receipt: Awaited<ReturnType<ReturnType<typeof connectConversation>['send']>>;
@@ -428,12 +422,23 @@ async function waitForSubmissionSettlement({
   directText: boolean;
   queuedSubmissionId: string | undefined;
   update: UpdateSession;
+  onDraftRestored?: (id: string, text: string) => void;
 }) {
   try {
     await client.wait(receipt, { signal });
   } catch (error) {
     if (!directText && error instanceof FlueExecutionError && isSkillLoadFailure(error.error)) {
-      update(id, (session) => ({ ...session, draft: session.draft || text }));
+      const state = { restored: false };
+      update(id, (session) => {
+        if (session.draft) {
+          return session;
+        }
+        state.restored = true;
+        return { ...session, draft: text };
+      });
+      if (state.restored) {
+        onDraftRestored?.(id, text);
+      }
     }
     if (
       !(
@@ -459,6 +464,59 @@ async function waitForSubmissionSettlement({
       });
     }
   }
+}
+
+function applyAcceptedSubmission({
+  id,
+  text,
+  directText,
+  draftAttachments,
+  sentIds,
+  queuedSubmissionId,
+  draftLock,
+  update,
+}: {
+  id: string;
+  text: string;
+  directText: boolean;
+  draftAttachments: readonly NonNullable<Session['draftAttachments']>[number][];
+  sentIds: ReadonlySet<string>;
+  queuedSubmissionId: string | undefined;
+  draftLock: DraftLockState;
+  update: UpdateSession;
+}): boolean {
+  const state = { cleared: false };
+  update(id, (current) => {
+    const shouldClearDraft = !directText && current.draft.trim() === text;
+    if (shouldClearDraft) {
+      state.cleared = true;
+    }
+    const shouldQueueIndicator =
+      Boolean(current.activeSubmissionId) &&
+      Boolean(queuedSubmissionId) &&
+      current.activeSubmissionId !== queuedSubmissionId &&
+      !(current.queuedMessages ?? []).some((item) => item.submissionId === queuedSubmissionId);
+    return {
+      ...current,
+      savingDraft: draftLock.isLocked(id),
+      submittingDraft: draftLock.isActive(id),
+      draft: shouldClearDraft ? '' : current.draft,
+      draftAttachments: (current.draftAttachments ?? []).filter((item) => !sentIds.has(item.id)),
+      ...(queuedSubmissionId && shouldQueueIndicator
+        ? {
+            queuedMessages: [
+              ...(current.queuedMessages ?? []),
+              {
+                submissionId: queuedSubmissionId,
+                text,
+                attachmentCount: draftAttachments.length,
+              },
+            ],
+          }
+        : {}),
+    };
+  });
+  return state.cleared;
 }
 
 function formatSubmissionError(error: unknown): unknown {

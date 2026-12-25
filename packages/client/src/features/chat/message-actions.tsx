@@ -3,7 +3,7 @@ import { MessageFooter } from '@workspace/ui/components/message';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@workspace/ui/components/tooltip';
 import { copyText } from '@workspace/ui/lib/clipboard';
 import { cn } from '@workspace/ui/lib/utils';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, GitFork, Pencil, X } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 
 function MessageTime({ timestamp, today }: { timestamp: number; today: Date }) {
@@ -26,11 +26,13 @@ function MessageTime({ timestamp, today }: { timestamp: number; today: Date }) {
 function MessageActionButton({
   label,
   hint = label,
+  disabled = false,
   onClick,
   children,
 }: {
   label: string;
   hint?: string;
+  disabled?: boolean;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -44,6 +46,7 @@ function MessageActionButton({
             size="icon-sm"
             className="touch-target"
             aria-label={label}
+            disabled={disabled}
             onClick={onClick}
           >
             {children}
@@ -61,12 +64,20 @@ export function MessageActions({
   timestamp,
   today,
   alwaysVisible = false,
+  onBranch,
+  branchDisabled = false,
+  onEdit,
+  editDisabled = false,
 }: {
   role: 'user' | 'assistant';
   text: string;
   timestamp?: number;
   today: Date;
   alwaysVisible?: boolean;
+  onBranch?: () => void;
+  branchDisabled?: boolean;
+  onEdit?: () => void;
+  editDisabled?: boolean;
 }) {
   const [feedback, setFeedback] = useState<{ result: 'copied' | 'failed' }>();
 
@@ -93,6 +104,8 @@ export function MessageActions({
   const Icon = result === 'copied' ? Check : result === 'failed' ? X : Copy;
   const time = timestamp === undefined ? null : <MessageTime timestamp={timestamp} today={today} />;
 
+  const hasButtons = Boolean(text || onEdit || onBranch);
+
   return (
     <MessageFooter
       className={cn(
@@ -102,11 +115,33 @@ export function MessageActions({
       )}
     >
       {role === 'user' && time}
-      {text && (
+      {hasButtons && (
         <div className="flex shrink-0 items-center gap-1">
-          <MessageActionButton label={label} hint={status || label} onClick={() => void copy()}>
-            <Icon aria-hidden="true" />
-          </MessageActionButton>
+          {text && (
+            <MessageActionButton label={label} hint={status || label} onClick={() => void copy()}>
+              <Icon aria-hidden="true" />
+            </MessageActionButton>
+          )}
+          {onEdit && (
+            <MessageActionButton
+              label="Edit message"
+              hint="Edit & branch"
+              disabled={editDisabled}
+              onClick={onEdit}
+            >
+              <Pencil aria-hidden="true" />
+            </MessageActionButton>
+          )}
+          {onBranch && (
+            <MessageActionButton
+              label="Branch from here"
+              hint="Branch from here"
+              disabled={branchDisabled}
+              onClick={onBranch}
+            >
+              <GitFork aria-hidden="true" />
+            </MessageActionButton>
+          )}
         </div>
       )}
       {role === 'assistant' && time}

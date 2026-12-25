@@ -59,6 +59,7 @@ async function start() {
 
   let trackRoute: ((id: string, path: string) => void) | undefined;
   let disposePreferences: (() => void) | undefined;
+  let disposeDrafts: (() => void) | undefined;
   let product:
     | Runtime
     | {
@@ -69,7 +70,10 @@ async function start() {
     | undefined;
   if (desktopModule) {
     const desktopEntry = await desktopModule;
-    disposePreferences = await desktopEntry.hydrateDesktopPreferences();
+    [disposePreferences, disposeDrafts] = await Promise.all([
+      desktopEntry.hydrateDesktopPreferences(),
+      desktopEntry.hydrateDesktopDrafts(),
+    ]);
     product = await desktopEntry.createDesktopProduct(({ id, runtime, path, navigationSeq }) =>
       render(runtime, { id, path, navigationSeq }),
     );
@@ -102,6 +106,7 @@ async function start() {
   const hot: HotDisposal | undefined = import.meta.hot;
   hot?.dispose(async () => {
     removeContextMenuGuard?.();
+    disposeDrafts?.();
     disposePreferences?.();
     root.unmount();
     await product?.dispose();

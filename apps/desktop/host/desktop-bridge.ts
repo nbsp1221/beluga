@@ -2,13 +2,19 @@ import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  DESKTOP_DRAFTS_PATH,
   DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX,
   DESKTOP_EVENTS_PATH,
+  DESKTOP_MAX_DRAFTS,
   DESKTOP_MAX_WORKSPACE_PREFERENCES,
   DESKTOP_NOTIFICATION_MODE_PATH,
   DESKTOP_NOTIFY_PATH,
   DESKTOP_PREFERENCES_PATH,
+  type DesktopDraftValue,
   type DesktopShellEvent,
+  desktopDraftKeySchema,
+  desktopDraftPatchSchema,
+  desktopDraftValueSchema,
   desktopNotificationModeSchema,
   desktopNotificationRequestSchema,
   desktopPreferencePatchSchema,
@@ -32,6 +38,82 @@ export interface DesktopNotifyMessage {
 const maxNotificationId = 2_000_000_000;
 const notifyWindowMs = 10_000;
 const maxNotifiesPerWindow = 10;
+const draftsFile = 'desktop-drafts.json';
+
+function evictDesktopDrafts(map: Map<string, DesktopDraftValue>) {
+  if (map.size <= DESKTOP_MAX_DRAFTS) {
+    return;
+  }
+  const ordered = [...map.entries()].sort((left, right) => left[1].updatedAt - right[1].updatedAt);
+  const removeCount = ordered.length - DESKTOP_MAX_DRAFTS;
+  for (let index = 0; index < removeCount; index += 1) {
+    map.delete(ordered[index][0]);
+  }
+}
+
+function readDesktopDraftsOrEmpty(dataDir: string): Map<string, DesktopDraftValue> {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(dataDir, draftsFile), 'utf8'));
+    const loaded = new Map<string, DesktopDraftValue>();
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [key, value] of Object.entries(raw)) {
+        if (!desktopDraftKeySchema.safeParse(key).success) {
+          continue;
+        }
+        const parsed = desktopDraftValueSchema.safeParse(value);
+        if (parsed.success) {
+          loaded.set(key, parsed.data);
+        }
+      }
+    }
+    evictDesktopDrafts(loaded);
+    return loaded;
+  } catch (error) {
+    if (
+      error instanceof SyntaxError ||
+      (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+    ) {
+      return new Map();
+    }
+    throw error;
+  }
+}
+
+function mountDesktopDraftRoutes(app: Hono, dataDir: string) {
+  app.get(DESKTOP_DRAFTS_PATH, (c) => {
+    try {
+      return c.json(Object.fromEntries(readDesktopDraftsOrEmpty(dataDir)));
+    } catch {
+      return c.json({ error: 'Could not read desktop drafts.' }, 500);
+    }
+  });
+
+  app.patch(DESKTOP_DRAFTS_PATH, bodyLimit({ maxSize: 512 * 1024 }), async (c) => {
+    const patch = desktopDraftPatchSchema.safeParse(await c.req.json().catch(() => null));
+    if (!patch.success) {
+      return c.json({ error: 'Invalid draft update.' }, 400);
+    }
+    try {
+      const current = readDesktopDraftsOrEmpty(dataDir);
+      for (const entry of patch.data.entries) {
+        if (entry.text === null || entry.text.length === 0) {
+          current.delete(entry.key);
+          continue;
+        }
+        current.delete(entry.key);
+        current.set(entry.key, {
+          text: entry.text,
+          updatedAt: entry.updatedAt ?? Date.now(),
+        });
+      }
+      evictDesktopDrafts(current);
+      writeDesktopJson(dataDir, draftsFile, Object.fromEntries(current));
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ error: 'Could not save desktop drafts.' }, 500);
+    }
+  });
+}
 
 export function parseShellCommand(line: string): DesktopShellEvent | undefined {
   if (!line.startsWith('{')) {
@@ -147,6 +229,8 @@ export function createDesktopBridge({
     }
   });
 
+  mountDesktopDraftRoutes(app, dataDir);
+
   app.get(DESKTOP_NOTIFICATION_MODE_PATH, (c) => {
     try {
       const value: unknown = JSON.parse(readFileSync(join(dataDir, preferenceFile), 'utf8'));
@@ -257,6 +341,7 @@ export function createDesktopBridge({
       if (
         pathname === DESKTOP_NOTIFICATION_MODE_PATH ||
         pathname === DESKTOP_PREFERENCES_PATH ||
+        pathname === DESKTOP_DRAFTS_PATH ||
         pathname === DESKTOP_NOTIFY_PATH ||
         pathname === DESKTOP_EVENTS_PATH
       ) {

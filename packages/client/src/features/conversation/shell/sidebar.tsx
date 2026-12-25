@@ -214,6 +214,10 @@ export function ConversationSidebar({
     activity,
     onRename: setRenaming,
     onDelete: client.deleteSession ? setDeletingSession : undefined,
+    onBranchDone: (id) => {
+      closeDrawer();
+      void navigate(`/chat/${id}`);
+    },
     onArchiveDone: (id) => {
       void navigateAwayFrom(new Set([id]));
     },
@@ -384,6 +388,7 @@ function createSidebarSessionActions({
   activity,
   onRename,
   onDelete,
+  onBranchDone,
   onArchiveDone,
   onRestore,
 }: {
@@ -391,11 +396,36 @@ function createSidebarSessionActions({
   activity: ReturnType<NonNullable<ConversationClient['activity']>['getSnapshot']> | undefined;
   onRename: (session: Session) => void;
   onDelete?: (session: Session) => void;
+  onBranchDone: (id: string) => void;
   onArchiveDone: (id: string) => void;
   onRestore: (id: string) => Promise<void>;
 }): SessionRowActions {
   const sessionUrl = client.sessionUrl;
+  const branchSession = client.branchSession;
   const baseActions: SessionRowActions = {
+    ...(branchSession
+      ? {
+          onBranch: (session) => {
+            void branchSession(session.id)
+              .then((branched) => {
+                onBranchDone(branched.id);
+                toast.add({
+                  title: 'Branched conversation',
+                  description: 'Workspace files on disk are unchanged.',
+                });
+              })
+              .catch((caught: unknown) => {
+                toast.add({
+                  type: 'error',
+                  title:
+                    caught instanceof Error && caught.message
+                      ? caught.message
+                      : 'Could not branch this conversation.',
+                });
+              });
+          },
+        }
+      : {}),
     ...(sessionUrl
       ? {
           onCopyLink: (session) => {

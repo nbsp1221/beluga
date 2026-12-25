@@ -18,8 +18,10 @@ import {
 import { toast } from '@workspace/ui/components/toast';
 import {
   Folder,
+  GitFork,
   MessageCircle,
   MessageCirclePlus,
+  Minimize2,
   PanelLeft,
   Pin,
   Settings,
@@ -63,72 +65,22 @@ function hasOpenOverlay() {
   );
 }
 
-export function CommandPalette({
-  client,
-  workspaceClient,
+function useGlobalCommandShortcuts({
+  open,
+  setOpen,
+  currentSession,
+  canStop,
+  startNewSession,
+  stopCurrentSession,
 }: {
-  client: ConversationClient;
-  workspaceClient: WorkspaceClient;
+  open: boolean;
+  setOpen: (updater: (current: boolean) => boolean) => void;
+  currentSession: { id: string; activeSubmissionId?: string } | undefined;
+  canStop: boolean;
+  startNewSession: () => Promise<void>;
+  stopCurrentSession: () => Promise<void>;
 }) {
-  const [open, setOpen] = useState(false);
-  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
-  const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
-  const activity = useSyncExternalStore(
-    client.activity?.subscribe ?? subscribeToEmptyStore,
-    client.activity?.getSnapshot ?? getEmptySnapshot,
-  );
-  const { toggleSidebar, openSettings, closeDrawer } = useLayout();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const dismissSeq = overlayDismissSeq(location.state);
-  const [handledDismissSeq, setHandledDismissSeq] = useState<number | undefined>(dismissSeq);
-  if (dismissSeq !== undefined && dismissSeq !== handledDismissSeq) {
-    setHandledDismissSeq(dismissSeq);
-    if (open) {
-      setOpen(false);
-    }
-  }
   const lastEscRef = useRef<{ at: number; sessionId: string; submissionId: string } | null>(null);
-  const isMac = useMemo(() => isApplePlatform(), []);
-
-  const routeSessionId = location.pathname.startsWith('/chat/')
-    ? location.pathname.split('/')[2]
-    : undefined;
-  const currentSession = snapshot.sessions.find((session) => session.id === routeSessionId);
-
-  const startNewSession = async (workspaceId?: string | null) => {
-    const targetWorkspace =
-      workspaceId !== undefined
-        ? workspaceId
-        : (currentSession?.workspaceId ??
-          (client.mode === 'demo' ? (workspaces[0]?.id ?? null) : null));
-    try {
-      const createdId = await client.createSession(targetWorkspace);
-      setOpen(false);
-      closeDrawer();
-      await navigate(`/chat/${createdId}`);
-    } catch (error) {
-      toast.add({
-        type: 'error',
-        title:
-          error instanceof Error && error.message
-            ? error.message
-            : 'Could not start a new session.',
-      });
-    }
-  };
-
-  const stopCurrentSession = async () => {
-    if (!currentSession?.activeSubmissionId || !client.stop) {
-      return;
-    }
-    try {
-      await client.stop(currentSession.id, currentSession.activeSubmissionId);
-    } catch {
-      toast.add({ type: 'error', title: 'Could not stop the response. Try again.' });
-    }
-  };
-
   const actionsRef = useRef({
     open,
     currentSession,
@@ -174,7 +126,7 @@ export function CommandPalette({
         !event.shiftKey &&
         !actionsRef.current.open &&
         actionsRef.current.currentSession?.activeSubmissionId &&
-        client.stop &&
+        canStop &&
         !hasOpenOverlay()
       ) {
         const now = Date.now();
@@ -199,7 +151,135 @@ export function CommandPalette({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [client.stop]);
+  }, [canStop, setOpen]);
+}
+
+async function runPaletteCompact(client: ConversationClient, sessionId: string) {
+  if (!client.compactSession) {
+    return;
+  }
+  try {
+    const result = await client.compactSession(sessionId);
+    toast.add({ title: result.compacted ? 'Context compacted' : 'Nothing to compact yet' });
+  } catch (caught) {
+    toast.add({
+      type: 'error',
+      title:
+        caught instanceof Error && caught.message ? caught.message : 'Could not compact context.',
+    });
+  }
+}
+
+async function runPaletteBranch(
+  client: ConversationClient,
+  sessionId: string,
+  onNavigated: (id: string) => Promise<void>,
+) {
+  if (!client.branchSession) {
+    return;
+  }
+  try {
+    const branched = await client.branchSession(sessionId);
+    await onNavigated(branched.id);
+    toast.add({
+      title: 'Branched conversation',
+      description: 'Workspace files on disk are unchanged.',
+    });
+  } catch (caught) {
+    toast.add({
+      type: 'error',
+      title:
+        caught instanceof Error && caught.message
+          ? caught.message
+          : 'Could not branch this conversation.',
+    });
+  }
+}
+
+export function CommandPalette({
+  client,
+  workspaceClient,
+}: {
+  client: ConversationClient;
+  workspaceClient: WorkspaceClient;
+}) {
+  const [open, setOpen] = useState(false);
+  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
+  const activity = useSyncExternalStore(
+    client.activity?.subscribe ?? subscribeToEmptyStore,
+    client.activity?.getSnapshot ?? getEmptySnapshot,
+  );
+  const { toggleSidebar, openSettings, closeDrawer } = useLayout();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const dismissSeq = overlayDismissSeq(location.state);
+  const [handledDismissSeq, setHandledDismissSeq] = useState<number | undefined>(dismissSeq);
+  if (dismissSeq !== undefined && dismissSeq !== handledDismissSeq) {
+    setHandledDismissSeq(dismissSeq);
+    if (open) {
+      setOpen(false);
+    }
+  }
+  const isMac = useMemo(() => isApplePlatform(), []);
+
+  const routeSessionId = location.pathname.startsWith('/chat/')
+    ? location.pathname.split('/')[2]
+    : undefined;
+  const currentSession = snapshot.sessions.find((session) => session.id === routeSessionId);
+
+  const startNewSession = async (workspaceId?: string | null) => {
+    const targetWorkspace =
+      workspaceId !== undefined
+        ? workspaceId
+        : (currentSession?.workspaceId ??
+          (client.mode === 'demo' ? (workspaces[0]?.id ?? null) : null));
+    try {
+      const createdId = await client.createSession(targetWorkspace);
+      setOpen(false);
+      closeDrawer();
+      await navigate(`/chat/${createdId}`);
+    } catch (error) {
+      toast.add({
+        type: 'error',
+        title:
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not start a new session.',
+      });
+    }
+  };
+
+  const stopCurrentSession = async () => {
+    if (!currentSession?.activeSubmissionId || !client.stop) {
+      return;
+    }
+    try {
+      await client.stop(currentSession.id, currentSession.activeSubmissionId);
+    } catch {
+      toast.add({ type: 'error', title: 'Could not stop the response. Try again.' });
+    }
+  };
+
+  const compactCurrentSession = () =>
+    currentSession ? runPaletteCompact(client, currentSession.id) : Promise.resolve();
+
+  const branchCurrentSession = () =>
+    currentSession
+      ? runPaletteBranch(client, currentSession.id, async (id) => {
+          closeDrawer();
+          await navigate(`/chat/${id}`);
+        })
+      : Promise.resolve();
+
+  useGlobalCommandShortcuts({
+    open,
+    setOpen,
+    currentSession,
+    canStop: Boolean(client.stop),
+    startNewSession: () => startNewSession(),
+    stopCurrentSession,
+  });
 
   const workspaceNames = useMemo(
     () =>
@@ -228,6 +308,23 @@ export function CommandPalette({
   );
 
   const canStopCurrent = Boolean(currentSession?.activeSubmissionId && client.stop);
+  const canCompactCurrent = Boolean(
+    currentSession &&
+    !currentSession.isDraft &&
+    !currentSession.archivedAt &&
+    !currentSession.activeSubmissionId &&
+    !currentSession.compacting &&
+    client.compactSession,
+  );
+  const canBranchCurrent = Boolean(
+    currentSession &&
+    !currentSession.isDraft &&
+    !currentSession.archivedAt &&
+    !currentSession.activeSubmissionId &&
+    !currentSession.compacting &&
+    !currentSession.branching &&
+    client.branchSession,
+  );
   const newSessionHint = isMac ? '⌘⇧O' : 'Ctrl+Shift+O';
   const sidebarHint = isMac ? '⌘B' : 'Ctrl+B';
   const settingsHint = isMac ? '⌘,' : 'Ctrl+,';
@@ -268,6 +365,31 @@ export function CommandPalette({
                   <Square aria-hidden="true" />
                   <span>Stop current response</span>
                   <CommandShortcut>Esc ×2</CommandShortcut>
+                </CommandItem>
+              )}
+              {canCompactCurrent && (
+                <CommandItem
+                  value="Compact conversation context summarize /compact"
+                  onSelect={() => {
+                    setOpen(false);
+                    void compactCurrentSession();
+                  }}
+                >
+                  <Minimize2 aria-hidden="true" />
+                  <span>Compact conversation</span>
+                  <CommandShortcut>/compact</CommandShortcut>
+                </CommandItem>
+              )}
+              {canBranchCurrent && (
+                <CommandItem
+                  value="Branch conversation fork duplicate chat"
+                  onSelect={() => {
+                    setOpen(false);
+                    void branchCurrentSession();
+                  }}
+                >
+                  <GitFork aria-hidden="true" />
+                  <span>Branch conversation</span>
                 </CommandItem>
               )}
               <CommandItem

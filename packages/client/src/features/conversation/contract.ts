@@ -2,9 +2,12 @@ import '@workspace/runtime';
 import type {
   AccessMode,
   AgentPresetId,
+  BranchConversationInput,
+  CompactConversationResponse,
   ConversationActivity,
   ConversationUsage,
   RunSettings,
+  SessionSummary,
   SkillContext,
   SkillListing,
   UpdateSessionInput,
@@ -62,6 +65,7 @@ export type Message =
   | {
       id: string;
       role: 'user';
+      submissionId?: string;
       text: string;
       attachments?: readonly MessageAttachment[];
       sentAt?: number;
@@ -70,6 +74,7 @@ export type Message =
   | {
       id: string;
       role: 'assistant';
+      submissionId?: string;
       parts: readonly AssistantMessagePart[];
       activity?: TurnActivity;
       completedAt?: number;
@@ -94,6 +99,8 @@ export interface Session {
   submittingDraft?: boolean;
   savingRunSettings?: boolean;
   savingAccessMode?: boolean;
+  compacting?: boolean;
+  branching?: boolean;
   retrying?: boolean;
   runSettings?: RunSettings;
   accessMode?: AccessMode;
@@ -163,6 +170,16 @@ export interface ConversationClient {
   setDefaultAccessMode?(this: void, mode: AccessMode): Promise<void>;
   updateSession?(this: void, id: string, patch: UpdateSessionInput): Promise<void>;
   deleteSession?(this: void, id: string): Promise<void>;
+  compactSession?(
+    this: void,
+    id: string,
+    instructions?: string,
+  ): Promise<CompactConversationResponse>;
+  branchSession?(
+    this: void,
+    id: string,
+    options?: BranchConversationInput,
+  ): Promise<SessionSummary>;
   loadSessionMessages?(this: void, id: string): Promise<readonly Message[]>;
   sessionUrl?(this: void, id: string): string;
   refreshCatalog?(this: void): Promise<void>;

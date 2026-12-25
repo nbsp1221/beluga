@@ -7,6 +7,7 @@ export async function createProduct(
     fetchHost?: typeof fetch;
     prefix?: string;
     workspaceStorageKey?: string;
+    draftHostScope?: string;
     hostLabel?: string;
     sessionUrl?: (id: string) => string;
     plugins?: Plugin[];

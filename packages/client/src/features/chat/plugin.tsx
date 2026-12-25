@@ -1,5 +1,7 @@
 import type { Plugin } from '@workspace/runtime';
+import { toast } from '@workspace/ui/components/toast';
 import { createElement, useEffect } from 'react';
+import { useNavigate } from 'react-router';
 import type { ConversationClient, Session } from '../conversation/contract.js';
 import '../../workbench/contract.js';
 import { chatMarkdown } from './chat-markdown.js';
@@ -39,6 +41,7 @@ function ChatPane({
   active?: boolean;
   client: ConversationClient;
 }) {
+  const navigate = useNavigate();
   const { module: view, failed } = chatView.useModule();
   const hasAnswer = active && hasAnswerText(session);
 
@@ -55,6 +58,7 @@ function ChatPane({
       </p>
     );
   }
+  const branchSession = client.branchSession;
   return view
     ? createElement(view.ChatView, {
         session,
@@ -63,6 +67,51 @@ function ChatPane({
         onRetry: async (text: string) => {
           await client.send(session.id, { mode: 'Standard mode', attachments: [], text });
         },
+        ...(branchSession
+          ? {
+              onBranch: async (options: {
+                upToSubmissionId?: string;
+                beforeSubmissionId?: string;
+              }) => {
+                const branched = await branchSession(session.id, options);
+                await navigate(`/chat/${branched.id}`);
+                toast.add({
+                  title: 'Branched conversation',
+                  description: 'Workspace files on disk are unchanged.',
+                });
+              },
+              onEditAndBranch: async (beforeSubmissionId: string, editedText: string) => {
+                const branched = await branchSession(session.id, { beforeSubmissionId });
+                await navigate(`/chat/${branched.id}`);
+                toast.add({
+                  title: 'Branched conversation',
+                  description: 'Workspace files on disk are unchanged.',
+                });
+                let accepted = false;
+                void client
+                  .send(branched.id, {
+                    mode: 'Standard mode',
+                    attachments: [],
+                    text: editedText,
+                    onAccepted: () => {
+                      accepted = true;
+                    },
+                  })
+                  .catch((caught: unknown) => {
+                    if (!accepted) {
+                      client.setDraft(branched.id, editedText);
+                    }
+                    toast.add({
+                      type: 'error',
+                      title:
+                        caught instanceof Error && caught.message
+                          ? caught.message
+                          : 'Could not send the edited message.',
+                    });
+                  });
+              },
+            }
+          : {}),
       })
     : null;
 }

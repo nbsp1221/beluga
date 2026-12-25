@@ -46,11 +46,11 @@ test('Settings General exposes chat display settings, persists them, and renders
   // Scroll-to-bottom button is mounted in ChatView.
   expect(screen.getByRole('button', { name: 'Scroll to bottom' })).toBeInTheDocument();
 
-  // Dead left-rail placeholders and toast-only message action buttons are removed.
+  // Dead left-rail placeholders are removed; real Edit/Branch actions are mounted.
   expect(screen.queryByRole('button', { name: 'Plugins' })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Automation' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'Edit message' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'Branch conversation' })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Edit message' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Branch from here' })).toBeInTheDocument();
 
   // Open Settings -> General and verify zero Not available yet / Language / Edit shortcuts / Workspaces placeholders.
   await user.click(screen.getByRole('button', { name: 'Settings' }));
@@ -119,7 +119,7 @@ test('demo session row exports latest visible messages and omits Copy chat link'
   });
   await openMenu(user, actionsButton);
   expect(screen.queryByText('Move to section')).not.toBeInTheDocument();
-  expect(screen.queryByText('Branch chat')).not.toBeInTheDocument();
+  expect(screen.getByRole('menuitem', { name: 'Branch chat' })).toBeInTheDocument();
   expect(screen.queryByText('Open in new tab')).not.toBeInTheDocument();
   expect(screen.queryByRole('menuitem', { name: 'Copy' })).not.toBeInTheDocument();
   expect(screen.getByRole('menuitem', { name: 'Copy session ID' })).toBeInTheDocument();

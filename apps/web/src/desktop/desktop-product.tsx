@@ -24,6 +24,7 @@ import {
   subscribeDesktopEvents,
 } from './desktop-remote-transport.ts';
 
+export { hydrateDesktopDrafts } from './desktop-drafts.ts';
 export { hydrateDesktopPreferences } from './desktop-preferences.ts';
 
 export interface DesktopTarget {

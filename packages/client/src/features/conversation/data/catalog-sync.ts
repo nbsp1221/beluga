@@ -33,11 +33,14 @@ export async function loadConversationCatalog(request: HostRequest, signal?: Abo
   );
 }
 
-export function emptySavedSession(session: Omit<Session, 'messages' | 'draft'>): Session {
+export function emptySavedSession(
+  session: Omit<Session, 'messages' | 'draft'>,
+  draft = '',
+): Session {
   return {
     ...session,
     messages: [],
-    draft: '',
+    draft,
     draftAttachments: [],
   };
 }
@@ -161,6 +164,7 @@ export function createCatalogSync({
   isFirstSendLocked,
   getBoundAccessMode,
   invalidateModelUsage,
+  readSessionDraft,
   onSessionRemoved,
   getSnapshot,
   publish,
@@ -176,6 +180,7 @@ export function createCatalogSync({
   isFirstSendLocked: (id: string) => boolean;
   getBoundAccessMode: (id: string) => Session['boundAccessMode'];
   invalidateModelUsage: (id: string) => void;
+  readSessionDraft?: (id: string) => string;
   onSessionRemoved?: (id: string) => void;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
@@ -263,7 +268,7 @@ export function createCatalogSync({
         ...catalog.sessions.map((summary) => {
           const existing = local.get(summary.id);
           if (!existing) {
-            return emptySavedSession(summary);
+            return emptySavedSession(summary, readSessionDraft?.(summary.id) ?? '');
           }
           if (existing.isDraft && isFirstSendActive(summary.id)) {
             return existing;

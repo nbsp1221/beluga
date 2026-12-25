@@ -136,6 +136,7 @@ test('projects Flue file parts onto user messages including attachment-only turn
     {
       id: 'msg-1',
       role: 'user',
+      submissionId: 'sub-1',
       text: '',
       attachments: [
         {

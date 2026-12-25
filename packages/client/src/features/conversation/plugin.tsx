@@ -11,6 +11,8 @@ import { createConversationViews } from './view-registry.js';
 import '../../transport/contract.js';
 import '../../workbench/contract.js';
 
+export { type DraftStorageAdapter, configureDraftStorage } from './data/draft-store.js';
+
 export function createConversationPlugin(connected: boolean): Plugin {
   return {
     id: 'conversation',

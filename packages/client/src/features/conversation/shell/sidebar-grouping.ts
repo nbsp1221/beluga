@@ -20,7 +20,9 @@ export function sameSidebarSessions(prev: readonly Session[], next: readonly Ses
       left.pinnedAt !== right.pinnedAt ||
       left.archivedAt !== right.archivedAt ||
       left.activeSubmissionId !== right.activeSubmissionId ||
-      left.completedSubmissionId !== right.completedSubmissionId
+      left.completedSubmissionId !== right.completedSubmissionId ||
+      left.compacting !== right.compacting ||
+      left.branching !== right.branching
     ) {
       return false;
     }
@@ -94,7 +96,11 @@ export function getSessionActivity(
 ) {
   const status = activity?.[session.id];
   return {
-    running: Boolean(status?.running || (session.id === currentId && session.activeSubmissionId)),
+    running: Boolean(
+      status?.running ||
+      session.compacting ||
+      (session.id === currentId && session.activeSubmissionId),
+    ),
     unread: Boolean(status?.unreadCompletion),
   };
 }

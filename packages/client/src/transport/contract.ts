@@ -8,6 +8,7 @@ export interface HostTransport {
   queryClient: QueryClient;
   prefix?: string;
   workspaceStorageKey?: string;
+  draftHostScope?: string;
   hostLabel?: string;
   sessionUrl?: (id: string) => string;
 }

@@ -28,6 +28,7 @@ import {
   Ellipsis,
   Eye,
   EyeOff,
+  GitFork,
   Hash,
   Link2,
   Pencil,
@@ -44,6 +45,7 @@ export interface SessionRowActions {
   onTogglePin?: (session: Session) => void;
   onMarkRead?: (session: Session) => void;
   onMarkUnread?: (session: Session) => void;
+  onBranch?: (session: Session) => void;
   onCopyLink?: (session: Session) => void;
   onExport?: (session: Session) => void;
   onArchive?: (session: Session) => void;
@@ -257,6 +259,16 @@ function SessionMenuItems({
       </DropdownMenuGroup>
       <DropdownMenuSeparator />
       <DropdownMenuGroup>
+        {actions?.onBranch && (
+          <DropdownMenuItem
+            className="touch-target"
+            disabled={running || Boolean(session.branching)}
+            onClick={() => actions.onBranch?.(session)}
+          >
+            <GitFork />
+            Branch chat
+          </DropdownMenuItem>
+        )}
         {actions?.onCopyLink ? (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger className="touch-target">

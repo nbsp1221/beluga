@@ -37,6 +37,7 @@ test('Chat keeps visible assistant parts in order and distinguishes unfinished t
     {
       id: 'turn:submission',
       role: 'assistant',
+      submissionId: 'submission',
       activity: { state: 'running' },
       parts: [
         { type: 'reasoning', id: 'response:1', text: 'Plan', streaming: false },

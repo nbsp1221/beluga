@@ -54,6 +54,7 @@ export async function createRemoteRuntime({
     runtime = await createProduct(true, {
       prefix,
       workspaceStorageKey: 'beluga:last-workspace:' + summary.identity,
+      draftHostScope: summary.identity,
       hostLabel: summary.label,
       plugins: [desktopPlugin],
       async fetchHost(input, init) {

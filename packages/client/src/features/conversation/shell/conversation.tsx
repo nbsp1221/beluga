@@ -5,6 +5,7 @@ import {
 } from '@workspace/protocol/host';
 import { Dialog } from '@workspace/ui/components/dialog';
 import { Tabs, TabsContent } from '@workspace/ui/components/tabs';
+import { toast } from '@workspace/ui/components/toast';
 import {
   type CSSProperties,
   useEffect,
@@ -188,6 +189,48 @@ function conversationViewSearch(current: URLSearchParams, view: string) {
   return next;
 }
 
+async function runSessionCompaction(client: ConversationClient, sessionId: string) {
+  if (!client.compactSession) {
+    return;
+  }
+  try {
+    const result = await client.compactSession(sessionId);
+    toast.add({ title: result.compacted ? 'Context compacted' : 'Nothing to compact yet' });
+  } catch (caught) {
+    toast.add({
+      type: 'error',
+      title:
+        caught instanceof Error && caught.message ? caught.message : 'Could not compact context.',
+    });
+  }
+}
+
+function resolveConversationPresetState(
+  session: Session,
+  workspace: { path?: string } | undefined,
+  catalog: ReturnType<AgentPresetsClient['getSnapshot']> | undefined,
+) {
+  const agentPresetId = session.agentPresetId;
+  const chosenPreset = catalog?.presets.find((preset) => preset.id === agentPresetId);
+  const selectedCapabilities = chosenPreset?.capabilities ?? [];
+  const missingCapability = selectedCapabilities.some(
+    (id) => !catalog?.capabilities.some((capability) => capability.id === id),
+  );
+  const needsFolder = Boolean(session.isDraft) && !workspace;
+  const presetError =
+    session.isDraft && missingCapability
+      ? 'A capability in this preset is unavailable.'
+      : undefined;
+  const activeCapabilities = session.isDraft
+    ? selectedCapabilities
+    : (session.agentPresetCapabilities ?? []);
+  const accessModes =
+    workspace?.path && catalog
+      ? availableAccessModes(catalog.capabilities, activeCapabilities)
+      : [];
+  return { agentPresetId, chosenPreset, needsFolder, presetError, activeCapabilities, accessModes };
+}
+
 export function Conversation({
   client,
   views,
@@ -319,25 +362,8 @@ export function Conversation({
     );
   }
 
-  const agentPresetId = session.agentPresetId;
-  const chosenPreset = catalog?.presets.find((preset) => preset.id === agentPresetId);
-  const selectedCapabilities = chosenPreset?.capabilities ?? [];
-  const missingCapability = selectedCapabilities.some(
-    (id) => !catalog?.capabilities.some((capability) => capability.id === id),
-  );
-  const needsFolder = Boolean(session.isDraft) && !workspace;
-  const presetError =
-    session.isDraft && missingCapability
-      ? 'A capability in this preset is unavailable.'
-      : undefined;
-
-  const activeCapabilities = session.isDraft
-    ? selectedCapabilities
-    : (session.agentPresetCapabilities ?? []);
-  const accessModes =
-    workspace?.path && catalog
-      ? availableAccessModes(catalog.capabilities, activeCapabilities)
-      : [];
+  const { agentPresetId, chosenPreset, needsFolder, presetError, activeCapabilities, accessModes } =
+    resolveConversationPresetState(session, workspace, catalog);
 
   const configure = (workspaceId: string | null, presetId?: string) =>
     client.setDraftConfiguration?.(session.id, workspaceId, presetId);
@@ -478,7 +504,18 @@ export function Conversation({
                   onModeChange={setMode}
                 />
               )}
-              <ConversationStatistics session={session} composerSeat={composerSeatRef} />
+              <ConversationStatistics
+                session={session}
+                composerSeat={composerSeatRef}
+                canCompact={
+                  Boolean(client.compactSession) &&
+                  !session.isDraft &&
+                  !session.archivedAt &&
+                  !session.activeSubmissionId
+                }
+                compacting={Boolean(session.compacting)}
+                onCompact={() => runSessionCompaction(client, session.id)}
+              />
             </div>
           </div>
         ) : (
