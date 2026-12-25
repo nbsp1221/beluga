@@ -61,6 +61,7 @@ export const AUTH_PATH = '/api/auth';
 export const DESKTOP_CONNECTIONS_PATH = '/api/desktop/connections';
 export const DESKTOP_NOTIFICATION_MODE_PATH = '/api/desktop/notification-mode';
 export const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
+export const DESKTOP_DRAFTS_PATH = '/api/desktop/drafts';
 export const desktopNotificationModeSchema = z.enum(['unfocused', 'always', 'off']);
 
 export type DesktopNotificationMode = z.infer<typeof desktopNotificationModeSchema>;
@@ -133,6 +134,8 @@ export const productRoutes = {
   },
   sendMessage: { method: 'POST', path: `${CONVERSATION_PATH}/:id` },
   abortConversation: { method: 'POST', path: `${CONVERSATION_PATH}/:id/abort` },
+  compactConversation: { method: 'POST', path: `${CONVERSATION_PATH}/:id/compact` },
+  branchConversation: { method: 'POST', path: `${CONVERSATION_PATH}/:id/branch` },
   setRunSettings: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/run-settings` },
   setAccessMode: { method: 'PUT', path: `${CONVERSATION_PATH}/:id/access-mode` },
   setDefaultAccessMode: { method: 'PUT', path: `${CONVERSATION_PATH}/default-access-mode` },
@@ -167,6 +170,32 @@ export const conversationActivitySchema = z.record(
 export type ConversationActivity = Partial<z.infer<typeof conversationActivitySchema>>;
 
 export const MANUAL_UNREAD_MARKER = 'manual';
+
+export const COMPACT_INSTRUCTIONS_MAX_CHARS = 2000;
+
+export const compactConversationInputSchema = z.strictObject({
+  instructions: z.string().trim().max(COMPACT_INSTRUCTIONS_MAX_CHARS).optional(),
+});
+
+export type CompactConversationInput = z.infer<typeof compactConversationInputSchema>;
+
+export const compactConversationResponseSchema = z.discriminatedUnion('compacted', [
+  z.object({ compacted: z.literal(true) }),
+  z.object({ compacted: z.literal(false), reason: z.literal('nothing-to-compact') }),
+]);
+
+export type CompactConversationResponse = z.infer<typeof compactConversationResponseSchema>;
+
+export const branchConversationInputSchema = z
+  .strictObject({
+    upToSubmissionId: z.string().min(1).max(128).optional(),
+    beforeSubmissionId: z.string().min(1).max(128).optional(),
+  })
+  .refine((value) => !(value.upToSubmissionId && value.beforeSubmissionId), {
+    message: 'Specify at most one branch boundary.',
+  });
+
+export type BranchConversationInput = z.infer<typeof branchConversationInputSchema>;
 
 export const acknowledgeConversationSchema = z.strictObject({
   submissionId: z.string().min(1).max(128),
@@ -695,6 +724,33 @@ export const desktopPreferencePatchSchema = z.strictObject({
 export type DesktopPreferenceKey = z.infer<typeof desktopPreferenceKeySchema>;
 export type DesktopPreferenceEntry = z.infer<typeof desktopPreferenceEntrySchema>;
 export type DesktopPreferencePatch = z.infer<typeof desktopPreferencePatchSchema>;
+
+export const DESKTOP_MAX_DRAFTS = 50;
+export const DESKTOP_DRAFT_MAX_CHARS = 32_768;
+
+export const desktopDraftKeySchema = z.string().regex(/^[^\s\0]{1,256}$/);
+
+export const desktopDraftValueSchema = z.strictObject({
+  text: z.string().min(1).max(DESKTOP_DRAFT_MAX_CHARS),
+  updatedAt: z.number().int().nonnegative(),
+});
+
+export const desktopDraftsMapSchema = z.record(desktopDraftKeySchema, desktopDraftValueSchema);
+
+export const desktopDraftPatchEntrySchema = z.strictObject({
+  key: desktopDraftKeySchema,
+  text: z.string().max(DESKTOP_DRAFT_MAX_CHARS).nullable(),
+  updatedAt: z.number().int().nonnegative().optional(),
+});
+
+export const desktopDraftPatchSchema = z.strictObject({
+  entries: z.array(desktopDraftPatchEntrySchema).min(1).max(DESKTOP_MAX_DRAFTS),
+});
+
+export type DesktopDraftValue = z.infer<typeof desktopDraftValueSchema>;
+export type DesktopDraftsMap = z.infer<typeof desktopDraftsMapSchema>;
+export type DesktopDraftPatchEntry = z.infer<typeof desktopDraftPatchEntrySchema>;
+export type DesktopDraftPatch = z.infer<typeof desktopDraftPatchSchema>;
 
 export type HostStatus = z.infer<typeof hostStatusSchema>;
 export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;

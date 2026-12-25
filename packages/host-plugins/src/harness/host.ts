@@ -1,6 +1,13 @@
 import type { Plugin } from '@workspace/runtime';
-import { init, useInitialData, useModel, useTool } from '@flue/runtime';
-import { sqlite, start } from '@flue/runtime/node';
+import {
+  SessionBusyError,
+  SubmissionAbortedError,
+  init,
+  useInitialData,
+  useModel,
+  useTool,
+} from '@flue/runtime';
+import { type Flue, sqlite, start } from '@flue/runtime/node';
 import { createAgentRouter } from '@flue/runtime/routing';
 import {
   CONVERSATION_PATH,
@@ -9,6 +16,8 @@ import {
   WORKSPACE_FOLDERS_PATH,
   accessModeInputSchema,
   availableAccessModes,
+  branchConversationInputSchema,
+  compactConversationInputSchema,
   createSessionSchema,
   productRoutes,
   runSettingsSchema,
@@ -34,6 +43,12 @@ import {
   firstSubmissionTitle,
   parseUserSubmission,
 } from './attachments.js';
+import {
+  BranchError,
+  branchConversationStream,
+  formatBranchTitle,
+  strictBranchAccessMode,
+} from './branch.js';
 import './contract.js';
 
 const initialData = v.object({ sessionId: v.string() });
@@ -87,8 +102,10 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       const app = new Hono();
       activity.mountRoutes(app);
       const admitting = new Map<string, number>();
+      const compacting = new Set<string>();
 
-      const isSessionBusy = (id: string) => activity.isRunning(id) || (admitting.get(id) ?? 0) > 0;
+      const isSessionBusy = (id: string) =>
+        activity.isRunning(id) || (admitting.get(id) ?? 0) > 0 || compacting.has(id);
 
       app.on(
         productRoutes.listConversations.method,
@@ -103,6 +120,17 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       );
 
       mountLifecycleRoutes(app, catalog, trajectory, activity, isSessionBusy);
+      mountControlRoutes({
+        app,
+        catalog,
+        providers,
+        capabilitiesById,
+        capabilityMetadata,
+        runtime,
+        activity,
+        compacting,
+        isSessionBusy,
+      });
 
       app.on(
         productRoutes.createConversation.method,
@@ -272,6 +300,12 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
               409,
             );
           }
+          if (compacting.has(id)) {
+            return c.json(
+              { error: 'Wait for context compaction to finish before sending a message.' },
+              409,
+            );
+          }
           const { message } = parsed;
           admitting.set(id, (admitting.get(id) ?? 0) + 1);
           let response: Response;
@@ -306,36 +340,7 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
         },
       );
 
-      app.on(productRoutes.readAttachment.method, productRoutes.readAttachment.path, async (c) => {
-        const response = await fetchPresetSession(c.req.param('id'), c.req.raw);
-        const headers = new Headers(response.headers);
-        headers.set('X-Content-Type-Options', 'nosniff');
-        headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-        if (response.ok) {
-          headers.set('Cache-Control', 'private, max-age=31536000, immutable');
-        }
-        return new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
-      });
-
-      const delegatedRoutes = [productRoutes.readConversation, productRoutes.abortConversation];
-      for (const { method, path } of delegatedRoutes) {
-        app.on(method, path, (c) => fetchPresetSession(c.req.param('id'), c.req.raw));
-      }
-      app.all(`${CONVERSATION_PATH}/:id/*`, (c) =>
-        fetchPresetSession(c.req.param('id'), c.req.raw),
-      );
-
-      function fetchPresetSession(id: string | undefined, request: Request) {
-        const session = id && catalog.findSession(id);
-        if (!session) {
-          return Response.json({ error: 'Unknown session' }, { status: 404 });
-        }
-        return presetRouter.fetch(request);
-      }
+      mountDelegatedPresetRoutes(app, catalog, presetRouter);
 
       context.onDispose(
         apiRoutes.register({
@@ -363,6 +368,248 @@ export function createHarnessHost(options: HarnessOptions): Plugin {
       });
     },
   };
+}
+
+function mountDelegatedPresetRoutes(
+  app: Hono,
+  catalog: WorkspaceCatalog,
+  presetRouter: { fetch(request: Request): Response | Promise<Response> },
+) {
+  function fetchPresetSession(id: string | undefined, request: Request) {
+    const session = id && catalog.findSession(id);
+    if (!session) {
+      return Response.json({ error: 'Unknown session' }, { status: 404 });
+    }
+    return presetRouter.fetch(request);
+  }
+
+  app.on(productRoutes.readAttachment.method, productRoutes.readAttachment.path, async (c) => {
+    const response = await fetchPresetSession(c.req.param('id'), c.req.raw);
+    const headers = new Headers(response.headers);
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    if (response.ok) {
+      headers.set('Cache-Control', 'private, max-age=31536000, immutable');
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  });
+
+  const delegatedRoutes = [productRoutes.readConversation, productRoutes.abortConversation];
+  for (const { method, path } of delegatedRoutes) {
+    app.on(method, path, (c) => fetchPresetSession(c.req.param('id'), c.req.raw));
+  }
+  app.all(`${CONVERSATION_PATH}/:id/*`, (c) => fetchPresetSession(c.req.param('id'), c.req.raw));
+}
+
+function mountControlRoutes({
+  app,
+  catalog,
+  providers,
+  capabilitiesById,
+  capabilityMetadata,
+  runtime,
+  activity,
+  compacting,
+  isSessionBusy,
+}: {
+  app: Hono;
+  catalog: WorkspaceCatalog;
+  providers: ModelProvidersService;
+  capabilitiesById: ReadonlyMap<string, AgentCapability>;
+  capabilityMetadata: Parameters<typeof availableAccessModes>[0];
+  runtime: Flue;
+  activity: ReturnType<typeof observeConversationActivity>;
+  compacting: Set<string>;
+  isSessionBusy: (sessionId: string) => boolean;
+}) {
+  app.on(
+    productRoutes.compactConversation.method,
+    productRoutes.compactConversation.path,
+    bodyLimit({ maxSize: 8192 }),
+    async (c) => {
+      const id = c.req.param('id');
+      const session = catalog.findSession(id);
+      if (!session) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      if (session.archivedAt) {
+        return c.json({ error: 'Restore this conversation before compacting it.' }, 409);
+      }
+      if (isSessionBusy(id)) {
+        return c.json({ error: 'Wait for the current response to finish before compacting.' }, 409);
+      }
+      let raw: unknown = {};
+      const bodyText = await c.req.text();
+      if (bodyText.trim()) {
+        try {
+          raw = JSON.parse(bodyText);
+        } catch {
+          return c.json({ error: 'Invalid compaction request.' }, 400);
+        }
+      }
+      const input = compactConversationInputSchema.safeParse(raw);
+      if (!input.success) {
+        return c.json({ error: 'Invalid compaction request.' }, 400);
+      }
+      if (!(await providers.supportsRunSettings(session.runSettings))) {
+        return c.json(
+          { error: 'Choose an available model and effort before compacting this conversation.' },
+          409,
+        );
+      }
+      if (session.agentPresetCapabilities.some((capId) => !capabilitiesById.has(capId))) {
+        return c.json({ error: 'A capability used by this preset is unavailable.' }, 503);
+      }
+      const latest = catalog.findSession(id);
+      if (!latest) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      if (latest.archivedAt) {
+        return c.json({ error: 'Restore this conversation before compacting it.' }, 409);
+      }
+      if (isSessionBusy(id)) {
+        return c.json({ error: 'Wait for the current response to finish before compacting.' }, 409);
+      }
+      compacting.add(id);
+      try {
+        const result = await runtime.compact(primaryAgentName, id, {
+          instructions: input.data.instructions || undefined,
+          signal: c.req.raw.signal,
+        });
+        return result.compacted
+          ? c.json({ compacted: true })
+          : c.json({ compacted: false, reason: 'nothing-to-compact' });
+      } catch (error) {
+        if (error instanceof SessionBusyError) {
+          return c.json(
+            { error: 'Wait for the current response to finish before compacting.' },
+            409,
+          );
+        }
+        if (error instanceof SubmissionAbortedError || c.req.raw.signal.aborted) {
+          return c.json({ error: 'Context compaction was cancelled.' }, 409);
+        }
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not compact this conversation.';
+        return c.json({ error: message }, 500);
+      } finally {
+        compacting.delete(id);
+      }
+    },
+  );
+
+  app.on(
+    productRoutes.branchConversation.method,
+    productRoutes.branchConversation.path,
+    bodyLimit({ maxSize: 4096 }),
+    async (c) => {
+      const id = c.req.param('id');
+      const source = catalog.findSession(id);
+      if (!source) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      if (isSessionBusy(id)) {
+        return c.json(
+          { error: 'Wait for the current response to finish before branching this conversation.' },
+          409,
+        );
+      }
+      let raw: unknown = {};
+      const bodyText = await c.req.text();
+      if (bodyText.trim()) {
+        try {
+          raw = JSON.parse(bodyText);
+        } catch {
+          return c.json({ error: 'Invalid branch request.' }, 400);
+        }
+      }
+      const input = branchConversationInputSchema.safeParse(raw);
+      if (!input.success) {
+        return c.json({ error: 'Invalid branch request.' }, 400);
+      }
+      const workspace = catalog.find(source.workspaceId);
+      if (!workspace) {
+        return c.json({ error: 'Restore this workspace before branching its conversations.' }, 409);
+      }
+      if (!(await catalog.canStartSession(workspace))) {
+        return c.json({ error: 'This workspace folder is no longer available on the Host.' }, 409);
+      }
+      const preset = catalog.sessionPreset(id);
+      if (!preset) {
+        return c.json({ error: 'The selected agent preset version is unavailable.' }, 409);
+      }
+      if (preset.capabilities.some((capId) => !capabilitiesById.has(capId))) {
+        return c.json({ error: 'A capability used by this preset is unavailable.' }, 503);
+      }
+      if (!(await providers.supportsRunSettings(source.runSettings))) {
+        return c.json(
+          { error: 'Choose an available model and effort before branching this conversation.' },
+          409,
+        );
+      }
+      const latest = catalog.findSession(id);
+      if (!latest) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      if (isSessionBusy(id)) {
+        return c.json(
+          { error: 'Wait for the current response to finish before branching this conversation.' },
+          409,
+        );
+      }
+
+      const branchId = crypto.randomUUID();
+      try {
+        await branchConversationStream({
+          streamStore: runtime.conversationStreamStore,
+          attachmentStore: runtime.attachmentStore,
+          agentName: primaryAgentName,
+          sourceId: id,
+          branchId,
+          upToSubmissionId: input.data.upToSubmissionId,
+          beforeSubmissionId: input.data.beforeSubmissionId,
+        });
+      } catch (error) {
+        if (error instanceof BranchError) {
+          return c.json({ error: error.message }, error.status);
+        }
+        throw error;
+      }
+
+      const finalSource = catalog.findSession(id);
+      if (!finalSource) {
+        return c.json({ error: 'Unknown session' }, 404);
+      }
+      if (!catalog.find(finalSource.workspaceId)) {
+        return c.json({ error: 'Restore this workspace before branching its conversations.' }, 409);
+      }
+      const allowedModes = availableAccessModes(capabilityMetadata, preset.capabilities);
+      const accessMode = strictBranchAccessMode(
+        finalSource.accessMode,
+        catalog.defaultAccessMode(),
+        allowedModes,
+      );
+      const created = catalog.createSession(
+        finalSource.workspaceId,
+        preset,
+        branchId,
+        finalSource.runSettings,
+        accessMode,
+      );
+      const branchTitle = formatBranchTitle(finalSource.title);
+      const summary = branchTitle
+        ? (catalog.updateSession(branchId, { title: branchTitle }) ?? created)
+        : created;
+      activity.refresh();
+      return c.json(summary, 201);
+    },
+  );
 }
 
 function sweepPendingDeletions(
