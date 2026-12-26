@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MCP_SERVERS_PATH } from './mcp.js';
 
 export const HOST_STATUS_PATH = '/api/status';
 export const workspaceInstructionsRootError = {
@@ -151,6 +152,12 @@ export const productRoutes = {
   connectCodex: { method: 'PUT', path: `${PROVIDERS_PATH}/openai-codex` },
   disconnectProvider: { method: 'DELETE', path: `${PROVIDERS_PATH}/:id` },
   setDefaultModel: { method: 'PUT', path: `${PROVIDERS_PATH}/default-model` },
+  listMcpServers: { method: 'GET', path: MCP_SERVERS_PATH },
+  createMcpServer: { method: 'POST', path: MCP_SERVERS_PATH },
+  updateMcpServer: { method: 'PUT', path: `${MCP_SERVERS_PATH}/:name` },
+  toggleMcpServer: { method: 'PATCH', path: `${MCP_SERVERS_PATH}/:name` },
+  reconnectMcpServer: { method: 'POST', path: `${MCP_SERVERS_PATH}/:name/reconnect` },
+  deleteMcpServer: { method: 'DELETE', path: `${MCP_SERVERS_PATH}/:name` },
   browseFolders: { method: 'GET', path: WORKSPACE_FOLDERS_PATH },
   listWorkspaceFiles: { method: 'GET', path: `${WORKSPACES_PATH}/:id/files` },
   addWorkspace: { method: 'POST', path: WORKSPACES_PATH },
@@ -818,4 +825,28 @@ export type ConnectProvider = z.infer<typeof connectProviderSchema>;
 export type ProviderConnection = z.infer<typeof providerSchema>;
 export type ProviderSettings = z.infer<typeof providerSettingsSchema>;
 
+export {
+  type McpServerCreate,
+  type McpServerCreateInput,
+  type McpServersResponse,
+  type McpServerStatus,
+  type McpServerSummary,
+  type McpServerToggle,
+  type McpServerUpdate,
+  type McpServerUpdateInput,
+  type McpToolSummary,
+  MCP_SERVERS_PATH,
+  mcpEnvKeySchema,
+  mcpHeaderKeySchema,
+  mcpHttpUrlSchema,
+  mcpServerCreateSchema,
+  mcpServerNameSchema,
+  mcpServersResponseSchema,
+  mcpServerStatusSchema,
+  mcpServerSummarySchema,
+  mcpServerToggleSchema,
+  mcpServerUpdateSchema,
+  mcpToolsCapabilityId,
+  mcpToolSummarySchema,
+} from './mcp.js';
 export { matchesRecord, payloadText, recordTitle, resultText } from './trajectory-search.js';
