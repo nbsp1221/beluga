@@ -1,3 +1,4 @@
+import type { SessionSummary } from '@workspace/protocol/host';
 import { v4 as uuid } from 'uuid';
 import type { WorkspaceClient } from '../../workspaces/contract.js';
 import type {
@@ -33,11 +34,13 @@ export function createDemoConversation(
         {
           id: 'sample-user',
           role: 'user',
+          submissionId: 'sample-turn-1',
           text: 'Explain how this project is organized.',
         },
         {
           id: 'sample-assistant',
           role: 'assistant',
+          submissionId: 'sample-turn-1',
           parts: [
             {
               type: 'text',
@@ -138,6 +141,65 @@ export function createDemoConversation(
       });
       return Promise.resolve();
     },
+    branchSession(id, options = {}) {
+      const snapshot = getSnapshot();
+      const source = snapshot.sessions.find((session) => session.id === id);
+      if (!source || source.isDraft) {
+        return Promise.reject(new Error('Only saved conversations can be branched.'));
+      }
+      let messages = source.messages;
+      if (options.upToSubmissionId) {
+        const lastIndex = messages.findLastIndex(
+          (item) => item.role !== 'context' && item.submissionId === options.upToSubmissionId,
+        );
+        if (lastIndex < 0) {
+          return Promise.reject(new Error('Target message was not found in this conversation.'));
+        }
+        messages = messages.slice(0, lastIndex + 1);
+      } else if (options.beforeSubmissionId) {
+        const firstIndex = messages.findIndex(
+          (item) => item.role !== 'context' && item.submissionId === options.beforeSubmissionId,
+        );
+        if (firstIndex < 0) {
+          return Promise.reject(new Error('Target message was not found in this conversation.'));
+        }
+        messages = messages.slice(0, firstIndex);
+      }
+      const branchedId = uuid();
+      const title = source.title ? `${source.title} (branch)` : 'New session (branch)';
+      const createdOrder = nextOrder++;
+      const branched: Session = {
+        ...source,
+        id: branchedId,
+        title,
+        isDraft: false,
+        pinnedAt: null,
+        archivedAt: null,
+        createdOrder,
+        messages,
+        draft: '',
+        draftAttachments: [],
+      };
+      publish({
+        ...snapshot,
+        sessions: [...snapshot.sessions, branched],
+      });
+      const summary: SessionSummary = {
+        id: branchedId,
+        workspaceId: branched.workspaceId ?? 'example',
+        title,
+        agentPresetId: branched.agentPresetId ?? 'coding',
+        agentPresetName: branched.agentPresetName ?? 'Coding',
+        agentPresetVersion: branched.agentPresetVersion ?? 1,
+        agentPresetCapabilities: [...(branched.agentPresetCapabilities ?? [])],
+        runSettings: branched.runSettings ?? { model: 'demo', effort: 'default' },
+        accessMode: branched.accessMode ?? 'read-only',
+        createdOrder,
+        pinnedAt: null,
+        archivedAt: null,
+      };
+      return Promise.resolve(summary);
+    },
     loadSessionMessages(id) {
       return Promise.resolve(
         getSnapshot().sessions.find((session) => session.id === id)?.messages ?? [],
@@ -218,6 +280,7 @@ export function createDemoConversation(
         const firstTitle =
           text.slice(0, 60) || attachments[0]?.filename?.slice(0, 60) || 'Attached file';
         const sentAt = Date.now();
+        const submissionId = uuid();
         return {
           ...session,
           title: session.messages.length ? session.title : firstTitle,
@@ -229,6 +292,7 @@ export function createDemoConversation(
             {
               id: uuid(),
               role: 'user',
+              submissionId,
               text,
               ...(attachments.length ? { attachments } : {}),
               sentAt,
@@ -236,6 +300,7 @@ export function createDemoConversation(
             {
               id: uuid(),
               role: 'assistant',
+              submissionId,
               parts: [{ type: 'text', id: 'reply', text: 'Message received.', streaming: false }],
               completedAt: sentAt,
             },

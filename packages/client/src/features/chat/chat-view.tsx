@@ -24,6 +24,7 @@ import {
 import { ContextLine } from './context-line.js';
 import { MessageActions } from './message-actions.js';
 import { MessageAttachments } from './message-attachments.js';
+import { UserMessageEditor } from './user-message-editor.js';
 
 const fontScaleClasses: Record<ChatFontSize, string> = {
   small: 'text-[0.8125rem] leading-5.5',
@@ -42,11 +43,15 @@ export function ChatView({
   active = true,
   activity,
   onRetry,
+  onBranch,
+  onEditAndBranch,
 }: {
   session: Session;
   active?: boolean;
   activity?: ConversationClient['activity'];
   onRetry?: (text: string) => Promise<void>;
+  onBranch?: (options: { upToSubmissionId?: string; beforeSubmissionId?: string }) => Promise<void>;
+  onEditAndBranch?: (beforeSubmissionId: string, editedText: string) => Promise<void>;
 }) {
   const fontSize = useChatFontSize();
   const workDetails = useWorkDetails();
@@ -54,9 +59,16 @@ export function ChatView({
   const fontClassName = fontScaleClasses[fontSize];
   const latestMessage = session.messages.findLast(({ role }) => role !== 'context');
   const [today, setToday] = useState(() => new Date());
+  const [editingTarget, setEditingTarget] = useState<{
+    sessionId: string;
+    messageId: string;
+  } | null>(null);
   const retrying = Boolean(session.retrying);
   const retryBlocked = Boolean(
-    session.savingDraft || session.savingRunSettings || session.savingAccessMode,
+    session.savingDraft ||
+    session.savingRunSettings ||
+    session.savingAccessMode ||
+    session.compacting,
   );
   const { id, completedSubmissionId } = session;
   const snapshot = useSyncExternalStore(
@@ -65,6 +77,14 @@ export function ChatView({
   );
   const unreadCompletion = snapshot?.[id]?.unreadCompletion;
   const isRunning = Boolean(session.activeSubmissionId || snapshot?.[id]?.running);
+  const canBranch = Boolean(
+    onBranch && !session.isDraft && !session.archivedAt && !isRunning && !session.compacting,
+  );
+  const branchDisabled = Boolean(session.branching);
+  const editingMessageId =
+    canBranch && onEditAndBranch && editingTarget?.sessionId === session.id
+      ? editingTarget.messageId
+      : null;
 
   useEffect(() => {
     if (!active || !unreadCompletion || unreadCompletion !== completedSubmissionId || !activity) {
@@ -166,6 +186,21 @@ export function ChatView({
       }
     : undefined;
 
+  const handleBranch = (options: { upToSubmissionId?: string; beforeSubmissionId?: string }) => {
+    if (!onBranch || branchDisabled) {
+      return;
+    }
+    void onBranch(options).catch((caught: unknown) => {
+      toast.add({
+        type: 'error',
+        title:
+          caught instanceof Error && caught.message
+            ? caught.message
+            : 'Could not branch this conversation.',
+      });
+    });
+  };
+
   return (
     <MessageScrollerProvider key={session.id} defaultScrollPosition="end" autoScroll>
       <MessageScroller>
@@ -195,21 +230,61 @@ export function ChatView({
                           {message.attachments?.length ? (
                             <MessageAttachments attachments={message.attachments} />
                           ) : null}
-                          {message.text && (
-                            <Bubble variant="muted" align="end">
-                              <BubbleContent>
-                                <p className={cn('break-words whitespace-pre-wrap', fontClassName)}>
-                                  {message.text}
-                                </p>
-                              </BubbleContent>
-                            </Bubble>
+                          {editingMessageId === message.id &&
+                          message.submissionId &&
+                          !message.joined &&
+                          onEditAndBranch ? (
+                            <UserMessageEditor
+                              initialText={message.text}
+                              disabled={branchDisabled}
+                              onCancel={() => setEditingTarget(null)}
+                              onSave={async (editedText) => {
+                                if (!message.submissionId) {
+                                  return;
+                                }
+                                await onEditAndBranch(message.submissionId, editedText);
+                                setEditingTarget(null);
+                              }}
+                            />
+                          ) : (
+                            <>
+                              {message.text && (
+                                <Bubble variant="muted" align="end">
+                                  <BubbleContent>
+                                    <p
+                                      className={cn(
+                                        'break-words whitespace-pre-wrap',
+                                        fontClassName,
+                                      )}
+                                    >
+                                      {message.text}
+                                    </p>
+                                  </BubbleContent>
+                                </Bubble>
+                              )}
+                              <MessageActions
+                                role="user"
+                                text={message.text}
+                                timestamp={message.sentAt}
+                                today={today}
+                                onEdit={
+                                  canBranch &&
+                                  onEditAndBranch &&
+                                  message.submissionId &&
+                                  !message.joined &&
+                                  message.text &&
+                                  !message.attachments?.length
+                                    ? () =>
+                                        setEditingTarget({
+                                          sessionId: session.id,
+                                          messageId: message.id,
+                                        })
+                                    : undefined
+                                }
+                                editDisabled={branchDisabled}
+                              />
+                            </>
                           )}
-                          <MessageActions
-                            role="user"
-                            text={message.text}
-                            timestamp={message.sentAt}
-                            today={today}
-                          />
                         </>
                       ) : (
                         <AssistantResponse
@@ -225,6 +300,12 @@ export function ChatView({
                           onRetry={message === latestMessage ? handleRetry : undefined}
                           retrying={retrying}
                           retryDisabled={retryBlocked}
+                          onBranch={
+                            canBranch && message.submissionId
+                              ? () => handleBranch({ upToSubmissionId: message.submissionId })
+                              : undefined
+                          }
+                          branchDisabled={branchDisabled}
                         />
                       )}
                     </MessageContent>

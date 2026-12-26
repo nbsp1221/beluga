@@ -19,6 +19,7 @@ const connectionsBase = '/api/desktop/connections';
 const DESKTOP_NOTIFY_PATH = '/api/desktop/notify';
 const DESKTOP_EVENTS_PATH = '/api/desktop/events';
 const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
+const DESKTOP_DRAFTS_PATH = '/api/desktop/drafts';
 const maxPreferenceBatch = 41;
 const validToken = '00112233-4455-6677-8899-aabbccddeeff';
 
@@ -1162,4 +1163,114 @@ test('desktop preferences accept 255-char SSH remote identities and preserve tou
   expect(reloaded[longRemoteKey]).toBe('ws-long');
   expect(reloaded['beluga:last-workspace:ssh://host-2:8917']).toBeUndefined();
   expect(reloaded['beluga:last-workspace:ssh://host-33:8917']).toBe('ws-33');
+});
+
+test('desktop drafts persist across port changes with Origin CSRF guard, LRU 50 cap, 32 KiB validation, delete, and corrupt recovery', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-drafts-'));
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+  const controller1 = new AbortController();
+  onTestFinished(() => controller1.abort());
+
+  const makeBridge = (origin: string, signal: AbortSignal) =>
+    createDesktopBridge({
+      dataDir,
+      localOrigin: origin,
+      authenticate: () => true,
+      emitNotify: () => Promise.resolve(),
+      signal,
+    });
+
+  const bridge1 = makeBridge(desktopOrigin, controller1.signal);
+
+  const patch = (
+    bridge: ReturnType<typeof makeBridge>,
+    origin: string,
+    entries: { key: string; text: string | null; updatedAt?: number }[],
+    headerOrigin = origin,
+  ) =>
+    bridge.handle(
+      new Request(`${origin}${DESKTOP_DRAFTS_PATH}`, {
+        method: 'PATCH',
+        headers: { 'Origin': headerOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries }),
+      }),
+    );
+
+  // Rejects mismatched Origin (CSRF) and oversized draft (>32 KiB).
+  expect(
+    (
+      await patch(
+        bridge1,
+        desktopOrigin,
+        [{ key: 'local:session:s1', text: 'hi', updatedAt: 1 }],
+        'http://evil.example',
+      )
+    )?.status,
+  ).toBe(403);
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:s1', text: 'a'.repeat(32_769), updatedAt: 1 },
+      ])
+    )?.status,
+  ).toBe(400);
+  // Multi-byte UTF-8 draft exceeding 32,768 bytes (15,000 Korean chars = 45,000 bytes) is rejected; <= 32,768 bytes succeeds.
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:s1', text: '한'.repeat(15_000), updatedAt: 1 },
+      ])
+    )?.status,
+  ).toBe(400);
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:utf8-ok', text: '한'.repeat(10_922), updatedAt: 1 },
+      ])
+    )?.status,
+  ).toBe(200);
+  expect(
+    (await patch(bridge1, desktopOrigin, [{ key: 'local:session:utf8-ok', text: null }]))?.status,
+  ).toBe(200);
+
+  // Persist host-scoped drafts, delete one via null, and verify LRU 50 eviction.
+  expect(
+    (
+      await patch(bridge1, desktopOrigin, [
+        { key: 'local:session:s1', text: 'local draft', updatedAt: 10 },
+        { key: 'remote-1:session:s1', text: 'remote draft', updatedAt: 20 },
+      ])
+    )?.status,
+  ).toBe(200);
+  expect(
+    (await patch(bridge1, desktopOrigin, [{ key: 'local:session:s1', text: null }]))?.status,
+  ).toBe(200);
+
+  const manyEntries = Array.from({ length: 50 }, (_, index) => ({
+    key: `local:session:lru-${index}`,
+    text: `draft-${index}`,
+    updatedAt: 100 + index,
+  }));
+  expect((await patch(bridge1, desktopOrigin, manyEntries))?.status).toBe(200);
+
+  // Restart on a different random loopback port: desktop-drafts.json persists independently of origin.
+  const newOrigin = 'http://127.0.0.1:45681';
+  const controller2 = new AbortController();
+  onTestFinished(() => controller2.abort());
+  const bridge2 = makeBridge(newOrigin, controller2.signal);
+  const reloadedRes = await bridge2.handle(new Request(`${newOrigin}${DESKTOP_DRAFTS_PATH}`));
+  expect(reloadedRes?.status).toBe(200);
+  const reloaded = readJsonRecord(await reloadedRes?.json());
+  expect(Object.keys(reloaded)).toHaveLength(50);
+  expect(reloaded['local:session:s1']).toBeUndefined();
+  expect(reloaded['remote-1:session:s1']).toBeUndefined();
+  expect(readJsonRecord(reloaded['local:session:lru-49']).text).toBe('draft-49');
+
+  // Corrupt JSON recovers cleanly to {}.
+  await writeFile(join(dataDir, 'desktop-drafts.json'), '{corrupt', 'utf8');
+  const corruptRes = await bridge2.handle(new Request(`${newOrigin}${DESKTOP_DRAFTS_PATH}`));
+  expect(corruptRes?.status).toBe(200);
+  expect(await corruptRes?.json()).toEqual({});
 });

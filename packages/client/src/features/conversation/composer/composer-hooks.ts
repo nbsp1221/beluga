@@ -3,9 +3,12 @@ import type {
   ModelOption,
   RunSettings,
 } from '@workspace/protocol/host';
+import { toast } from '@workspace/ui/components/toast';
 import { type ClipboardEvent, type DragEvent, useRef, useState } from 'react';
 import type { ConversationClient, Session } from '../contract.js';
 import type { BusySendBehavior } from '../data/busy-send-preference.js';
+
+const COMPACT_COMMAND_PATTERN = /^\/compact(?:\s+([\s\S]*))?$/i;
 
 export function useComposerSubmission({
   client,
@@ -34,13 +37,14 @@ export function useComposerSubmission({
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
   const submitting = localSubmitting || Boolean(session.submittingDraft);
+  const compacting = Boolean(session.compacting);
   const submissionId = session.activeSubmissionId;
   const stopRun = client.stop;
   const canStop = Boolean(stopRun && submissionId);
   const hasDraft = Boolean(session.draft.trim()) || attachmentsCount > 0;
-  const sendingBlocked = blocked || settingsSaving || accessSaving || needsModel;
+  const sendingBlocked = blocked || settingsSaving || accessSaving || needsModel || compacting;
   const showStopAction = canStop || stopping;
-  const showProgress = stopping || (submitting && !canStop);
+  const showProgress = stopping || compacting || (submitting && !canStop);
 
   const stop = async () => {
     if (!stopRun || !submissionId || stopping) {
@@ -68,6 +72,55 @@ export function useComposerSubmission({
       }
       setError('Write a message or attach a file before sending.');
       editorRef.current?.focus();
+      return;
+    }
+
+    const trimmedDraft = session.draft.trim();
+    const compactMatch = COMPACT_COMMAND_PATTERN.exec(trimmedDraft);
+    if (compactMatch) {
+      if (attachmentsCount > 0) {
+        setError('Remove attachments before running /compact.');
+        editorRef.current?.focus();
+        return;
+      }
+      if (!client.compactSession) {
+        setError('Context compaction is not available in this mode.');
+        editorRef.current?.focus();
+        return;
+      }
+      if (session.isDraft) {
+        setError('Send a message before compacting context.');
+        editorRef.current?.focus();
+        return;
+      }
+      if (canStop) {
+        setError('Wait for the current response to finish before compacting.');
+        editorRef.current?.focus();
+        return;
+      }
+      const submittedDraft = session.draft;
+      const instructions = compactMatch[1]?.trim() || undefined;
+      setLocalSubmitting(true);
+      setError('');
+      try {
+        const result = await client.compactSession(session.id, instructions);
+        const latest = client.getSnapshot().sessions.find((item) => item.id === session.id);
+        if (latest?.draft === submittedDraft) {
+          client.setDraft(session.id, '');
+        }
+        toast.add({
+          title: result.compacted ? 'Context compacted' : 'Nothing to compact yet',
+        });
+      } catch (caught) {
+        setError(
+          caught instanceof Error && caught.message
+            ? caught.message
+            : 'Could not compact context. Try again.',
+        );
+      } finally {
+        setLocalSubmitting(false);
+        editorRef.current?.focus();
+      }
       return;
     }
 

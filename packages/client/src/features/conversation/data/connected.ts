@@ -2,11 +2,8 @@ import { QueryClient } from '@tanstack/query-core';
 import {
   AGENT_SKILLS_PATH,
   type AccessMode,
-  CONVERSATION_PATH,
   type SessionSummary,
   WORKSPACES_PATH,
-  accessModeInputSchema,
-  runSettingsSchema,
   skillListingSchema,
   workspaceFileListingSchema,
 } from '@workspace/protocol/host';
@@ -30,9 +27,12 @@ import {
 } from './catalog-sync.js';
 import {
   createDraftAttachmentActions,
+  createSessionControlActions,
   createSessionLifecycleActions,
+  createSessionSettingsActions,
 } from './connected-actions.js';
 import { createDraftLockState, createSubmissionClient } from './connected-submission.js';
+import { createDraftPersistence } from './draft-store.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
 
 export { loadConversationCatalog };
@@ -44,6 +44,7 @@ export interface ConnectedConversationOptions {
   queryClient?: QueryClient;
   prefix?: string;
   workspaceStorageKey?: string;
+  draftHostScope?: string;
   sessionUrl?: (id: string) => string;
   sessions: readonly SessionSummary[];
   defaultAccessMode?: AccessMode;
@@ -61,6 +62,7 @@ export function createConnectedConversation({
   }),
   prefix,
   workspaceStorageKey = 'beluga:last-workspace',
+  draftHostScope = 'local',
   sessionUrl,
   sessions,
   defaultAccessMode = 'read-only',
@@ -69,6 +71,7 @@ export function createConnectedConversation({
   modelProviders,
 }: ConnectedConversationOptions): ConversationClient {
   let lastWorkspaceId = readPreference(workspaceStorageKey);
+  const drafts = createDraftPersistence(draftHostScope, signal);
 
   const rememberWorkspace = (id: string | null) => {
     if (!id) {
@@ -88,21 +91,28 @@ export function createConnectedConversation({
     );
   };
 
-  function draftSession(workspaceId: string | null): Session {
+  function createDraftSession(workspaceId: string | null, draft = ''): Session {
     return {
       id: uuid(),
       workspaceId,
       title: null,
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
       isDraft: true,
-      draft: '',
+      draft,
       draftAttachments: [],
       messages: [],
     };
   }
 
-  const savedSessions = sessions.map(emptySavedSession);
-  const initial = draftSession(preferredWorkspace(savedSessions));
+  const initialReader = drafts.createReader();
+  const savedSessions = sessions.map((summary) =>
+    emptySavedSession(summary, initialReader.readSessionDraft(summary.id)),
+  );
+  const initial = createDraftSession(
+    preferredWorkspace(savedSessions),
+    initialReader.readNewChatDraft(),
+  );
+  let draftWriterId: string | null = initial.draft ? initial.id : null;
   const { getSnapshot, publish, subscribe } = createStore<ConversationSnapshot>({
     sessions: [initial, ...savedSessions],
     defaultAccessMode,
@@ -110,8 +120,6 @@ export function createConnectedConversation({
   const activity = createConversationActivity(signal, fetchHost, request);
   const draftBindings: DraftBindings = new Map();
   const usageEtags = new Map<string, string | null>();
-  const pendingRunSettings = new Map<string, number>();
-  const pendingAccessMode = new Map<string, number>();
 
   const invalidateModelUsage = (id: string) => {
     usageEtags.delete(id);
@@ -140,12 +148,29 @@ export function createConnectedConversation({
 
   let activeObservation: { id: string; refresh(): void } | undefined;
   let clearSubmissionSession: ((id: string) => void) | undefined;
+  let clearControlSession: ((id: string) => void) | undefined;
+  let clearSettingsSession: ((id: string) => void) | undefined;
+
+  const commitDraft = (id: string, draftText: string) => {
+    if (draftText) {
+      drafts.setSessionDraft(id, draftText);
+    }
+    if (draftWriterId === id) {
+      draftWriterId = null;
+      drafts.clearNewChatDraft();
+    }
+  };
 
   const clearRemovedSession = (id: string) => {
     usageEtags.delete(id);
-    pendingRunSettings.delete(id);
-    pendingAccessMode.delete(id);
+    drafts.clearSessionDraft(id);
+    if (draftWriterId === id) {
+      draftWriterId = null;
+      drafts.clearNewChatDraft();
+    }
+    clearSettingsSession?.(id);
     clearSubmissionSession?.(id);
+    clearControlSession?.(id);
     if (activeObservation?.id === id) {
       activeObservation = undefined;
     }
@@ -163,6 +188,8 @@ export function createConnectedConversation({
     isFirstSendLocked: draftLock.isLocked,
     getBoundAccessMode: draftLock.getBoundAccessMode,
     invalidateModelUsage,
+    createDraftReader: () => drafts.createReader(),
+    onDraftCommitted: commitDraft,
     onSessionRemoved: clearRemovedSession,
     getSnapshot,
     publish,
@@ -171,6 +198,12 @@ export function createConnectedConversation({
   activity.subscribe(() => void catalogSync.refreshOnActivity());
 
   const connect = (id: string) => connectConversation(id, fetchHost, prefix);
+
+  const refreshActive = (id: string) => {
+    if (activeObservation?.id === id) {
+      activeObservation.refresh();
+    }
+  };
 
   const submission = createSubmissionClient({
     signal,
@@ -184,15 +217,36 @@ export function createConnectedConversation({
     agentPresets,
     modelProviders,
     onSessionCreated: () => catalogSync.markMutated(),
+    onDraftCommitted: commitDraft,
+    onDraftCleared: (id) => drafts.clearSessionDraft(id),
+    onDraftRestored: (id, text) => drafts.setSessionDraft(id, text),
     refreshCatalog: () => catalogSync.refreshCatalog(),
-    refreshActive: (id) => {
-      if (activeObservation?.id === id) {
-        activeObservation.refresh();
-      }
-    },
+    refreshActive,
   });
 
   clearSubmissionSession = submission.clearSession;
+
+  const controlActions = createSessionControlActions({
+    request,
+    getSnapshot,
+    publish,
+    update,
+    catalogSync,
+    invalidateModelUsage,
+    refreshActive,
+  });
+  clearControlSession = controlActions.clearSession;
+
+  const settingsActions = createSessionSettingsActions({
+    request,
+    draftBindings,
+    getSnapshot,
+    publish,
+    update,
+    catalogSync,
+    invalidateModelUsage,
+  });
+  clearSettingsSession = settingsActions.clearSession;
 
   const draftAttachmentActions = createDraftAttachmentActions(
     signal,
@@ -223,7 +277,8 @@ export function createConnectedConversation({
     listWorkspaceFiles: (workspaceId, query, requestSignal) =>
       listConnectedWorkspaceFiles(workspaceId, query, signal, request, requestSignal),
     createSession(workspaceId) {
-      const session = draftSession(workspaceId ?? preferredWorkspace(getSnapshot().sessions));
+      const targetWorkspaceId = workspaceId ?? preferredWorkspace(getSnapshot().sessions);
+      const session = createDraftSession(targetWorkspaceId);
       rememberWorkspace(session.workspaceId);
       const snapshot = getSnapshot();
       publish({ ...snapshot, sessions: [session, ...snapshot.sessions] });
@@ -248,67 +303,31 @@ export function createConnectedConversation({
             : undefined,
       }));
     },
-    async setRunSettings(id, settings) {
-      const session = getSnapshot().sessions.find((item) => item.id === id);
-      if (!session || session.savingDraft) {
-        return;
-      }
-      const runSettings = session.isDraft
-        ? settings
-        : await runSessionSettingMutation(pendingRunSettings, 'savingRunSettings', id, update, () =>
-            request(
-              `${CONVERSATION_PATH}/${encodeURIComponent(id)}/run-settings`,
-              settings,
-              'PUT',
-            ).then((result) => runSettingsSchema.parse(result)),
-          );
-      if (!session.isDraft) {
-        catalogSync.markMutated();
-      }
-      update(id, (item) => {
-        if (item.runSettings?.model === runSettings.model) {
-          return { ...item, runSettings };
-        }
-        invalidateModelUsage(id);
-        return {
-          ...item,
-          runSettings,
-          usage: item.usage && { ...item.usage, context: undefined },
-        };
-      });
-    },
-    async setAccessMode(id, mode) {
-      const session = getSnapshot().sessions.find((item) => item.id === id);
-      if (!session || session.savingDraft || draftBindings.has(id)) {
-        return;
-      }
-      const accessMode = session.isDraft
-        ? mode
-        : await runSessionSettingMutation(pendingAccessMode, 'savingAccessMode', id, update, () =>
-            request(
-              `${CONVERSATION_PATH}/${encodeURIComponent(id)}/access-mode`,
-              { mode },
-              'PUT',
-            ).then((result) => accessModeInputSchema.parse(result).mode),
-          );
-      if (!session.isDraft) {
-        catalogSync.markMutated();
-      }
-      update(id, (item) => ({ ...item, accessMode }));
-    },
-    async setDefaultAccessMode(mode) {
-      const saved = accessModeInputSchema.parse(
-        await request(`${CONVERSATION_PATH}/default-access-mode`, { mode }, 'PUT'),
-      ).mode;
-      catalogSync.markMutated();
-      const snapshot = getSnapshot();
-      publish({ ...snapshot, defaultAccessMode: saved });
-    },
+    setRunSettings: settingsActions.setRunSettings,
+    setAccessMode: settingsActions.setAccessMode,
+    setDefaultAccessMode: settingsActions.setDefaultAccessMode,
     ...lifecycleActions,
+    compactSession: controlActions.compactSession,
+    branchSession: controlActions.branchSession,
     ...(sessionUrl ? { sessionUrl } : {}),
     loadSessionMessages: (id) => loadConnectedSessionMessages(id, getSnapshot, connect, signal),
     setDraft(id, draft) {
+      const target = getSnapshot().sessions.find((session) => session.id === id);
       update(id, (session) => ({ ...session, draft }));
+      if (!target) {
+        return;
+      }
+      if (!target.isDraft) {
+        drafts.setSessionDraft(id, draft);
+        return;
+      }
+      if (draft) {
+        draftWriterId = id;
+        drafts.setNewChatDraft(draft);
+      } else if (draftWriterId === id) {
+        draftWriterId = null;
+        drafts.clearNewChatDraft();
+      }
     },
     ...draftAttachmentActions,
     observeSession(id) {
@@ -390,31 +409,6 @@ async function listConnectedWorkspaceFiles(
       AbortSignal.any([signal, requestSignal]),
     ),
   );
-}
-
-async function runSessionSettingMutation<T>(
-  pending: Map<string, number>,
-  field: 'savingRunSettings' | 'savingAccessMode',
-  id: string,
-  update: UpdateSession,
-  run: () => Promise<T>,
-): Promise<T> {
-  const nextCount = (pending.get(id) ?? 0) + 1;
-  pending.set(id, nextCount);
-  if (nextCount === 1) {
-    update(id, (item) => (item[field] ? item : { ...item, [field]: true }));
-  }
-  try {
-    return await run();
-  } finally {
-    const remaining = (pending.get(id) ?? 1) - 1;
-    if (remaining <= 0) {
-      pending.delete(id);
-      update(id, (item) => (item[field] ? { ...item, [field]: false } : item));
-    } else {
-      pending.set(id, remaining);
-    }
-  }
 }
 
 function loadConnectedSessionMessages(

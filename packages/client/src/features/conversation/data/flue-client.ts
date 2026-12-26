@@ -130,12 +130,20 @@ export function conversationMessages(
             ]
           : [],
       );
+      const joined = Boolean(
+        message.submissionId &&
+        ((result?.answeredBySubmissionId &&
+          result.answeredBySubmissionId !== message.submissionId) ||
+          (result?.outcome === 'completed' && !responses.has(message.submissionId))),
+      );
       const rows: Message[] =
         text || attachments.length
           ? [
               {
                 id: message.id,
                 role: 'user',
+                submissionId: message.submissionId,
+                ...(joined ? { joined: true } : {}),
                 text,
                 ...(attachments.length ? { attachments } : {}),
                 sentAt: captureTime(message.timestamp),
@@ -148,7 +156,13 @@ export function conversationMessages(
         message.submissionId &&
         !responses.has(message.submissionId)
       ) {
-        rows.push({ id: responseId, role: 'assistant', parts: [], activity });
+        rows.push({
+          id: responseId,
+          role: 'assistant',
+          submissionId: message.submissionId,
+          parts: [],
+          activity,
+        });
       }
       return rows;
     }
@@ -203,6 +217,7 @@ export function conversationMessages(
           {
             id: responseId,
             role: 'assistant',
+            submissionId: message.submissionId,
             parts,
             activity,
             completedAt: result?.outcome === 'completed' ? endedAt : undefined,

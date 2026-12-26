@@ -13,7 +13,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@workspace/ui/components/tooltip';
-import { Database, Gauge } from 'lucide-react';
+import { Database, Gauge, Minimize2 } from 'lucide-react';
 import { type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from 'react';
 import type { Session } from '../contract.js';
 
@@ -205,9 +205,15 @@ function ContextComposition({
 export function ConversationStatistics({
   session,
   composerSeat,
+  canCompact = false,
+  compacting = false,
+  onCompact,
 }: {
   session: Pick<Session, 'usage' | 'runSettings'>;
   composerSeat: RefObject<HTMLDivElement | null>;
+  canCompact?: boolean;
+  compacting?: boolean;
+  onCompact?: () => Promise<void>;
 }) {
   const [open, setOpen] = useState<Statistic>();
   const usage = session.usage;
@@ -221,12 +227,22 @@ export function ConversationStatistics({
   if (open !== visibleOpen) {
     setOpen(visibleOpen);
   }
-  if (!usage?.turns) {
+  const isCompacting = compacting || context?.status === 'compacting';
+  if (!usage?.turns && !isCompacting) {
     return null;
   }
 
-  const { turns, steps, modelMs, toolMs, averageFirstOutputMs, outputTokensPerSecond } = usage;
-  const { tokens, input, output, cacheRead, cacheWrite } = usage;
+  const turns = usage?.turns ?? 0;
+  const steps = usage?.steps ?? 0;
+  const modelMs = usage?.modelMs ?? null;
+  const toolMs = usage?.toolMs ?? null;
+  const averageFirstOutputMs = usage?.averageFirstOutputMs ?? null;
+  const outputTokensPerSecond = usage?.outputTokensPerSecond ?? null;
+  const tokens = usage?.tokens ?? 0;
+  const input = usage?.input ?? 0;
+  const output = usage?.output ?? 0;
+  const cacheRead = usage?.cacheRead ?? 0;
+  const cacheWrite = usage?.cacheWrite ?? 0;
   const promptTokens = input + cacheRead + cacheWrite;
   const cacheHit = promptTokens > 0 ? Math.round((cacheRead / promptTokens) * 100) : null;
   const activity = `${turns} ${turns === 1 ? 'turn' : 'turns'} · ${steps} ${steps === 1 ? 'step' : 'steps'}`;
@@ -272,29 +288,31 @@ export function ConversationStatistics({
   return (
     <TooltipProvider delay={200}>
       <div className="mt-1 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-2 text-xs text-muted-foreground tabular-nums">
-        <StatisticButton
-          id="activity"
-          title="Session statistics"
-          reading={activity}
-          secondaryReading={speed ?? undefined}
-          hint={
-            timings
-              .slice(0, 2)
-              .map(([label, value]) => `${label} ${value}`)
-              .join(' · ') || 'Turns and model requests'
-          }
-          icon={<Gauge className="size-3.5" aria-hidden="true" />}
-          open={visibleOpen === 'activity'}
-          onOpenChange={changeOpen}
-        >
-          <MetricRows
-            rows={[
-              ['Turns', exact.format(turns)],
-              ['Model requests', exact.format(steps)],
-              ...timings,
-            ]}
-          />
-        </StatisticButton>
+        {turns > 0 && (
+          <StatisticButton
+            id="activity"
+            title="Session statistics"
+            reading={activity}
+            secondaryReading={speed ?? undefined}
+            hint={
+              timings
+                .slice(0, 2)
+                .map(([label, value]) => `${label} ${value}`)
+                .join(' · ') || 'Turns and model requests'
+            }
+            icon={<Gauge className="size-3.5" aria-hidden="true" />}
+            open={visibleOpen === 'activity'}
+            onOpenChange={changeOpen}
+          >
+            <MetricRows
+              rows={[
+                ['Turns', exact.format(turns)],
+                ['Model requests', exact.format(steps)],
+                ...timings,
+              ]}
+            />
+          </StatisticButton>
+        )}
         {tokens > 0 && (
           <StatisticButton
             id="tokens"
@@ -309,7 +327,7 @@ export function ConversationStatistics({
             <MetricRows rows={tokenRows} />
           </StatisticButton>
         )}
-        {context?.status === 'compacting' && <span role="status">Compacting context…</span>}
+        {isCompacting && <span role="status">Compacting context…</span>}
         {contextAvailable && (
           <StatisticButton
             id="context"
@@ -329,6 +347,25 @@ export function ConversationStatistics({
             </div>
             <Progress value={percent} aria-label="Context used" />
             {context.estimatedTokens && <ContextComposition counts={context.estimatedTokens} />}
+            {canCompact && onCompact && (
+              <>
+                <Separator />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="w-full"
+                  disabled={isCompacting}
+                  onClick={() => {
+                    setOpen(undefined);
+                    void onCompact();
+                  }}
+                >
+                  <Minimize2 aria-hidden="true" />
+                  {isCompacting ? 'Compacting…' : 'Compact context'}
+                </Button>
+              </>
+            )}
           </StatisticButton>
         )}
       </div>

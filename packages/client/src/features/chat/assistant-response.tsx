@@ -32,6 +32,8 @@ export function AssistantResponse({
   onRetry,
   retrying = false,
   retryDisabled = false,
+  onBranch,
+  branchDisabled = false,
 }: {
   parts: readonly AssistantMessagePart[];
   activity?: TurnActivity;
@@ -45,6 +47,8 @@ export function AssistantResponse({
   onRetry?: () => void;
   retrying?: boolean;
   retryDisabled?: boolean;
+  onBranch?: () => void;
+  branchDisabled?: boolean;
 }) {
   const [openOverride, setOpenOverride] = useState<{ mode: WorkCollapseMode; open: boolean }>();
   const workEnd = activity ? parts.findLastIndex((part) => part.type !== 'text') + 1 : 0;
@@ -125,13 +129,15 @@ export function AssistantResponse({
               workDetails={workDetails}
             />
           </div>
-          {copyText && (activity === undefined || activity.state === 'completed') && (
+          {(copyText || onBranch) && (activity === undefined || activity.state === 'completed') && (
             <MessageActions
               role="assistant"
               text={copyText}
               timestamp={completedAt}
               today={today}
               alwaysVisible={latest}
+              onBranch={onBranch}
+              branchDisabled={branchDisabled}
             />
           )}
         </div>

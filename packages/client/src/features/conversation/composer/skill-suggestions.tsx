@@ -4,10 +4,22 @@ import { Popover, PopoverContent, PopoverTrigger } from '@workspace/ui/component
 import { type KeyboardEvent, useEffect, useId, useState } from 'react';
 import type { ConversationClient, Session } from '../contract.js';
 
+type SlashSuggestion =
+  | (SkillListing['items'][number] & { builtin?: false })
+  | { id: string; name: string; description: string; builtin: true; userOnly?: false };
+
+const COMPACT_COMMAND: SlashSuggestion = {
+  id: 'builtin:compact',
+  name: 'compact',
+  description: 'Summarize earlier conversation to free context window',
+  builtin: true,
+};
+
 export function useSkillSuggestions(
   client: ConversationClient,
   session: Session,
   enabled: boolean,
+  canCompact = false,
 ) {
   const listId = useId();
   const [focused, setFocused] = useState(false);
@@ -15,12 +27,14 @@ export function useSkillSuggestions(
   const [index, setIndex] = useState(0);
   const [result, setResult] = useState<{ key: string; listing: SkillListing | null }>();
   const query = /^\/([a-z0-9-]*)$/.exec(session.draft)?.[1];
-  const open = enabled && focused && !dismissed && query !== undefined;
+  const popupEnabled = enabled || canCompact;
+  const open = popupEnabled && focused && !dismissed && query !== undefined;
+  const fetchSkills = open && enabled && Boolean(client.listSkills);
   const { id, workspaceId, agentPresetId, agentPresetVersion, isDraft } = session;
   const key = JSON.stringify([id, workspaceId, agentPresetId, agentPresetVersion, isDraft]);
 
   useEffect(() => {
-    if (!open || !client.listSkills) {
+    if (!fetchSkills || !client.listSkills) {
       return;
     }
     const abort = new AbortController();
@@ -38,10 +52,12 @@ export function useSkillSuggestions(
         }
       });
     return () => abort.abort();
-  }, [client, open, key, id, workspaceId, agentPresetId, agentPresetVersion, isDraft]);
+  }, [client, fetchSkills, key, id, workspaceId, agentPresetId, agentPresetVersion, isDraft]);
 
-  const listing = open && result?.key === key ? result.listing : undefined;
-  const items = listing ? matchingSkills(listing.items, query ?? '') : [];
+  const listing = fetchSkills && result?.key === key ? result.listing : undefined;
+  const builtins: readonly SlashSuggestion[] = open && canCompact ? [COMPACT_COMMAND] : [];
+  const combined: readonly SlashSuggestion[] = open ? [...builtins, ...(listing?.items ?? [])] : [];
+  const items = open ? matchingSkills(combined, query) : [];
   const current = Math.min(index, items.length - 1);
   const notice =
     listing === null
@@ -51,7 +67,12 @@ export function useSkillSuggestions(
         : '';
   const announcement = [
     notice,
-    listing && (items.length ? `${items.length} skill suggestions.` : 'No matching skills.'),
+    open &&
+      (items.length
+        ? `${items.length} slash command or skill suggestions.`
+        : listing
+          ? 'No matching skills.'
+          : ''),
   ]
     .filter(Boolean)
     .join(' ');
@@ -68,7 +89,7 @@ export function useSkillSuggestions(
     setResult(undefined);
   }
 
-  function select({ name }: SkillListing['items'][number]) {
+  function select({ name }: SlashSuggestion) {
     client.setDraft(id, `/${name} `);
     dismiss();
   }
@@ -82,7 +103,12 @@ export function useSkillSuggestions(
     } else if (items.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       setIndex((current + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
     } else if (items.length && (event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
-      select(items[current]);
+      const selected = items[current];
+      if (event.key === 'Enter' && selected.builtin && query === selected.name) {
+        dismiss();
+        return false;
+      }
+      select(selected);
     } else {
       return false;
     }
@@ -116,7 +142,7 @@ export function useSkillSuggestions(
   };
 }
 
-function matchingSkills(items: SkillListing['items'], query: string) {
+function matchingSkills(items: readonly SlashSuggestion[], query: string) {
   if (!query) {
     return items.slice(0, 30);
   }
@@ -189,8 +215,8 @@ export function SkillSuggestions({
                   onClick={() => select(item)}
                 >
                   <span>
-                    {item.name}
-                    {item.userOnly && ' · Manual only'}
+                    {item.builtin ? `/${item.name}` : item.name}
+                    {item.builtin ? ' · Command' : item.userOnly ? ' · Manual only' : ''}
                   </span>
                   <span className="text-muted-foreground">{item.description}</span>
                 </Button>

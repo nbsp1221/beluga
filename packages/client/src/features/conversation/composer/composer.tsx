@@ -32,6 +32,68 @@ import { SkillSuggestions, useSkillSuggestions } from './skill-suggestions.js';
 const editorInset = 'px-1.5 py-1.5';
 const caretNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
+function canUseCompactCommand(
+  client: ConversationClient,
+  session: Session,
+  unavailable: boolean,
+): boolean {
+  return (
+    Boolean(client.compactSession) &&
+    !session.isDraft &&
+    !session.archivedAt &&
+    !session.activeSubmissionId &&
+    !session.compacting &&
+    !unavailable
+  );
+}
+
+function renderAccessModeControl({
+  preview,
+  mobile,
+  previewAccess,
+  setPreviewAccess,
+  displayedAccessMode,
+  displayedAccessOptions,
+  hostLabel,
+  disabled,
+  onChange,
+}: {
+  preview: boolean;
+  mobile: boolean;
+  previewAccess: AccessModeId;
+  setPreviewAccess: (mode: AccessModeId) => void;
+  displayedAccessMode: AccessModeId;
+  displayedAccessOptions: readonly AccessModeId[];
+  hostLabel?: string;
+  disabled: boolean;
+  onChange: (mode: AccessModeId) => void | Promise<void>;
+}) {
+  if (preview) {
+    return (
+      <AccessMode
+        mobile={mobile}
+        value={previewAccess}
+        options={previewAccessModes}
+        onChange={setPreviewAccess}
+        preview
+      />
+    );
+  }
+  if (displayedAccessOptions.length === 0) {
+    return null;
+  }
+  return (
+    <AccessMode
+      mobile={mobile}
+      value={displayedAccessMode}
+      options={displayedAccessOptions}
+      hostLabel={hostLabel}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  );
+}
+
 export function Composer({
   client,
   session,
@@ -99,11 +161,18 @@ export function Composer({
   const { submitting, error, setError } = submission;
 
   const showSkillSuggestions = skillsEnabled && !workspacePicker && !submitting;
-  const skills = useSkillSuggestions(client, session, showSkillSuggestions);
+  const canCompactCommand = canUseCompactCommand(
+    client,
+    session,
+    Boolean(workspacePicker) || submitting,
+  );
+  const skills = useSkillSuggestions(client, session, showSkillSuggestions, canCompactCommand);
   const showMentionSuggestions =
     !workspacePicker && !submitting && Boolean(session.workspaceId && client.listWorkspaceFiles);
   const mentions = useMentionSuggestions(client, session, showMentionSuggestions, editorRef);
 
+  const autocompleteMode =
+    showSkillSuggestions || canCompactCommand || showMentionSuggestions ? 'list' : undefined;
   const preview = client.mode === 'demo';
   const { value: displayedAccessMode, options: displayedAccessOptions } = resolveComposerAccessMode(
     session.accessMode,
@@ -111,24 +180,17 @@ export function Composer({
     accessModes,
     defaultAccessMode,
   );
-  const accessMode = preview ? (
-    <AccessMode
-      mobile={mobile}
-      value={previewAccess}
-      options={previewAccessModes}
-      onChange={setPreviewAccess}
-      preview
-    />
-  ) : displayedAccessOptions.length > 0 ? (
-    <AccessMode
-      mobile={mobile}
-      value={displayedAccessMode}
-      options={displayedAccessOptions}
-      hostLabel={hostLabel}
-      disabled={accessSaving || Boolean(session.savingDraft)}
-      onChange={changeAccessMode}
-    />
-  ) : null;
+  const accessMode = renderAccessModeControl({
+    preview,
+    mobile,
+    previewAccess,
+    setPreviewAccess,
+    displayedAccessMode,
+    displayedAccessOptions,
+    hostLabel,
+    disabled: accessSaving || Boolean(session.savingDraft),
+    onChange: changeAccessMode,
+  });
 
   const { draggingFiles, addFiles, onPaste, dragHandlers } = useComposerFiles({
     enabled: Boolean(client.addDraftAttachments) && !submitting,
@@ -196,7 +258,7 @@ export function Composer({
           <Textarea
             ref={editorRef}
             aria-label="Message"
-            aria-autocomplete={showSkillSuggestions || showMentionSuggestions ? 'list' : undefined}
+            aria-autocomplete={autocompleteMode}
             aria-controls={activePopup?.listId}
             aria-activedescendant={
               activePopup && activePopup.current >= 0

@@ -8,6 +8,7 @@ export interface HostTransportOptions {
   fetchHost?: typeof fetch;
   prefix?: string;
   workspaceStorageKey?: string;
+  draftHostScope?: string;
   hostLabel?: string;
   sessionUrl?: (id: string) => string;
 }
@@ -28,6 +29,7 @@ export function createHostTransport({
   fetchHost = protectedFetch,
   prefix,
   workspaceStorageKey,
+  draftHostScope,
   hostLabel,
   sessionUrl,
 }: HostTransportOptions = {}): Plugin {
@@ -48,6 +50,7 @@ export function createHostTransport({
         queryClient,
         prefix,
         workspaceStorageKey,
+        draftHostScope,
         hostLabel,
         sessionUrl,
       });
