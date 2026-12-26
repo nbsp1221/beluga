@@ -142,7 +142,7 @@ test('connected conversation handles compactSession Single-Flight, branchSession
 }) => {
   const cache = new Map<string, DesktopDraftValue>([
     ['local:session:s1', { text: 'Restored saved draft', updatedAt: 100 }],
-    ['local:workspace:w1', { text: 'Restored workspace draft', updatedAt: 200 }],
+    ['local:draft', { text: 'Restored new-chat draft', updatedAt: 200 }],
   ]);
   const patches: DesktopDraftPatchEntry[][] = [];
   configureDraftStorage({
@@ -230,7 +230,7 @@ test('connected conversation handles compactSession Single-Flight, branchSession
 
   // Hydrated drafts on startup.
   const initialDraftSession = client.getSnapshot().sessions.find((s) => s.isDraft);
-  expect(initialDraftSession?.draft).toBe('Restored workspace draft');
+  expect(initialDraftSession?.draft).toBe('Restored new-chat draft');
   expect(client.getSnapshot().sessions.find((s) => s.id === 's1')?.draft).toBe(
     'Restored saved draft',
   );
@@ -284,12 +284,12 @@ test('demo conversation supports non-destructive branchSession for tip, upToSubm
   ).toHaveLength(0);
 });
 
-test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe, transfer ownership on 201, and hydrate in a single read', async ({
+test('connected drafts hydrate in a single read, keep new chats clean, isolate in-flight first sends, and survive detached workspace reassignment', async ({
   onTestFinished,
 }) => {
+  const localStorage = createMemoryLocalStorage();
   const cache = new Map<string, DesktopDraftValue>([
-    ['local:workspace:w1', { text: 'Draft in W1', updatedAt: 100 }],
-    ['local:workspace:w2', { text: 'Draft in W2', updatedAt: 200 }],
+    ['local:draft', { text: 'Boot scratchpad draft', updatedAt: 100 }],
   ]);
   for (let i = 0; i < 15; i += 1) {
     cache.set(`local:session:bulk-${i}`, { text: `Saved ${i}`, updatedAt: 300 + i });
@@ -314,6 +314,7 @@ test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe
   const controller = new AbortController();
   vi.stubGlobal('window', {
     location: { origin: 'http://localhost' },
+    localStorage,
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
   });
@@ -384,7 +385,7 @@ test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe
     modelProviders,
   });
 
-  // Single readAll() hydrated all 15 saved sessions + initial draft.
+  // Single readAll() hydrated all 15 saved sessions + initial boot draft.
   expect(readAllCalls).toBe(1);
 
   const initialDraft = client.getSnapshot().sessions.find((s) => s.isDraft);
@@ -392,47 +393,67 @@ test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe
     throw new Error('Expected initial draft session.');
   }
   expect(initialDraft.workspaceId).toBe('w1');
-  expect(initialDraft.draft).toBe('Draft in W1');
+  expect(initialDraft.draft).toBe('Boot scratchpad draft');
 
-  // Non-empty workspace switch keeps the session's own text without overwriting w2 or deleting w1.
+  // Switching workspace on a draft keeps its live text untouched without reading/corrupting storage.
   client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
-    'Draft in W1',
+    'Boot scratchpad draft',
   );
-  expect(cache.get('local:workspace:w1')?.text).toBe('Draft in W1');
-  expect(cache.get('local:workspace:w2')?.text).toBe('Draft in W2');
-
-  // Switching back to w1 keeps w1's draft intact without touching w2.
   client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
-    'Draft in W1',
+    'Boot scratchpad draft',
   );
-  expect(cache.get('local:workspace:w2')?.text).toBe('Draft in W2');
 
   // Start first send on initialDraft (POST /api/conversations pending).
   sendShouldFail = true;
   const sendPromise = client.send(initialDraft.id, { mode: 'Standard mode', attachments: [] });
 
-  // Opening a new draft in w1 while initialDraft is in flight does NOT leak initialDraft's text.
+  // Opening a new draft while initialDraft is in flight always starts clean (never duplicates).
   const secondDraftId = await client.createSession('w1');
   expect(client.getSnapshot().sessions.find((s) => s.id === secondDraftId)?.draft).toBe('');
 
-  // Typing an independent draft in secondDraftId claims ownership of w1's workspace draft.
-  client.setDraft(secondDraftId, 'Independent W1 draft');
+  // Typing in secondDraftId claims the single new-chat scratchpad.
+  client.setDraft(secondDraftId, 'Independent new draft');
 
   // First draft commits 201, then its message send fails with 500:
-  // - first session keeps its unsent text under session:<id>
-  // - secondDraftId's independent workspace draft is NOT wiped!
+  // - first session moves its unsent text to session:<id>
+  // - secondDraftId's new-chat scratchpad is NOT wiped!
   resolveCreate?.(makeSummary({ id: initialDraft.id, workspaceId: 'w1', createdOrder: 20 }));
   await expect(sendPromise).rejects.toThrow(/Upstream unavailable/i);
 
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.isDraft).toBe(false);
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
-    'Draft in W1',
+    'Boot scratchpad draft',
   );
   expect(client.getSnapshot().sessions.find((s) => s.id === secondDraftId)?.draft).toBe(
-    'Independent W1 draft',
+    'Independent new draft',
   );
+
+  // Detached draft recovery: remove w1, reassign secondDraftId to surviving w2, dispose & reload.
+  client.pruneWorkspaceSessions?.('w1');
+  expect(client.getSnapshot().sessions.find((s) => s.id === secondDraftId)?.workspaceId).toBeNull();
+  client.setDraftConfiguration?.(secondDraftId, 'w2', 'coding');
+  controller.abort();
+
+  // Recreate client with only w2 surviving -> restores the reassigned draft under w2.
+  const reloadController = new AbortController();
+  onTestFinished(() => reloadController.abort());
+  const survivingWorkspaces = createConnectedWorkspaces(request, [
+    { id: 'w2', name: 'Repo 2', path: '/srv/repo2' },
+  ]);
+  const reloaded = createConnectedConversation({
+    signal: reloadController.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    workspaces: survivingWorkspaces,
+    agentPresets,
+    modelProviders,
+  });
+  const restored = reloaded.getSnapshot().sessions.find((s) => s.isDraft);
+  expect(restored?.workspaceId).toBe('w2');
+  expect(restored?.draft).toBe('Independent new draft');
 });
 
 test('conversationMessages marks joined/steered user messages so UI hides Edit message', () => {
@@ -619,7 +640,7 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
     },
   });
 
-  // Probe A: Two drafts in w1; attach A.pdf to D1, switch D1 to w2, edit D2 -> D3 has NO A.pdf.
+  // Probe A: Two drafts in w1; attach A.pdf to D1, switch D1 to w2, edit D2 -> D3 starts clean with NO A.pdf.
   const d1Id = await client.createSession('w1');
   const d2Id = await client.createSession('w1');
   expect(client.addDraftAttachments?.(d1Id, [pdf])).toBeUndefined();
@@ -627,63 +648,24 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
   client.setDraft(d2Id, 'Independent D2 text');
   const d3Id = await client.createSession('w1');
   const d3 = client.getSnapshot().sessions.find((session) => session.id === d3Id);
-  expect(d3?.draft).toBe('Independent D2 text');
+  expect(d3?.draft).toBe('');
   expect(d3?.draftAttachments ?? []).toHaveLength(0);
 
-  // Probe B: Two empty w2 chats; persist text in second, attach PDF-only in first and send -> second's text survives.
-  const emptyA = await client.createSession('w2');
-  const emptyB = await client.createSession('w2');
-  client.setDraft(emptyB, 'Saved W2 prompt');
-  expect(client.addDraftAttachments?.(emptyA, [pdf])).toBeUndefined();
+  // Clearing an unrelated empty draft (d3) must NOT wipe d2's persisted scratchpad.
+  client.setDraft(d3Id, '');
+
+  // Probe B: Attachment-only send in another draft must NOT wipe d2's scratchpad text.
+  const pdfOnlyId = await client.createSession('w2');
+  expect(client.addDraftAttachments?.(pdfOnlyId, [pdf])).toBeUndefined();
   const pdfAccepted = new Promise<void>((resolve) => {
     void client
-      .send(emptyA, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .send(pdfOnlyId, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
       .catch(() => undefined);
   });
   await pdfAccepted;
-  const checkW2AfterPdfOnly = await client.createSession('w2');
-  expect(
-    client.getSnapshot().sessions.find((session) => session.id === checkW2AfterPdfOnly)?.draft,
-  ).toBe('Saved W2 prompt');
 
-  // Probe C: Stale copy switching away from w2 must NOT overwrite newer w2 text or resurrect retired text.
-  const staleCopy = await client.createSession('w2');
-  const newerCopy = await client.createSession('w2');
-  expect(client.getSnapshot().sessions.find((session) => session.id === staleCopy)?.draft).toBe(
-    'Saved W2 prompt',
-  );
-  client.setDraft(newerCopy, 'Newer W2 prompt');
-  client.setDraftConfiguration?.(staleCopy, 'w1', 'coding');
-  const afterStaleSwitch = await client.createSession('w2');
-  expect(
-    client.getSnapshot().sessions.find((session) => session.id === afterStaleSwitch)?.draft,
-  ).toBe('Newer W2 prompt');
-
-  // Probe D: Merely opening another copy (read-only) does NOT block original send from retiring text;
-  // switching away from the leftover copy afterwards does NOT resurrect retired text.
-  const copyReadOnly = await client.createSession('w2');
-  expect(client.getSnapshot().sessions.find((session) => session.id === copyReadOnly)?.draft).toBe(
-    'Newer W2 prompt',
-  );
-  const retiredAccepted = new Promise<void>((resolve) => {
-    void client
-      .send(newerCopy, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
-      .catch(() => undefined);
-  });
-  await retiredAccepted;
-  client.setDraftConfiguration?.(copyReadOnly, 'w1', 'coding');
-  const afterRetire = await client.createSession('w2');
-  expect(client.getSnapshot().sessions.find((session) => session.id === afterRetire)?.draft).toBe(
-    '',
-  );
-
-  // Empty draft switching into a workspace with saved text hydrates it cleanly.
-  const emptySwitch = await client.createSession('w2');
-  client.setDraftConfiguration?.(emptySwitch, 'w1', 'coding');
-  expect(client.getSnapshot().sessions.find((session) => session.id === emptySwitch)?.draft).toBe(
-    'Independent D2 text',
-  );
-
+  // Flushing on abort preserves d2's scratchpad text in storage.
   controller.abort();
+  expect(cache.get('local:draft')?.text).toBe('Independent D2 text');
   expect(revokedUrls.length).toBeGreaterThanOrEqual(0);
 });

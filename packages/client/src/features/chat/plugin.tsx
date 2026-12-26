@@ -87,70 +87,18 @@ function ChatPane({
                   title: 'Branched conversation',
                   description: 'Workspace files on disk are unchanged.',
                 });
-
-                const sendEdited = (branchId: string, text: string) => {
-                  let accepted = false;
-                  let superseded = false;
-                  let used = false;
-                  let toastId: string | undefined;
-
-                  const dismiss = () => {
-                    if (toastId !== undefined) {
-                      toast.close(toastId);
-                      toastId = undefined;
-                    }
-                  };
-
-                  void client
-                    .send(branchId, {
-                      mode: 'Standard mode',
-                      attachments: [],
-                      text,
-                      onAccepted: () => {
-                        accepted = true;
-                        dismiss();
-                      },
-                      onSuperseded: () => {
-                        superseded = true;
-                        dismiss();
-                      },
-                    })
-                    .catch((caught: unknown) => {
-                      const latest = client
-                        .getSnapshot()
-                        .sessions.find((item) => item.id === branchId);
-                      const restoreDraft =
-                        !accepted && !superseded && Boolean(latest) && !latest?.draft.trim();
-                      if (restoreDraft) {
-                        client.setDraft(branchId, text);
-                      }
-                      const canRetry = !accepted && !superseded && !restoreDraft && Boolean(latest);
-                      toastId = toast.add({
-                        type: 'error',
-                        title:
-                          caught instanceof Error && caught.message
-                            ? caught.message
-                            : 'Could not send the edited message.',
-                        ...(canRetry
-                          ? {
-                              actionProps: {
-                                children: 'Retry',
-                                onClick: () => {
-                                  if (used || superseded) {
-                                    return;
-                                  }
-                                  used = true;
-                                  dismiss();
-                                  sendEdited(branchId, text);
-                                },
-                              },
-                            }
-                          : {}),
-                      });
+                client.setDraft(branched.id, editedText);
+                void client
+                  .send(branched.id, { mode: 'Standard mode', attachments: [] })
+                  .catch((caught: unknown) => {
+                    toast.add({
+                      type: 'error',
+                      title:
+                        caught instanceof Error && caught.message
+                          ? caught.message
+                          : 'Could not send the edited message.',
                     });
-                };
-
-                sendEdited(branched.id, editedText);
+                  });
               },
             }
           : {}),

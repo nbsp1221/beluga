@@ -182,7 +182,7 @@ export function createCatalogSync({
   getBoundAccessMode: (id: string) => Session['boundAccessMode'];
   invalidateModelUsage: (id: string) => void;
   createDraftReader?: () => { readSessionDraft(id: string): string };
-  onDraftCommitted?: (id: string, workspaceId: string | null, draftText: string) => void;
+  onDraftCommitted?: (id: string, draftText: string) => void;
   onSessionRemoved?: (id: string) => void;
   getSnapshot: () => ConversationSnapshot;
   publish: (snapshot: ConversationSnapshot) => void;
@@ -263,7 +263,7 @@ export function createCatalogSync({
     }
 
     let draftReader: { readSessionDraft(id: string): string } | undefined;
-    const committedDrafts: { id: string; workspaceId: string | null; draftText: string }[] = [];
+    const committedDrafts: { id: string; draftText: string }[] = [];
 
     publish({
       ...current,
@@ -282,7 +282,6 @@ export function createCatalogSync({
           if (existing.isDraft) {
             committedDrafts.push({
               id: summary.id,
-              workspaceId: existing.workspaceId,
               draftText: existing.draft,
             });
           }
@@ -298,7 +297,7 @@ export function createCatalogSync({
     });
 
     for (const committed of committedDrafts) {
-      onDraftCommitted?.(committed.id, committed.workspaceId, committed.draftText);
+      onDraftCommitted?.(committed.id, committed.draftText);
     }
 
     const knownModels = new Set(modelProviders.getSnapshot().models.map(({ id }) => id));

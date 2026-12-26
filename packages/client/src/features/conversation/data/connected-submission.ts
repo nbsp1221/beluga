@@ -45,45 +45,6 @@ function resolveSubmittedAccessMode(
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
-function createRetryInvalidators() {
-  const callbacksBySession = new Map<string, Set<() => void>>();
-
-  return {
-    invalidate(sessionId: string, except?: () => void) {
-      const callbacks = callbacksBySession.get(sessionId);
-      if (!callbacks) {
-        return;
-      }
-      const remaining = new Set<() => void>();
-      for (const callback of callbacks) {
-        if (callback === except) {
-          remaining.add(callback);
-        } else {
-          callback();
-        }
-      }
-      if (remaining.size > 0) {
-        callbacksBySession.set(sessionId, remaining);
-      } else {
-        callbacksBySession.delete(sessionId);
-      }
-    },
-    register(sessionId: string, callback?: () => void) {
-      if (!callback) {
-        return;
-      }
-      const callbacks = callbacksBySession.get(sessionId) ?? new Set();
-      callbacks.add(callback);
-      callbacksBySession.set(sessionId, callbacks);
-    },
-    remove(sessionId: string, callback?: () => void) {
-      if (callback) {
-        callbacksBySession.get(sessionId)?.delete(callback);
-      }
-    },
-  };
-}
-
 export function createDraftLockState(draftBindings: DraftBindings, update: UpdateSession) {
   const activeFirstSends = new Map<string, { token: symbol; accessMode: AccessMode }>();
 
@@ -142,7 +103,7 @@ export interface SubmissionClientDeps {
   agentPresets: AgentPresetsClient;
   modelProviders: ModelProvidersClient;
   onSessionCreated: () => void;
-  onDraftCommitted?: (id: string, workspaceId: string | null, draftText: string) => void;
+  onDraftCommitted?: (id: string, draftText: string) => void;
   onDraftCleared?: (id: string) => void;
   onDraftRestored?: (id: string, text: string) => void;
   refreshCatalog: () => Promise<void>;
@@ -175,7 +136,6 @@ export function createSubmissionClient({
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
   const retryingSessions = new Set<string>();
-  const retries = createRetryInvalidators();
 
   async function saveDraftSession(
     id: string,
@@ -220,7 +180,7 @@ export function createSubmissionClient({
       onSessionCreated();
       const latestDraft =
         getSnapshot().sessions.find((item) => item.id === id)?.draft ?? session.draft;
-      onDraftCommitted?.(id, session.workspaceId, latestDraft);
+      onDraftCommitted?.(id, latestDraft);
       const workspaceRemoved = !workspaces
         .getSnapshot()
         .some((item) => item.id === created.workspaceId);
@@ -267,7 +227,6 @@ export function createSubmissionClient({
     clearSession(sessionId) {
       pendingDeliveries.delete(sessionId);
       retryingSessions.delete(sessionId);
-      retries.invalidate(sessionId);
     },
     async send(id, options) {
       // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
@@ -288,8 +247,6 @@ export function createSubmissionClient({
       if (!session || (!text && !draftAttachments.length)) {
         return;
       }
-      // Register before throw guards so blocked-retry toasts (e.g. savingRunSettings) are tracked for invalidation.
-      retries.register(id, options.onSuperseded);
       if (session.savingRunSettings || session.savingAccessMode) {
         throw new Error('Wait for model or permission changes to finish before sending.');
       }
@@ -306,15 +263,6 @@ export function createSubmissionClient({
         update(id, (item) => (item.retrying ? item : { ...item, retrying: true }));
       }
       try {
-        // Single-slot per-session delivery key: reuse for matching retry, restore on pre-send error.
-        const attachmentIds = draftAttachments.map((item) => item.id);
-        const fingerprint = `${text}\0${attachmentIds.join(',')}`;
-        const existing = pendingDeliveries.get(id);
-        const reused = existing?.fingerprint === fingerprint;
-        const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
-        const replaced = reused ? undefined : existing;
-        pendingDeliveries.set(id, delivery);
-
         const submittedAccessMode = session.isDraft
           ? (draftBindings.get(id)?.accessMode ??
             resolveSubmittedAccessMode(
@@ -340,21 +288,20 @@ export function createSubmissionClient({
             await saveDraftSession(id, session, submittedAccessMode, firstSendToken);
           }
         } catch (error) {
-          if (!reused && pendingDeliveries.get(id) === delivery) {
-            if (replaced && !replaced.accepted) {
-              pendingDeliveries.set(id, replaced);
-            } else {
-              pendingDeliveries.delete(id);
-            }
-          }
           if (firstSendToken) {
             draftLock.release(id, firstSendToken);
           }
           throw error;
         }
 
-        // Only invalidate prior retry actions once local preparation succeeds and the payload reaches transport.
-        retries.invalidate(id, options.onSuperseded);
+        // Claim the single-slot per-session delivery key only once the payload is ready for transport.
+        const attachmentIds = draftAttachments.map((item) => item.id);
+        const fingerprint = `${text}\0${attachmentIds.join(',')}`;
+        const existing = pendingDeliveries.get(id);
+        const reused = existing?.fingerprint === fingerprint;
+        const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
+        pendingDeliveries.set(id, delivery);
+
         const client = connect(id);
         let receipt: Awaited<ReturnType<typeof client.send>>;
         try {
@@ -382,8 +329,6 @@ export function createSubmissionClient({
         }
 
         delivery.accepted = true;
-        retries.remove(id, options.onSuperseded);
-        retries.invalidate(id);
         if (firstSendToken) {
           draftLock.release(id, firstSendToken, false);
         }

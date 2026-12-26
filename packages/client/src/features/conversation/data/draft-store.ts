@@ -146,15 +146,15 @@ function currentAdapter(): DraftStorageAdapter {
 
 export interface DraftReader {
   readSessionDraft(id: string): string;
-  readWorkspaceDraft(workspaceId: string | null): string;
+  readNewChatDraft(): string;
 }
 
 export interface DraftPersistence extends DraftReader {
   createReader(): DraftReader;
   setSessionDraft(id: string, text: string): void;
-  setWorkspaceDraft(workspaceId: string | null, text: string): void;
+  setNewChatDraft(text: string): void;
   clearSessionDraft(id: string): void;
-  clearWorkspaceDraft(workspaceId: string | null): void;
+  clearNewChatDraft(): void;
   flush(keepalive?: boolean): void;
 }
 
@@ -168,8 +168,7 @@ export function createDraftPersistence(
 
   const sessionKey = (id: string) => `${scope}:session:${encodeURIComponent(id)}`.slice(0, 256);
 
-  const workspaceKey = (workspaceId: string | null) =>
-    `${scope}:workspace:${encodeURIComponent(workspaceId ?? 'none')}`.slice(0, 256);
+  const newChatKey = `${scope}:draft`;
 
   const drainPending = (): DesktopDraftPatchEntry[] => {
     if (timer !== undefined) {
@@ -260,15 +259,15 @@ export function createDraftPersistence(
 
       return {
         readSessionDraft: (id) => readFrom(sessionKey(id)),
-        readWorkspaceDraft: (workspaceId) => readFrom(workspaceKey(workspaceId)),
+        readNewChatDraft: () => readFrom(newChatKey),
       };
     },
     readSessionDraft: (id) => readByKey(sessionKey(id)),
-    readWorkspaceDraft: (workspaceId) => readByKey(workspaceKey(workspaceId)),
+    readNewChatDraft: () => readByKey(newChatKey),
     setSessionDraft: (id, text) => writeByKey(sessionKey(id), text),
-    setWorkspaceDraft: (workspaceId, text) => writeByKey(workspaceKey(workspaceId), text),
+    setNewChatDraft: (text) => writeByKey(newChatKey, text),
     clearSessionDraft: (id) => clearByKey(sessionKey(id)),
-    clearWorkspaceDraft: (workspaceId) => clearByKey(workspaceKey(workspaceId)),
+    clearNewChatDraft: () => clearByKey(newChatKey),
     flush,
   };
 }

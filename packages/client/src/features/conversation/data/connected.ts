@@ -34,7 +34,6 @@ import {
 import { createDraftLockState, createSubmissionClient } from './connected-submission.js';
 import { createDraftPersistence } from './draft-store.js';
 import { activeSubmissionId, connectConversation, conversationMessages } from './flue-client.js';
-import { createWorkspaceDraftStore } from './workspace-drafts.js';
 
 export { loadConversationCatalog };
 
@@ -92,17 +91,9 @@ export function createConnectedConversation({
     );
   };
 
-  const workspaceDrafts = createWorkspaceDraftStore(drafts);
-
-  function createDraftSession(
-    workspaceId: string | null,
-    reader: { readWorkspaceDraft(id: string | null): string },
-    skipHydrate: boolean,
-  ): Session {
-    const id = uuid();
-    const draft = workspaceDrafts.hydrateNewDraft(id, workspaceId, reader, skipHydrate);
+  function createDraftSession(workspaceId: string | null, draft = ''): Session {
     return {
-      id,
+      id: uuid(),
       workspaceId,
       title: null,
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
@@ -117,7 +108,11 @@ export function createConnectedConversation({
   const savedSessions = sessions.map((summary) =>
     emptySavedSession(summary, initialReader.readSessionDraft(summary.id)),
   );
-  const initial = createDraftSession(preferredWorkspace(savedSessions), initialReader, false);
+  const initial = createDraftSession(
+    preferredWorkspace(savedSessions),
+    initialReader.readNewChatDraft(),
+  );
+  let draftWriterId: string | null = initial.draft ? initial.id : null;
   const { getSnapshot, publish, subscribe } = createStore<ConversationSnapshot>({
     sessions: [initial, ...savedSessions],
     defaultAccessMode,
@@ -156,10 +151,23 @@ export function createConnectedConversation({
   let clearControlSession: ((id: string) => void) | undefined;
   let clearSettingsSession: ((id: string) => void) | undefined;
 
+  const commitDraft = (id: string, draftText: string) => {
+    if (draftText) {
+      drafts.setSessionDraft(id, draftText);
+    }
+    if (draftWriterId === id) {
+      draftWriterId = null;
+      drafts.clearNewChatDraft();
+    }
+  };
+
   const clearRemovedSession = (id: string) => {
     usageEtags.delete(id);
     drafts.clearSessionDraft(id);
-    workspaceDrafts.releaseSession(id);
+    if (draftWriterId === id) {
+      draftWriterId = null;
+      drafts.clearNewChatDraft();
+    }
     clearSettingsSession?.(id);
     clearSubmissionSession?.(id);
     clearControlSession?.(id);
@@ -167,14 +175,6 @@ export function createConnectedConversation({
       activeObservation = undefined;
     }
   };
-
-  const hasInFlightDraftForWorkspace = (workspaceId: string | null) =>
-    getSnapshot().sessions.some(
-      (session) =>
-        session.isDraft &&
-        session.workspaceId === workspaceId &&
-        (draftLock.isLocked(session.id) || draftBindings.has(session.id)),
-    );
 
   const catalogSync = createCatalogSync({
     signal,
@@ -189,7 +189,7 @@ export function createConnectedConversation({
     getBoundAccessMode: draftLock.getBoundAccessMode,
     invalidateModelUsage,
     createDraftReader: () => drafts.createReader(),
-    onDraftCommitted: workspaceDrafts.commit,
+    onDraftCommitted: commitDraft,
     onSessionRemoved: clearRemovedSession,
     getSnapshot,
     publish,
@@ -217,7 +217,7 @@ export function createConnectedConversation({
     agentPresets,
     modelProviders,
     onSessionCreated: () => catalogSync.markMutated(),
-    onDraftCommitted: workspaceDrafts.commit,
+    onDraftCommitted: commitDraft,
     onDraftCleared: (id) => drafts.clearSessionDraft(id),
     onDraftRestored: (id, text) => drafts.setSessionDraft(id, text),
     refreshCatalog: () => catalogSync.refreshCatalog(),
@@ -278,11 +278,7 @@ export function createConnectedConversation({
       listConnectedWorkspaceFiles(workspaceId, query, signal, request, requestSignal),
     createSession(workspaceId) {
       const targetWorkspaceId = workspaceId ?? preferredWorkspace(getSnapshot().sessions);
-      const session = createDraftSession(
-        targetWorkspaceId,
-        drafts,
-        hasInFlightDraftForWorkspace(targetWorkspaceId),
-      );
+      const session = createDraftSession(targetWorkspaceId);
       rememberWorkspace(session.workspaceId);
       const snapshot = getSnapshot();
       publish({ ...snapshot, sessions: [session, ...snapshot.sessions] });
@@ -297,21 +293,10 @@ export function createConnectedConversation({
         return;
       }
       rememberWorkspace(workspaceId);
-      const nextDraft =
-        current.workspaceId === workspaceId
-          ? current.draft
-          : workspaceDrafts.switchWorkspace(
-              id,
-              workspaceId,
-              current.draft,
-              current.draftAttachments ?? [],
-              hasInFlightDraftForWorkspace(workspaceId),
-            );
       update(id, (session) => ({
         ...session,
         workspaceId,
         agentPresetId,
-        draft: nextDraft,
         accessMode:
           session.workspaceId === workspaceId && session.agentPresetId === agentPresetId
             ? session.accessMode
@@ -329,8 +314,19 @@ export function createConnectedConversation({
     setDraft(id, draft) {
       const target = getSnapshot().sessions.find((session) => session.id === id);
       update(id, (session) => ({ ...session, draft }));
-      if (target) {
-        workspaceDrafts.writeDraft(target, draft);
+      if (!target) {
+        return;
+      }
+      if (!target.isDraft) {
+        drafts.setSessionDraft(id, draft);
+        return;
+      }
+      if (draft) {
+        draftWriterId = id;
+        drafts.setNewChatDraft(draft);
+      } else if (draftWriterId === id) {
+        draftWriterId = null;
+        drafts.clearNewChatDraft();
       }
     },
     ...draftAttachmentActions,
