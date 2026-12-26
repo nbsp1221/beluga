@@ -87,10 +87,23 @@ function ChatPane({
                   title: 'Branched conversation',
                   description: 'Workspace files on disk are unchanged.',
                 });
-                client.setDraft(branched.id, editedText);
+                let accepted = false;
                 void client
-                  .send(branched.id, { mode: 'Standard mode', attachments: [] })
+                  .send(branched.id, {
+                    mode: 'Standard mode',
+                    attachments: [],
+                    text: editedText,
+                    onAccepted: () => {
+                      accepted = true;
+                    },
+                  })
                   .catch((caught: unknown) => {
+                    const latest = client
+                      .getSnapshot()
+                      .sessions.find((item) => item.id === branched.id);
+                    if (!accepted && latest && !latest.draft.trim()) {
+                      client.setDraft(branched.id, editedText);
+                    }
                     toast.add({
                       type: 'error',
                       title:

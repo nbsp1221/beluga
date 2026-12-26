@@ -669,3 +669,196 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
   expect(cache.get('local:draft')?.text).toBe('Independent D2 text');
   expect(revokedUrls.length).toBeGreaterThanOrEqual(0);
 });
+
+test('cross-tab stale scratchpad clear preserves a newer tab write and store-level send deduplicates/orders PDF preparations', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  const localStorage = createMemoryLocalStorage();
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost' },
+    localStorage,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-r5');
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+  const tabAController = new AbortController();
+  const tabBController = new AbortController();
+  const tabCController = new AbortController();
+  onTestFinished(() => {
+    tabAController.abort();
+    tabBController.abort();
+    tabCController.abort();
+    configureDraftStorage(undefined);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  configureDraftStorage(undefined);
+  const postedKeys: string[] = [];
+  let postIndex = 0;
+
+  const request: HostRequest = () => Promise.resolve(undefined);
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/api/conversations/activity')) {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    if (url.includes('/api/conversations/s1') && init?.method === 'POST') {
+      postIndex += 1;
+      const parsed: unknown = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      const key =
+        parsed &&
+        typeof parsed === 'object' &&
+        'idempotencyKey' in parsed &&
+        typeof parsed.idempotencyKey === 'string'
+          ? parsed.idempotencyKey
+          : '';
+      postedKeys.push(key);
+      if (postIndex === 1) {
+        return Promise.resolve(Response.json({ submissionId: 'sub-1' }, { status: 202 }));
+      }
+      if (postIndex === 2) {
+        // Newer prompt gets 504 uncertain response.
+        return Promise.resolve(Response.json({ error: 'Timeout' }, { status: 504 }));
+      }
+      if (postIndex === 3) {
+        // Stalled older PDF POST gets 400.
+        return Promise.resolve(Response.json({ error: 'Bad attachment' }, { status: 400 }));
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-retry-ok' }, { status: 202 }));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const makeDeps = () => ({
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'w1', name: 'Repo 1', path: '/srv/repo1' },
+      { id: 'w2', name: 'Repo 2', path: '/srv/repo2' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      defaultPresetId: 'coding',
+      presets: [
+        {
+          id: 'coding',
+          name: 'Coding',
+          description: '',
+          instructions: '',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      defaultModel: 'p/m',
+      models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+    }),
+  });
+
+  // 1. Cross-tab scratchpad protection: Tab A writes, Tab B overwrites, Tab A clears -> Tab B survives!
+  const tabA = createConnectedConversation({
+    signal: tabAController.signal,
+    request,
+    fetchHost,
+    sessions: [makeSummary()],
+    ...makeDeps(),
+  });
+  const tabB = createConnectedConversation({
+    signal: tabBController.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    ...makeDeps(),
+  });
+
+  const draftA = tabA.getSnapshot().sessions.find((s) => s.isDraft);
+  const draftB = tabB.getSnapshot().sessions.find((s) => s.isDraft);
+  if (!draftA || !draftB) {
+    throw new Error('Expected draft sessions in both tabs.');
+  }
+  tabA.setDraft(draftA.id, 'Tab A older prompt');
+  vi.advanceTimersByTime(350);
+
+  tabB.setDraft(draftB.id, 'Tab B newer prompt');
+  vi.advanceTimersByTime(350);
+
+  // Tab A clears its stale composer -> must NOT delete Tab B's newer persisted scratchpad.
+  tabA.setDraft(draftA.id, '');
+  const tabC = createConnectedConversation({
+    signal: tabCController.signal,
+    request,
+    fetchHost,
+    sessions: [],
+    ...makeDeps(),
+  });
+  expect(tabC.getSnapshot().sessions.find((s) => s.isDraft)?.draft).toBe('Tab B newer prompt');
+
+  // 2. Store-owned Single-Flight coalesces overlapping identical PDF sends across composer remounts.
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  let resolveFirstPdf: (() => void) | undefined;
+  const pdf1 = new File([pdfBytes], 'doc1.pdf', { type: 'application/pdf' });
+  Object.defineProperty(pdf1, 'arrayBuffer', {
+    value: () =>
+      new Promise<ArrayBuffer>((resolve) => {
+        resolveFirstPdf = () => resolve(pdfBytes.buffer);
+      }),
+  });
+  tabA.setDraft('s1', 'Send once with PDF');
+  expect(tabA.addDraftAttachments?.('s1', [pdf1])).toBeUndefined();
+
+  const firstSend = new Promise<void>((resolve) => {
+    void tabA
+      .send('s1', { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .catch(() => undefined);
+  });
+  // Overlapping identical send (simulating Composer remount) coalesces without a second POST.
+  await tabA.send('s1', { mode: 'Standard mode', attachments: [] });
+  resolveFirstPdf?.();
+  await firstSend;
+  expect(postedKeys).toHaveLength(1);
+
+  // 3. Delayed older PDF preparation finishing after a newer 504 prompt must NOT displace the newer retry key.
+  let resolveStalledPdf: (() => void) | undefined;
+  const pdf2 = new File([pdfBytes], 'slow.pdf', { type: 'application/pdf' });
+  Object.defineProperty(pdf2, 'arrayBuffer', {
+    value: () =>
+      new Promise<ArrayBuffer>((resolve) => {
+        resolveStalledPdf = () => resolve(pdfBytes.buffer);
+      }),
+  });
+  tabA.setDraft('s1', 'Older slow PDF prompt');
+  expect(tabA.addDraftAttachments?.('s1', [pdf2])).toBeUndefined();
+  const pdf2Id = tabA.getSnapshot().sessions.find((s) => s.id === 's1')?.draftAttachments?.[0]?.id;
+  const stalledOld = tabA.send('s1', { mode: 'Standard mode', attachments: [] });
+
+  // Remove PDF, replace draft with newer prompt, and receive 504.
+  if (pdf2Id) {
+    tabA.removeDraftAttachment?.('s1', pdf2Id);
+  }
+  tabA.setDraft('s1', 'Newer 504 prompt');
+  await expect(tabA.send('s1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow();
+  expect(postedKeys).toHaveLength(2);
+  const newerKey = postedKeys[1];
+
+  // Now the older stalled PDF resolves and gets 400 -> must NOT overwrite/delete newerKey!
+  resolveStalledPdf?.();
+  await expect(stalledOld).rejects.toThrow();
+  expect(postedKeys).toHaveLength(3);
+
+  // Retrying the newer prompt reuses the exact same 504 idempotency key!
+  const retryAccepted = new Promise<void>((resolve) => {
+    void tabA
+      .send('s1', { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .catch(() => undefined);
+  });
+  await retryAccepted;
+  expect(postedKeys).toHaveLength(4);
+  expect(postedKeys[3]).toBe(newerKey);
+});

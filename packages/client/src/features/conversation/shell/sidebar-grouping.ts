@@ -16,6 +16,7 @@ export function sameSidebarSessions(prev: readonly Session[], next: readonly Ses
       left.title !== right.title ||
       left.workspaceId !== right.workspaceId ||
       left.isDraft !== right.isDraft ||
+      (left.isDraft && Boolean(left.draft.trim()) !== Boolean(right.draft.trim())) ||
       left.createdOrder !== right.createdOrder ||
       left.pinnedAt !== right.pinnedAt ||
       left.archivedAt !== right.archivedAt ||

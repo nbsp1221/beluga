@@ -143,7 +143,9 @@ export function ConversationSidebar({
 
   const searchTerm = query.toLowerCase();
   const currentDraft =
-    !searchTerm && (!mobile || routeSessionId) && currentSession?.isDraft
+    !searchTerm &&
+    currentSession?.isDraft &&
+    (!mobile || Boolean(routeSessionId) || Boolean(currentSession.draft.trim()))
       ? currentSession
       : undefined;
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   DESKTOP_DRAFTS_PATH,
@@ -648,12 +648,11 @@ test('edit-and-branch keeps text in composer on 504 and reuses idempotency key e
   await waitFor(() => expect(screen.queryByText('Original prompt')).not.toBeInTheDocument());
   await waitFor(() => expect(branchAKeys).toHaveLength(1));
   const composerA = await screen.findByRole('textbox', { name: 'Message' });
-  expect(composerA).toHaveValue('Edited A');
 
-  // First send fails with 504 -> edited text stays in the branched composer for single-pipeline retry.
+  // First send fails with 504 -> edited text is restored to the empty branched composer for single-pipeline retry.
   resolveBranchAFirst?.(Response.json({ error: 'Gateway timeout' }, { status: 504 }));
   expect(await screen.findByText('Gateway timeout')).toBeInTheDocument();
-  expect(composerA).toHaveValue('Edited A');
+  await waitFor(() => expect(composerA).toHaveValue('Edited A'));
   expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
 
   // A stalled/failing local PDF attachment read must NEVER overwrite the uncertain delivery's idempotency key.
@@ -818,4 +817,179 @@ test('hydrateDesktopDrafts never replays a superseded in-flight normal PATCH aft
   await Promise.resolve();
   window.dispatchEvent(new Event('pagehide'));
   expect(keepaliveTexts).toEqual(['newer text']);
+});
+
+test('delayed edit-and-branch excludes an independent branch PDF/draft and mobile chat list exposes a restored scratchpad', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const summary: SessionSummary = {
+    id: 'sess-delay',
+    workspaceId: 'ws-1',
+    title: 'Delay session',
+    agentPresetId: 'coding',
+    agentPresetName: 'Coding',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'p/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: null,
+  };
+  const branchedSummary: SessionSummary = {
+    ...summary,
+    id: 'sess-delay-branch',
+    title: 'Delay session (branch)',
+    createdOrder: 2,
+  };
+
+  let resolveBranch: ((response: Response) => void) | undefined;
+  let catalogIncludesBranch = false;
+  const branchPosts: string[] = [];
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.origin);
+    if (url.pathname === '/api/conversations' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/srv/repo' }],
+          sessions: catalogIncludesBranch ? [summary, branchedSummary] : [summary],
+          models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
+          defaultModel: 'p/m',
+          defaultAccessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'coding',
+          presets: [
+            {
+              id: 'coding',
+              name: 'Coding',
+              description: '',
+              instructions: 'Help with coding.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+          capabilities: [],
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    if (url.pathname === '/api/conversations/sess-delay/branch' && init?.method === 'POST') {
+      catalogIncludesBranch = true;
+      return new Promise<Response>((resolve) => {
+        resolveBranch = resolve;
+      });
+    }
+    if (
+      url.pathname === '/api/conversations/sess-delay' &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return Promise.resolve(
+        Response.json({
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Original delay turn' }],
+            },
+            {
+              id: 'a1',
+              role: 'assistant',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Original delay reply' }],
+            },
+          ],
+          settlements: [{ submissionId: 'sub-1', outcome: 'completed' }],
+        }),
+      );
+    }
+    if (
+      url.pathname === '/api/conversations/sess-delay-branch' &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return Promise.resolve(Response.json({ messages: [], settlements: [] }));
+    }
+    if (url.pathname === '/api/conversations/sess-delay-branch' && init?.method === 'POST') {
+      branchPosts.push(typeof init.body === 'string' ? init.body : '');
+      return Promise.resolve(Response.json({ submissionId: 'sub-branch-ok' }, { status: 202 }));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(async () => {
+    await product.dispose();
+  });
+  renderApp(product, ['/chat/sess-delay']);
+
+  await screen.findByText('Original delay turn', undefined, { timeout: 5000 });
+  await user.click(screen.getByRole('button', { name: 'Edit message' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
+    target: { value: 'Approved edit only' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
+
+  // While branch response is delayed, refresh catalog to expose the branch and populate it with an independent draft + PDF.
+  const conversation = product.get('conversation');
+  await conversation.refreshCatalog?.();
+  conversation.setDraft('sess-delay-branch', 'Private separate draft');
+  const privatePdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'secret.pdf', {
+    type: 'application/pdf',
+  });
+  expect(conversation.addDraftAttachments?.('sess-delay-branch', [privatePdf])).toBeUndefined();
+
+  // Release the delayed branch response -> sends ONLY the approved edited text (no PDF) and keeps the separate draft!
+  resolveBranch?.(Response.json(branchedSummary, { status: 201 }));
+  await waitFor(() => expect(branchPosts).toHaveLength(1));
+  expect(branchPosts[0]).toContain('Approved edit only');
+  expect(branchPosts[0]).not.toContain('secret.pdf');
+  expect(branchPosts[0]).not.toContain('Private separate draft');
+  const branchState = conversation.getSnapshot().sessions.find((s) => s.id === 'sess-delay-branch');
+  expect(branchState?.draft).toBe('Private separate draft');
+  expect(branchState?.draftAttachments?.map((a) => a.name)).toEqual(['secret.pdf']);
+
+  // Mobile chat list exposes the restored non-empty scratchpad row so mobile restart can open it directly.
+  window.localStorage.setItem(
+    'beluga:drafts:v1',
+    JSON.stringify({ 'local:draft': { text: 'Mobile restored prompt', updatedAt: Date.now() } }),
+  );
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    matches: query.includes('48rem'),
+    media: query,
+    onchange: null,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    dispatchEvent: () => false,
+  }));
+  const mobileProduct = await createProduct(true, { fetchHost });
+  onTestFinished(async () => {
+    window.matchMedia = originalMatchMedia;
+    window.localStorage.removeItem('beluga:drafts:v1');
+    await mobileProduct.dispose();
+  });
+  const mobileRender = renderApp(mobileProduct, ['/chat']);
+  const resumeDraftLink = await within(mobileRender.container).findByRole('link', {
+    name: /New session/i,
+  });
+  await user.click(resumeDraftLink);
+  const mobileComposer = await within(mobileRender.container).findByRole('textbox', {
+    name: 'Message',
+  });
+  expect(mobileComposer).toHaveValue('Mobile restored prompt');
 });

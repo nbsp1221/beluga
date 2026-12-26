@@ -45,6 +45,40 @@ function resolveSubmittedAccessMode(
   return accessModes.includes(candidate) ? candidate : 'read-only';
 }
 
+function createInFlightFingerprints() {
+  const bySession = new Map<string, Set<string>>();
+
+  return {
+    acquire(sessionId: string, fingerprint: string): (() => void) | null {
+      const existing = bySession.get(sessionId);
+      if (existing?.has(fingerprint)) {
+        return null;
+      }
+      const next = existing ?? new Set<string>();
+      next.add(fingerprint);
+      bySession.set(sessionId, next);
+      let released = false;
+      return () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        const set = bySession.get(sessionId);
+        if (!set) {
+          return;
+        }
+        set.delete(fingerprint);
+        if (set.size === 0) {
+          bySession.delete(sessionId);
+        }
+      };
+    },
+    clearSession(sessionId: string) {
+      bySession.delete(sessionId);
+    },
+  };
+}
+
 export function createDraftLockState(draftBindings: DraftBindings, update: UpdateSession) {
   const activeFirstSends = new Map<string, { token: symbol; accessMode: AccessMode }>();
 
@@ -136,6 +170,8 @@ export function createSubmissionClient({
     { fingerprint: string; key: string; attachmentIds: readonly string[]; accepted?: boolean }
   >();
   const retryingSessions = new Set<string>();
+  const sendSeq = new Map<string, number>();
+  const inFlight = createInFlightFingerprints();
 
   async function saveDraftSession(
     id: string,
@@ -227,6 +263,8 @@ export function createSubmissionClient({
     clearSession(sessionId) {
       pendingDeliveries.delete(sessionId);
       retryingSessions.delete(sessionId);
+      sendSeq.delete(sessionId);
+      inFlight.clearSession(sessionId);
     },
     async send(id, options) {
       // Single-flight guard: never allow overlapping concurrent sends while a draft creation is in flight.
@@ -257,6 +295,15 @@ export function createSubmissionClient({
       if (payloadError) {
         throw new Error(payloadError);
       }
+
+      const attachmentIds = draftAttachments.map((item) => item.id);
+      const fingerprint = `${text}\0${attachmentIds.join(',')}`;
+      const releaseFingerprint = inFlight.acquire(id, fingerprint);
+      if (!releaseFingerprint) {
+        return;
+      }
+      const seq = (sendSeq.get(id) ?? 0) + 1;
+      sendSeq.set(id, seq);
 
       if (directText) {
         retryingSessions.add(id);
@@ -294,13 +341,15 @@ export function createSubmissionClient({
           throw error;
         }
 
-        // Claim the single-slot per-session delivery key only once the payload is ready for transport.
-        const attachmentIds = draftAttachments.map((item) => item.id);
-        const fingerprint = `${text}\0${attachmentIds.join(',')}`;
+        // Claim the single-slot per-session delivery key only once the payload is ready for transport
+        // and no newer send has superseded this preparation.
+        const isLatest = sendSeq.get(id) === seq;
         const existing = pendingDeliveries.get(id);
         const reused = existing?.fingerprint === fingerprint;
         const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
-        pendingDeliveries.set(id, delivery);
+        if (isLatest) {
+          pendingDeliveries.set(id, delivery);
+        }
 
         const client = connect(id);
         let receipt: Awaited<ReturnType<typeof client.send>>;
@@ -326,6 +375,8 @@ export function createSubmissionClient({
             draftLock.release(id, firstSendToken);
           }
           throw formatSubmissionError(error);
+        } finally {
+          releaseFingerprint();
         }
 
         delivery.accepted = true;
@@ -372,6 +423,7 @@ export function createSubmissionClient({
           onDraftRestored,
         });
       } finally {
+        releaseFingerprint();
         if (directText) {
           retryingSessions.delete(id);
           update(id, (item) => (item.retrying ? { ...item, retrying: false } : item));
