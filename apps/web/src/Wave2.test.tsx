@@ -48,7 +48,7 @@ test('demo chat supports Branch from here, Edit message -> Save & branch, and si
   await user.click(screen.getByRole('button', { name: 'Send message' }));
   expect(await screen.findByText('Follow-up turn 2')).toBeInTheDocument();
 
-  // 1. Edit message on turn 2 -> Save & branch creates a branch with edited text and preserves source.
+  // 1. Edit message on turn 2 -> Save & branch creates a branch and pre-fills the composer (OpenCode Fork::Before contract).
   const editButtons = screen.getAllByRole('button', { name: 'Edit message' });
   await user.click(editButtons[1]);
   expect(
@@ -60,8 +60,11 @@ test('demo chat supports Branch from here, Edit message -> Save & branch, and si
   fireEvent.change(editor, { target: { value: 'Edited turn 2 prompt' } });
   await user.click(screen.getByRole('button', { name: 'Save & branch' }));
 
+  await waitFor(() => expect(screen.queryByText('Follow-up turn 2')).not.toBeInTheDocument());
+  const branchedComposer = await screen.findByRole('textbox', { name: 'Message' });
+  expect(branchedComposer).toHaveValue('Edited turn 2 prompt');
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
   expect(await screen.findByText('Edited turn 2 prompt')).toBeInTheDocument();
-  expect(screen.queryByText('Follow-up turn 2')).not.toBeInTheDocument();
 
   // Source conversation still has its original turn 2.
   const source = product
@@ -358,7 +361,7 @@ test('hydrateDesktopDrafts flushes in-flight entries on pagehide within single 6
   resolveInFlight?.(Response.json({ ok: true }));
 });
 
-test('joined user messages hide Edit message and failed edit-and-branch preserves newer user input without a competing Retry toast', async ({
+test('joined user messages hide Edit message and Save & branch pre-fills the branched composer without auto-sending', async ({
   onTestFinished,
 }) => {
   const user = userEvent.setup();
@@ -383,7 +386,6 @@ test('joined user messages hide Edit message and failed edit-and-branch preserve
     createdOrder: 2,
   };
 
-  let resolveBranchSend: ((response: Response) => void) | undefined;
   let branchSendAttempts = 0;
 
   const fetchHost = vi.fn<typeof fetch>((input, init) => {
@@ -469,18 +471,16 @@ test('joined user messages hide Edit message and failed edit-and-branch preserve
     }
     if (url.pathname === '/api/conversations/sess-branched' && init?.method === 'POST') {
       branchSendAttempts += 1;
-      if (branchSendAttempts === 1) {
-        return new Promise<Response>((resolve) => {
-          resolveBranchSend = resolve;
-        });
-      }
-      return Promise.resolve(Response.json({ submissionId: 'sub-retry' }, { status: 202 }));
+      return Promise.resolve(Response.json({ submissionId: 'sub-ok' }, { status: 202 }));
     }
     return Promise.resolve(new Response(null, { status: 404 }));
   });
 
   const product = await createProduct(true, { fetchHost });
-  onTestFinished(() => product.dispose());
+  onTestFinished(() => {
+    window.localStorage.removeItem('beluga:drafts:v1');
+    return product.dispose();
+  });
   renderApp(product, ['/chat/sess-edit']);
 
   await screen.findByText('Joined steer', undefined, { timeout: 5000 });
@@ -493,27 +493,23 @@ test('joined user messages hide Edit message and failed edit-and-branch preserve
   fireEvent.change(editor, { target: { value: 'Edited first turn' } });
   await user.click(screen.getByRole('button', { name: 'Save & branch' }));
 
-  // Wait for navigation to the branched session before typing a new draft while edit send is in flight.
+  // Opens branched session with edited text pre-filled in composer and ZERO background POSTs.
   await waitFor(() => expect(screen.queryByText('Joined steer')).not.toBeInTheDocument());
-  await waitFor(() => expect(branchSendAttempts).toBe(1));
   const composer = await screen.findByRole('textbox', { name: 'Message' }, { timeout: 5000 });
-  fireEvent.change(composer, { target: { value: 'New unsent note' } });
-  expect(composer).toHaveValue('New unsent note');
-  expect(
-    product
-      .get('conversation')
-      .getSnapshot()
-      .sessions.find((item) => item.id === 'sess-branched')?.draft,
-  ).toBe('New unsent note');
+  expect(composer).toHaveValue('Edited first turn');
+  expect(branchSendAttempts).toBe(0);
 
-  // Background send fails -> newer draft is preserved, error toast is shown, and no competing Retry toast appears.
-  resolveBranchSend?.(Response.json({ error: 'Host busy' }, { status: 409 }));
-  expect(await screen.findByText('Host busy')).toBeInTheDocument();
-  expect(composer).toHaveValue('New unsent note');
-  expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  // Pagehide flushes the pre-filled edit to session storage so reload never loses it.
+  window.dispatchEvent(new Event('pagehide'));
+  const raw = window.localStorage.getItem('beluga:drafts:v1');
+  expect(raw).toContain('Edited first turn');
+
+  // Sending goes through the single normal composer pipeline.
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(branchSendAttempts).toBe(1));
 });
 
-test('edit-and-branch keeps text in composer on 504 and reuses idempotency key even after a failed local PDF read', async ({
+test('composer retry reuses idempotency key after 504 even when a stalled local PDF read fails in between', async ({
   onTestFinished,
 }) => {
   const user = userEvent.setup();
@@ -646,14 +642,15 @@ test('edit-and-branch keeps text in composer on 504 and reuses idempotency key e
   await user.click(screen.getByRole('button', { name: 'Save & branch' }));
 
   await waitFor(() => expect(screen.queryByText('Original prompt')).not.toBeInTheDocument());
-  await waitFor(() => expect(branchAKeys).toHaveLength(1));
   const composerA = await screen.findByRole('textbox', { name: 'Message' });
+  expect(composerA).toHaveValue('Edited A');
 
-  // First send fails with 504 -> edited text is restored to the empty branched composer for single-pipeline retry.
+  // User submits from composer and receives 504 -> text remains in composer for retry.
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(branchAKeys).toHaveLength(1));
   resolveBranchAFirst?.(Response.json({ error: 'Gateway timeout' }, { status: 504 }));
   expect(await screen.findByText('Gateway timeout')).toBeInTheDocument();
-  await waitFor(() => expect(composerA).toHaveValue('Edited A'));
-  expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  expect(composerA).toHaveValue('Edited A');
 
   // A stalled/failing local PDF attachment read must NEVER overwrite the uncertain delivery's idempotency key.
   let failPdfRead: (() => void) | undefined;
@@ -681,7 +678,7 @@ test('edit-and-branch keeps text in composer on 504 and reuses idempotency key e
     attachments: [],
   });
 
-  // Even while the PDF read is stalled, a direct retry of the uncertain edit reuses the exact same key.
+  // Even while the PDF read is stalled, retrying the uncertain edit reuses the exact same key.
   await new Promise<void>((resolve) => {
     void conversation
       .send('sess-branch-a', {
@@ -819,14 +816,14 @@ test('hydrateDesktopDrafts never replays a superseded in-flight normal PATCH aft
   expect(keepaliveTexts).toEqual(['newer text']);
 });
 
-test('delayed edit-and-branch excludes an independent branch PDF/draft and mobile chat list exposes a restored scratchpad', async ({
+test('mobile chat list exposes a restored non-empty scratchpad while New chat stays blank', async ({
   onTestFinished,
 }) => {
   const user = userEvent.setup();
   const summary: SessionSummary = {
-    id: 'sess-delay',
+    id: 'sess-mobile',
     workspaceId: 'ws-1',
-    title: 'Delay session',
+    title: 'Mobile session',
     agentPresetId: 'coding',
     agentPresetName: 'Coding',
     agentPresetVersion: 1,
@@ -837,16 +834,6 @@ test('delayed edit-and-branch excludes an independent branch PDF/draft and mobil
     pinnedAt: null,
     archivedAt: null,
   };
-  const branchedSummary: SessionSummary = {
-    ...summary,
-    id: 'sess-delay-branch',
-    title: 'Delay session (branch)',
-    createdOrder: 2,
-  };
-
-  let resolveBranch: ((response: Response) => void) | undefined;
-  let catalogIncludesBranch = false;
-  const branchPosts: string[] = [];
 
   const fetchHost = vi.fn<typeof fetch>((input, init) => {
     const url = new URL(input instanceof Request ? input.url : input, window.location.origin);
@@ -854,7 +841,7 @@ test('delayed edit-and-branch excludes an independent branch PDF/draft and mobil
       return Promise.resolve(
         Response.json({
           workspaces: [{ id: 'ws-1', name: 'Repo', path: '/srv/repo' }],
-          sessions: catalogIncludesBranch ? [summary, branchedSummary] : [summary],
+          sessions: [summary],
           models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low'] }],
           defaultModel: 'p/m',
           defaultAccessMode: 'read-only',
@@ -884,84 +871,9 @@ test('delayed edit-and-branch excludes an independent branch PDF/draft and mobil
         new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
       );
     }
-    if (url.pathname === '/api/conversations/sess-delay/branch' && init?.method === 'POST') {
-      catalogIncludesBranch = true;
-      return new Promise<Response>((resolve) => {
-        resolveBranch = resolve;
-      });
-    }
-    if (
-      url.pathname === '/api/conversations/sess-delay' &&
-      (!init?.method || init.method === 'GET')
-    ) {
-      return Promise.resolve(
-        Response.json({
-          messages: [
-            {
-              id: 'u1',
-              role: 'user',
-              display: 'visible',
-              submissionId: 'sub-1',
-              parts: [{ type: 'text', text: 'Original delay turn' }],
-            },
-            {
-              id: 'a1',
-              role: 'assistant',
-              display: 'visible',
-              submissionId: 'sub-1',
-              parts: [{ type: 'text', text: 'Original delay reply' }],
-            },
-          ],
-          settlements: [{ submissionId: 'sub-1', outcome: 'completed' }],
-        }),
-      );
-    }
-    if (
-      url.pathname === '/api/conversations/sess-delay-branch' &&
-      (!init?.method || init.method === 'GET')
-    ) {
-      return Promise.resolve(Response.json({ messages: [], settlements: [] }));
-    }
-    if (url.pathname === '/api/conversations/sess-delay-branch' && init?.method === 'POST') {
-      branchPosts.push(typeof init.body === 'string' ? init.body : '');
-      return Promise.resolve(Response.json({ submissionId: 'sub-branch-ok' }, { status: 202 }));
-    }
     return Promise.resolve(new Response(null, { status: 404 }));
   });
 
-  const product = await createProduct(true, { fetchHost });
-  onTestFinished(async () => {
-    await product.dispose();
-  });
-  renderApp(product, ['/chat/sess-delay']);
-
-  await screen.findByText('Original delay turn', undefined, { timeout: 5000 });
-  await user.click(screen.getByRole('button', { name: 'Edit message' }));
-  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
-    target: { value: 'Approved edit only' },
-  });
-  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
-
-  // While branch response is delayed, refresh catalog to expose the branch and populate it with an independent draft + PDF.
-  const conversation = product.get('conversation');
-  await conversation.refreshCatalog?.();
-  conversation.setDraft('sess-delay-branch', 'Private separate draft');
-  const privatePdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'secret.pdf', {
-    type: 'application/pdf',
-  });
-  expect(conversation.addDraftAttachments?.('sess-delay-branch', [privatePdf])).toBeUndefined();
-
-  // Release the delayed branch response -> sends ONLY the approved edited text (no PDF) and keeps the separate draft!
-  resolveBranch?.(Response.json(branchedSummary, { status: 201 }));
-  await waitFor(() => expect(branchPosts).toHaveLength(1));
-  expect(branchPosts[0]).toContain('Approved edit only');
-  expect(branchPosts[0]).not.toContain('secret.pdf');
-  expect(branchPosts[0]).not.toContain('Private separate draft');
-  const branchState = conversation.getSnapshot().sessions.find((s) => s.id === 'sess-delay-branch');
-  expect(branchState?.draft).toBe('Private separate draft');
-  expect(branchState?.draftAttachments?.map((a) => a.name)).toEqual(['secret.pdf']);
-
-  // Mobile chat list exposes the restored non-empty scratchpad row so mobile restart can open it directly.
   window.localStorage.setItem(
     'beluga:drafts:v1',
     JSON.stringify({ 'local:draft': { text: 'Mobile restored prompt', updatedAt: Date.now() } }),

@@ -171,6 +171,7 @@ export function createSubmissionClient({
   >();
   const retryingSessions = new Set<string>();
   const sendSeq = new Map<string, number>();
+  const deliverySeq = new Map<string, number>();
   const inFlight = createInFlightFingerprints();
 
   async function saveDraftSession(
@@ -264,6 +265,7 @@ export function createSubmissionClient({
       pendingDeliveries.delete(sessionId);
       retryingSessions.delete(sessionId);
       sendSeq.delete(sessionId);
+      deliverySeq.delete(sessionId);
       inFlight.clearSession(sessionId);
     },
     async send(id, options) {
@@ -342,12 +344,13 @@ export function createSubmissionClient({
         }
 
         // Claim the single-slot per-session delivery key only once the payload is ready for transport
-        // and no newer send has superseded this preparation.
-        const isLatest = sendSeq.get(id) === seq;
+        // and no newer delivered send has superseded this preparation.
+        const isLatestDelivery = seq >= (deliverySeq.get(id) ?? 0);
         const existing = pendingDeliveries.get(id);
         const reused = existing?.fingerprint === fingerprint;
         const delivery = reused ? existing : { fingerprint, key: uuid(), attachmentIds };
-        if (isLatest) {
+        if (isLatestDelivery) {
+          deliverySeq.set(id, seq);
           pendingDeliveries.set(id, delivery);
         }
 

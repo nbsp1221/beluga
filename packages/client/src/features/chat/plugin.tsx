@@ -82,36 +82,12 @@ function ChatPane({
               },
               onEditAndBranch: async (beforeSubmissionId: string, editedText: string) => {
                 const branched = await branchSession(session.id, { beforeSubmissionId });
+                client.setDraft(branched.id, editedText);
                 await navigate(`/chat/${branched.id}`);
                 toast.add({
                   title: 'Branched conversation',
                   description: 'Workspace files on disk are unchanged.',
                 });
-                let accepted = false;
-                void client
-                  .send(branched.id, {
-                    mode: 'Standard mode',
-                    attachments: [],
-                    text: editedText,
-                    onAccepted: () => {
-                      accepted = true;
-                    },
-                  })
-                  .catch((caught: unknown) => {
-                    const latest = client
-                      .getSnapshot()
-                      .sessions.find((item) => item.id === branched.id);
-                    if (!accepted && latest && !latest.draft.trim()) {
-                      client.setDraft(branched.id, editedText);
-                    }
-                    toast.add({
-                      type: 'error',
-                      title:
-                        caught instanceof Error && caught.message
-                          ? caught.message
-                          : 'Could not send the edited message.',
-                    });
-                  });
               },
             }
           : {}),

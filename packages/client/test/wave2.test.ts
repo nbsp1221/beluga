@@ -670,7 +670,7 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
   expect(revokedUrls.length).toBeGreaterThanOrEqual(0);
 });
 
-test('cross-tab stale scratchpad clear preserves a newer tab write and store-level send deduplicates/orders PDF preparations', async ({
+test('scratchpad clears cleanly during debounce and store-level send coalesces/orders PDF preparations', async ({
   onTestFinished,
 }) => {
   vi.useFakeTimers();
@@ -681,16 +681,14 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
   });
-  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-r5');
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-r6');
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
 
-  const tabAController = new AbortController();
-  const tabBController = new AbortController();
-  const tabCController = new AbortController();
+  const clientAController = new AbortController();
+  const clientBController = new AbortController();
   onTestFinished(() => {
-    tabAController.abort();
-    tabBController.abort();
-    tabCController.abort();
+    clientAController.abort();
+    clientBController.abort();
     configureDraftStorage(undefined);
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -732,7 +730,14 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
         // Stalled older PDF POST gets 400.
         return Promise.resolve(Response.json({ error: 'Bad attachment' }, { status: 400 }));
       }
-      return Promise.resolve(Response.json({ submissionId: 'sub-retry-ok' }, { status: 202 }));
+      if (postIndex === 4) {
+        return Promise.resolve(Response.json({ submissionId: 'sub-retry-ok' }, { status: 202 }));
+      }
+      if (postIndex === 5) {
+        // First PDF gets 504 after a newer unreadable PDF failed locally.
+        return Promise.resolve(Response.json({ error: 'Timeout PDF' }, { status: 504 }));
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-pdf-retry-ok' }, { status: 202 }));
     }
     return Promise.resolve(new Response(null, { status: 404 }));
   });
@@ -762,43 +767,31 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
     }),
   });
 
-  // 1. Cross-tab scratchpad protection: Tab A writes, Tab B overwrites, Tab A clears -> Tab B survives!
-  const tabA = createConnectedConversation({
-    signal: tabAController.signal,
+  // 1. Persisting a scratchpad, editing it, and clearing during debounce immediately retires storage.
+  const clientA = createConnectedConversation({
+    signal: clientAController.signal,
     request,
     fetchHost,
     sessions: [makeSummary()],
     ...makeDeps(),
   });
-  const tabB = createConnectedConversation({
-    signal: tabBController.signal,
-    request,
-    fetchHost,
-    sessions: [],
-    ...makeDeps(),
-  });
-
-  const draftA = tabA.getSnapshot().sessions.find((s) => s.isDraft);
-  const draftB = tabB.getSnapshot().sessions.find((s) => s.isDraft);
-  if (!draftA || !draftB) {
-    throw new Error('Expected draft sessions in both tabs.');
+  const draftA = clientA.getSnapshot().sessions.find((s) => s.isDraft);
+  if (!draftA) {
+    throw new Error('Expected initial draft session.');
   }
-  tabA.setDraft(draftA.id, 'Tab A older prompt');
+  clientA.setDraft(draftA.id, 'Persisted prefix');
   vi.advanceTimersByTime(350);
-
-  tabB.setDraft(draftB.id, 'Tab B newer prompt');
-  vi.advanceTimersByTime(350);
-
-  // Tab A clears its stale composer -> must NOT delete Tab B's newer persisted scratchpad.
-  tabA.setDraft(draftA.id, '');
-  const tabC = createConnectedConversation({
-    signal: tabCController.signal,
+  clientA.setDraft(draftA.id, 'Persisted prefix + pending edit');
+  // Clear BEFORE the 300ms debounce fires -> must remove 'Persisted prefix' from storage immediately.
+  clientA.setDraft(draftA.id, '');
+  const clientB = createConnectedConversation({
+    signal: clientBController.signal,
     request,
     fetchHost,
     sessions: [],
     ...makeDeps(),
   });
-  expect(tabC.getSnapshot().sessions.find((s) => s.isDraft)?.draft).toBe('Tab B newer prompt');
+  expect(clientB.getSnapshot().sessions.find((s) => s.isDraft)?.draft).toBe('');
 
   // 2. Store-owned Single-Flight coalesces overlapping identical PDF sends across composer remounts.
   const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
@@ -810,16 +803,16 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
         resolveFirstPdf = () => resolve(pdfBytes.buffer);
       }),
   });
-  tabA.setDraft('s1', 'Send once with PDF');
-  expect(tabA.addDraftAttachments?.('s1', [pdf1])).toBeUndefined();
+  clientA.setDraft('s1', 'Send once with PDF');
+  expect(clientA.addDraftAttachments?.('s1', [pdf1])).toBeUndefined();
 
   const firstSend = new Promise<void>((resolve) => {
-    void tabA
+    void clientA
       .send('s1', { mode: 'Standard mode', attachments: [], onAccepted: resolve })
       .catch(() => undefined);
   });
   // Overlapping identical send (simulating Composer remount) coalesces without a second POST.
-  await tabA.send('s1', { mode: 'Standard mode', attachments: [] });
+  await clientA.send('s1', { mode: 'Standard mode', attachments: [] });
   resolveFirstPdf?.();
   await firstSend;
   expect(postedKeys).toHaveLength(1);
@@ -833,17 +826,18 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
         resolveStalledPdf = () => resolve(pdfBytes.buffer);
       }),
   });
-  tabA.setDraft('s1', 'Older slow PDF prompt');
-  expect(tabA.addDraftAttachments?.('s1', [pdf2])).toBeUndefined();
-  const pdf2Id = tabA.getSnapshot().sessions.find((s) => s.id === 's1')?.draftAttachments?.[0]?.id;
-  const stalledOld = tabA.send('s1', { mode: 'Standard mode', attachments: [] });
+  clientA.setDraft('s1', 'Older slow PDF prompt');
+  expect(clientA.addDraftAttachments?.('s1', [pdf2])).toBeUndefined();
+  const pdf2Id = clientA.getSnapshot().sessions.find((s) => s.id === 's1')
+    ?.draftAttachments?.[0]?.id;
+  const stalledOld = clientA.send('s1', { mode: 'Standard mode', attachments: [] });
 
   // Remove PDF, replace draft with newer prompt, and receive 504.
   if (pdf2Id) {
-    tabA.removeDraftAttachment?.('s1', pdf2Id);
+    clientA.removeDraftAttachment?.('s1', pdf2Id);
   }
-  tabA.setDraft('s1', 'Newer 504 prompt');
-  await expect(tabA.send('s1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow();
+  clientA.setDraft('s1', 'Newer 504 prompt');
+  await expect(clientA.send('s1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow();
   expect(postedKeys).toHaveLength(2);
   const newerKey = postedKeys[1];
 
@@ -854,11 +848,59 @@ test('cross-tab stale scratchpad clear preserves a newer tab write and store-lev
 
   // Retrying the newer prompt reuses the exact same 504 idempotency key!
   const retryAccepted = new Promise<void>((resolve) => {
-    void tabA
+    void clientA
       .send('s1', { mode: 'Standard mode', attachments: [], onAccepted: resolve })
       .catch(() => undefined);
   });
   await retryAccepted;
   expect(postedKeys).toHaveLength(4);
   expect(postedKeys[3]).toBe(newerKey);
+
+  // 4. A newer attachment preparation failing locally must NOT block an earlier stalled PDF from saving its 504 retry key.
+  let resolveGoodPdf: (() => void) | undefined;
+  let goodPdfCalls = 0;
+  const goodPdf = new File([pdfBytes], 'good.pdf', { type: 'application/pdf' });
+  Object.defineProperty(goodPdf, 'arrayBuffer', {
+    value: () => {
+      goodPdfCalls += 1;
+      if (goodPdfCalls === 1) {
+        return new Promise<ArrayBuffer>((resolve) => {
+          resolveGoodPdf = () => resolve(pdfBytes.buffer);
+        });
+      }
+      return Promise.resolve(pdfBytes.buffer);
+    },
+  });
+  const badPdf = new File([pdfBytes], 'broken.pdf', { type: 'application/pdf' });
+  Object.defineProperty(badPdf, 'arrayBuffer', {
+    value: () => Promise.reject(new Error('Unreadable PDF')),
+  });
+
+  clientA.setDraft('s1', 'Good PDF prompt');
+  expect(clientA.addDraftAttachments?.('s1', [goodPdf])).toBeUndefined();
+  const goodPdfSend = clientA.send('s1', { mode: 'Standard mode', attachments: [] });
+
+  // Add unreadable PDF and trigger a newer attempt that fails locally before transport.
+  expect(clientA.addDraftAttachments?.('s1', [badPdf])).toBeUndefined();
+  const badPdfId = clientA.getSnapshot().sessions.find((s) => s.id === 's1')
+    ?.draftAttachments?.[1]?.id;
+  await expect(clientA.send('s1', { mode: 'Standard mode', attachments: [] })).rejects.toThrow();
+  if (badPdfId) {
+    clientA.removeDraftAttachment?.('s1', badPdfId);
+  }
+
+  // First good PDF reaches transport and receives 504 -> must retain its key for unchanged retry.
+  resolveGoodPdf?.();
+  await expect(goodPdfSend).rejects.toThrow();
+  expect(postedKeys).toHaveLength(5);
+  const goodPdfKey = postedKeys[4];
+
+  const goodRetryAccepted = new Promise<void>((resolve) => {
+    void clientA
+      .send('s1', { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .catch(() => undefined);
+  });
+  await goodRetryAccepted;
+  expect(postedKeys).toHaveLength(6);
+  expect(postedKeys[5]).toBe(goodPdfKey);
 });

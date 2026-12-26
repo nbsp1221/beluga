@@ -165,14 +165,6 @@ export function createDraftPersistence(
   const scope = normalizeScope(hostScope);
   const pending = new Map<string, DesktopDraftPatchEntry>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let expectedNewChat: { text: string; updatedAt: number } | null = null;
-  let lastWriteTimestamp = 0;
-
-  const nextTimestamp = () => {
-    const now = Date.now();
-    lastWriteTimestamp = now > lastWriteTimestamp ? now : lastWriteTimestamp + 1;
-    return lastWriteTimestamp;
-  };
 
   const sessionKey = (id: string) => `${scope}:session:${encodeURIComponent(id)}`.slice(0, 256);
 
@@ -241,58 +233,6 @@ export function createDraftPersistence(
     currentAdapter().patch([{ key, text: null }]);
   };
 
-  const readNewChat = (stored?: ReadonlyMap<string, DesktopDraftValue>): string => {
-    const queued = pending.get(newChatKey);
-    if (queued) {
-      return queued.text ?? '';
-    }
-    const entry = (stored ?? currentAdapter().readAll()).get(newChatKey);
-    if (entry) {
-      expectedNewChat = { text: entry.text, updatedAt: entry.updatedAt };
-      return entry.text;
-    }
-    expectedNewChat = null;
-    return '';
-  };
-
-  const writeNewChat = (text: string) => {
-    if (!desktopDraftKeySchema.safeParse(newChatKey).success) {
-      return;
-    }
-    if (text.length === 0) {
-      clearNewChat();
-      return;
-    }
-    const clamped = clampDraftText(text);
-    const updatedAt = nextTimestamp();
-    expectedNewChat = { text: clamped, updatedAt };
-    pending.set(newChatKey, {
-      key: newChatKey,
-      text: clamped,
-      updatedAt,
-    });
-    scheduleFlush();
-  };
-
-  const clearNewChat = () => {
-    if (!desktopDraftKeySchema.safeParse(newChatKey).success) {
-      return;
-    }
-    pending.delete(newChatKey);
-    const expected = expectedNewChat;
-    expectedNewChat = null;
-    if (!expected) {
-      return;
-    }
-    const stored = currentAdapter().readAll().get(newChatKey);
-    if (!stored) {
-      return;
-    }
-    if (stored.text === expected.text && stored.updatedAt === expected.updatedAt) {
-      currentAdapter().patch([{ key: newChatKey, text: null }]);
-    }
-  };
-
   pendingDrainCallbacks.add(drainPending);
   syncPageHideListener();
   signal?.addEventListener(
@@ -319,15 +259,15 @@ export function createDraftPersistence(
 
       return {
         readSessionDraft: (id) => readFrom(sessionKey(id)),
-        readNewChatDraft: () => readNewChat(stored),
+        readNewChatDraft: () => readFrom(newChatKey),
       };
     },
     readSessionDraft: (id) => readByKey(sessionKey(id)),
-    readNewChatDraft: () => readNewChat(),
+    readNewChatDraft: () => readByKey(newChatKey),
     setSessionDraft: (id, text) => writeByKey(sessionKey(id), text),
-    setNewChatDraft: (text) => writeNewChat(text),
+    setNewChatDraft: (text) => writeByKey(newChatKey, text),
     clearSessionDraft: (id) => clearByKey(sessionKey(id)),
-    clearNewChatDraft: () => clearNewChat(),
+    clearNewChatDraft: () => clearByKey(newChatKey),
     flush,
   };
 }
