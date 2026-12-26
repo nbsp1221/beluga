@@ -49,14 +49,23 @@ function createRetryInvalidators() {
   const callbacksBySession = new Map<string, Set<() => void>>();
 
   return {
-    invalidate(sessionId: string) {
+    invalidate(sessionId: string, except?: () => void) {
       const callbacks = callbacksBySession.get(sessionId);
       if (!callbacks) {
         return;
       }
-      callbacksBySession.delete(sessionId);
+      const remaining = new Set<() => void>();
       for (const callback of callbacks) {
-        callback();
+        if (callback === except) {
+          remaining.add(callback);
+        } else {
+          callback();
+        }
+      }
+      if (remaining.size > 0) {
+        callbacksBySession.set(sessionId, remaining);
+      } else {
+        callbacksBySession.delete(sessionId);
       }
     },
     register(sessionId: string, callback?: () => void) {
@@ -270,12 +279,6 @@ export function createSubmissionClient({
         throw new Error('Attachments must be added through the session draft.');
       }
       const session = snapshot.sessions.find((session) => session.id === id);
-      if (session?.savingRunSettings || session?.savingAccessMode) {
-        throw new Error('Wait for model or permission changes to finish before sending.');
-      }
-      if (session?.compacting) {
-        throw new Error('Wait for context compaction to finish before sending.');
-      }
       const directText = options.text !== undefined;
       if (directText && retryingSessions.has(id)) {
         return;
@@ -285,13 +288,18 @@ export function createSubmissionClient({
       if (!session || (!text && !draftAttachments.length)) {
         return;
       }
+      // Register before throw guards so blocked-retry toasts (e.g. savingRunSettings) are tracked for invalidation.
+      retries.register(id, options.onSuperseded);
+      if (session.savingRunSettings || session.savingAccessMode) {
+        throw new Error('Wait for model or permission changes to finish before sending.');
+      }
+      if (session.compacting) {
+        throw new Error('Wait for context compaction to finish before sending.');
+      }
       const payloadError = validateSubmissionPayloadSize(text, draftAttachments);
       if (payloadError) {
         throw new Error(payloadError);
       }
-
-      retries.invalidate(id);
-      retries.register(id, options.onSuperseded);
 
       if (directText) {
         retryingSessions.add(id);
@@ -345,6 +353,8 @@ export function createSubmissionClient({
           throw error;
         }
 
+        // Only invalidate prior retry actions once local preparation succeeds and the payload reaches transport.
+        retries.invalidate(id, options.onSuperseded);
         const client = connect(id);
         let receipt: Awaited<ReturnType<typeof client.send>>;
         try {

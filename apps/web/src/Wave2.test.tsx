@@ -833,3 +833,230 @@ test('hydrateDesktopDrafts never replays a superseded in-flight normal PATCH aft
   window.dispatchEvent(new Event('pagehide'));
   expect(keepaliveTexts).toEqual(['newer text']);
 });
+
+test('edit-and-branch retains Retry when a follow-up fails before delivery and invalidates a Retry blocked by savingRunSettings', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const summary: SessionSummary = {
+    id: 'sess-r3',
+    workspaceId: 'ws-1',
+    title: 'Round 3 session',
+    agentPresetId: 'coding',
+    agentPresetName: 'Coding',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: [],
+    runSettings: { model: 'p/m', effort: 'default' },
+    accessMode: 'read-only',
+    createdOrder: 1,
+    pinnedAt: null,
+    archivedAt: null,
+  };
+  const branchedLocalFail: SessionSummary = {
+    ...summary,
+    id: 'sess-r3-local',
+    title: 'Round 3 session (branch)',
+    createdOrder: 2,
+  };
+  const branchedBlockedRetry: SessionSummary = {
+    ...summary,
+    id: 'sess-r3-blocked',
+    title: 'Round 3 session (branch)',
+    createdOrder: 3,
+  };
+
+  let branchCount = 0;
+  let resolveLocalEdit: ((response: Response) => void) | undefined;
+  let localBranchPosts = 0;
+  let resolveBlockedEdit: ((response: Response) => void) | undefined;
+  let resolveRunSettingsSave: ((response: Response) => void) | undefined;
+  let blockedBranchPosts = 0;
+
+  const fetchHost = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.origin);
+    if (url.pathname === '/api/conversations' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(
+        Response.json({
+          workspaces: [{ id: 'ws-1', name: 'Repo', path: '/srv/repo' }],
+          sessions: [summary],
+          models: [{ id: 'p/m', name: 'Model', providerName: 'P', efforts: ['low', 'high'] }],
+          defaultModel: 'p/m',
+          defaultAccessMode: 'read-only',
+        }),
+      );
+    }
+    if (url.pathname === '/api/agent-presets') {
+      return Promise.resolve(
+        Response.json({
+          defaultPresetId: 'coding',
+          presets: [
+            {
+              id: 'coding',
+              name: 'Coding',
+              description: '',
+              instructions: 'Help with coding.',
+              capabilities: [],
+              version: 1,
+            },
+          ],
+          capabilities: [],
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/activity') {
+      return Promise.resolve(
+        new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      );
+    }
+    if (url.pathname === '/api/conversations/sess-r3/branch' && init?.method === 'POST') {
+      branchCount += 1;
+      return Promise.resolve(
+        Response.json(branchCount === 1 ? branchedLocalFail : branchedBlockedRetry, {
+          status: 201,
+        }),
+      );
+    }
+    if (url.pathname === '/api/conversations/sess-r3' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(
+        Response.json({
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Original R3' }],
+            },
+            {
+              id: 'a1',
+              role: 'assistant',
+              display: 'visible',
+              submissionId: 'sub-1',
+              parts: [{ type: 'text', text: 'Reply R3' }],
+            },
+          ],
+          settlements: [{ submissionId: 'sub-1', outcome: 'completed' }],
+        }),
+      );
+    }
+    if (
+      (url.pathname === '/api/conversations/sess-r3-local' ||
+        url.pathname === '/api/conversations/sess-r3-blocked') &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return Promise.resolve(Response.json({ messages: [], settlements: [] }));
+    }
+    if (url.pathname === '/api/conversations/sess-r3-local' && init?.method === 'POST') {
+      localBranchPosts += 1;
+      if (localBranchPosts === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveLocalEdit = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-local-retry' }, { status: 202 }));
+    }
+    if (
+      url.pathname === '/api/conversations/sess-r3-blocked/run-settings' &&
+      init?.method === 'PUT'
+    ) {
+      return new Promise<Response>((resolve) => {
+        resolveRunSettingsSave = resolve;
+      });
+    }
+    if (url.pathname === '/api/conversations/sess-r3-blocked' && init?.method === 'POST') {
+      blockedBranchPosts += 1;
+      if (blockedBranchPosts === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveBlockedEdit = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ submissionId: 'sub-blocked-ok' }, { status: 202 }));
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const product = await createProduct(true, { fetchHost });
+  onTestFinished(async () => {
+    await product.dispose();
+  });
+  renderApp(product, ['/chat/sess-r3']);
+
+  // Case 1: Unreadable PDF follow-up fails locally before delivery -> edit Retry recovery is retained.
+  await screen.findByText('Original R3', undefined, { timeout: 5000 });
+  await user.click(screen.getByRole('button', { name: 'Edit message' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
+    target: { value: 'Edited local case' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
+
+  await waitFor(() => expect(screen.queryByText('Original R3')).not.toBeInTheDocument());
+  await waitFor(() => expect(localBranchPosts).toBe(1));
+  const composer1 = await screen.findByRole('textbox', { name: 'Message' });
+  fireEvent.change(composer1, { target: { value: 'Follow-up with bad PDF' } });
+
+  const unreadablePdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'broken.pdf', {
+    type: 'application/pdf',
+  });
+  Object.defineProperty(unreadablePdf, 'arrayBuffer', {
+    value: () => Promise.reject(new Error('Unreadable PDF')),
+  });
+  vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function onRead(
+    this: FileReader,
+  ) {
+    queueMicrotask(() => {
+      this.dispatchEvent(new Event('error'));
+    });
+  });
+  const conversation = product.get('conversation');
+  expect(conversation.addDraftAttachments?.('sess-r3-local', [unreadablePdf])).toBeUndefined();
+  await expect(
+    conversation.send('sess-r3-local', { mode: 'Standard mode', attachments: [] }),
+  ).rejects.toThrow();
+  expect(localBranchPosts).toBe(1);
+
+  // Original edit rejects with 409 -> follow-up draft stays intact AND Retry button is still offered.
+  resolveLocalEdit?.(Response.json({ error: 'Conflict on edit' }, { status: 409 }));
+  expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  expect(composer1).toHaveValue('Follow-up with bad PDF');
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(localBranchPosts).toBe(2));
+
+  // Case 2: Retry clicked while savingRunSettings is pending -> replacement blocked Retry toast
+  // is still invalidated when a subsequent follow-up reaches transport.
+  await user.click(screen.getByRole('link', { name: 'Round 3 session' }));
+  await screen.findByText('Original R3', undefined, { timeout: 5000 });
+  await user.click(screen.getByRole('button', { name: 'Edit message' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Edit message' }), {
+    target: { value: 'Edited blocked case' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Save & branch' }));
+
+  await waitFor(() => expect(screen.queryByText('Original R3')).not.toBeInTheDocument());
+  await waitFor(() => expect(blockedBranchPosts).toBe(1));
+  const composer2 = await screen.findByRole('textbox', { name: 'Message' });
+  fireEvent.change(composer2, { target: { value: 'Follow-up after settings' } });
+
+  resolveBlockedEdit?.(Response.json({ error: 'Gateway timeout' }, { status: 504 }));
+  const firstRetry = await screen.findByRole('button', { name: 'Retry' });
+
+  // Start savingRunSettings so clicking Retry throws early and spawns Toast 2.
+  const settingsSavePromise = conversation.setRunSettings?.('sess-r3-blocked', {
+    model: 'p/m',
+    effort: 'high',
+  });
+  await user.click(firstRetry);
+  expect(
+    await screen.findByText(/Wait for model or permission changes to finish/i),
+  ).toBeInTheDocument();
+  expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+  // Finish settings save and send the separate follow-up -> Toast 2's Retry is invalidated & dismissed!
+  resolveRunSettingsSave?.(Response.json({ model: 'p/m', effort: 'high' }));
+  await settingsSavePromise;
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(blockedBranchPosts).toBe(2));
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument(),
+  );
+  expect(blockedBranchPosts).toBe(2);
+});

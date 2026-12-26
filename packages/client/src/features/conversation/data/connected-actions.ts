@@ -7,7 +7,7 @@ import {
 } from '@workspace/protocol/host';
 import type { HostRequest } from '../../../transport/host-http.js';
 import type { ConnectedWorkspaceClient } from '../../workspaces/contract.js';
-import type { ConversationClient, ConversationSnapshot, Session } from '../contract.js';
+import type { ConversationClient, ConversationSnapshot } from '../contract.js';
 import {
   prepareDraftAttachments,
   revokeDraftAttachment,
@@ -320,7 +320,6 @@ export function createDraftAttachmentActions(
   getSnapshot: () => ConversationSnapshot,
   update: UpdateSession,
   onRemoveAttachment: (sessionId: string, attachmentId: string) => void,
-  onMutateDraftAttachments?: (session: Session) => void,
 ): Pick<ConversationClient, 'addDraftAttachments' | 'removeDraftAttachment'> {
   signal.addEventListener(
     'abort',
@@ -350,7 +349,6 @@ export function createDraftAttachmentActions(
           ...item,
           draftAttachments: [...(item.draftAttachments ?? []), ...accepted],
         }));
-        onMutateDraftAttachments?.(session);
       }
       return error;
     },
@@ -365,9 +363,6 @@ export function createDraftAttachmentActions(
         ...item,
         draftAttachments: (item.draftAttachments ?? []).filter((att) => att.id !== attachmentId),
       }));
-      if (session && removed) {
-        onMutateDraftAttachments?.(session);
-      }
     },
   };
 }

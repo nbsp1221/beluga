@@ -92,7 +92,7 @@ export function createConnectedConversation({
     );
   };
 
-  const workspaceDrafts = createWorkspaceDraftStore(drafts, signal);
+  const workspaceDrafts = createWorkspaceDraftStore(drafts);
 
   function createDraftSession(
     workspaceId: string | null,
@@ -100,12 +100,7 @@ export function createConnectedConversation({
     skipHydrate: boolean,
   ): Session {
     const id = uuid();
-    const { draft, draftAttachments } = workspaceDrafts.hydrateNewDraft(
-      id,
-      workspaceId,
-      reader,
-      skipHydrate,
-    );
+    const draft = workspaceDrafts.hydrateNewDraft(id, workspaceId, reader, skipHydrate);
     return {
       id,
       workspaceId,
@@ -113,7 +108,7 @@ export function createConnectedConversation({
       agentPresetId: agentPresets.getSnapshot().defaultPresetId ?? undefined,
       isDraft: true,
       draft,
-      draftAttachments,
+      draftAttachments: [],
       messages: [],
     };
   }
@@ -258,7 +253,6 @@ export function createConnectedConversation({
     getSnapshot,
     update,
     (sessionId, attachmentId) => submission.retireAttachment(sessionId, attachmentId),
-    (session) => workspaceDrafts.touchAttachments(session),
   );
 
   const lifecycleActions = createSessionLifecycleActions({
@@ -303,22 +297,21 @@ export function createConnectedConversation({
         return;
       }
       rememberWorkspace(workspaceId);
-      const next =
+      const nextDraft =
         current.workspaceId === workspaceId
-          ? { draft: current.draft, draftAttachments: current.draftAttachments ?? [] }
+          ? current.draft
           : workspaceDrafts.switchWorkspace(
               id,
-              current.workspaceId,
               workspaceId,
               current.draft,
               current.draftAttachments ?? [],
+              hasInFlightDraftForWorkspace(workspaceId),
             );
       update(id, (session) => ({
         ...session,
         workspaceId,
         agentPresetId,
-        draft: next.draft,
-        draftAttachments: next.draftAttachments,
+        draft: nextDraft,
         accessMode:
           session.workspaceId === workspaceId && session.agentPresetId === agentPresetId
             ? session.accessMode

@@ -394,14 +394,15 @@ test('connected drafts isolate per-workspace drafts, prevent in-flight leak/wipe
   expect(initialDraft.workspaceId).toBe('w1');
   expect(initialDraft.draft).toBe('Draft in W1');
 
-  // Switching workspace from w1 -> w2 preserves w1's draft and loads w2's independent draft.
+  // Non-empty workspace switch keeps the session's own text without overwriting w2 or deleting w1.
   client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
-    'Draft in W2',
+    'Draft in W1',
   );
   expect(cache.get('local:workspace:w1')?.text).toBe('Draft in W1');
+  expect(cache.get('local:workspace:w2')?.text).toBe('Draft in W2');
 
-  // Switching back to w1 restores W1's draft without clobbering W2.
+  // Switching back to w1 keeps w1's draft intact without touching w2.
   client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
   expect(client.getSnapshot().sessions.find((s) => s.id === initialDraft.id)?.draft).toBe(
     'Draft in W1',
@@ -579,7 +580,8 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
   }
   client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
 
-  // 1. Live >32 KiB text + PDF attachment survive workspace round trip even when localStorage throws SecurityError.
+  // 1. Live >32 KiB text + PDF attachment stay together on the session across workspace round trips
+  // even when localStorage throws SecurityError.
   const longPrompt = 'L'.repeat(35_016);
   client.setDraft(initialDraft.id, longPrompt);
   const pdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'spec.pdf', {
@@ -591,46 +593,97 @@ test('workspace live draft store preserves >32 KiB text, SecurityError storage, 
       ?.draftAttachments,
   ).toHaveLength(1);
 
-  // Switching to w2 isolates w2's draft and does NOT carry w1's PDF into w2!
   client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
   const inW2 = client.getSnapshot().sessions.find((session) => session.id === initialDraft.id);
-  expect(inW2?.draft).toBe('');
-  expect(inW2?.draftAttachments ?? []).toHaveLength(0);
-  client.setDraft(initialDraft.id, 'Short W2 prompt');
+  expect(inW2?.draft).toHaveLength(35_016);
+  expect(inW2?.draftAttachments?.map((att) => att.name)).toEqual(['spec.pdf']);
 
-  // Returning to w1 restores the exact 35,016-char prompt AND spec.pdf without truncation!
   client.setDraftConfiguration?.(initialDraft.id, 'w1', 'coding');
   const backInW1 = client.getSnapshot().sessions.find((session) => session.id === initialDraft.id);
   expect(backInW1?.draft).toHaveLength(35_016);
   expect(backInW1?.draftAttachments?.map((att) => att.name)).toEqual(['spec.pdf']);
 
-  // Returning to w2 preserves Short W2 prompt even with SecurityError localStorage!
-  client.setDraftConfiguration?.(initialDraft.id, 'w2', 'coding');
-  expect(
-    client.getSnapshot().sessions.find((session) => session.id === initialDraft.id)?.draft,
-  ).toBe('Short W2 prompt');
+  // 2. Round 3 probes (using working storage) for cross-draft attachment isolation,
+  // attachment-only sends, stale copy navigation, and read-vs-write retirement.
+  const cache = new Map<string, DesktopDraftValue>();
+  configureDraftStorage({
+    readAll: () => cache,
+    patch: (entries) => {
+      for (const entry of entries) {
+        if (entry.text === null) {
+          cache.delete(entry.key);
+        } else {
+          cache.set(entry.key, { text: entry.text, updatedAt: entry.updatedAt ?? Date.now() });
+        }
+      }
+    },
+  });
 
-  // 2. Merely opening a second draft in w2 (read-only) must NOT prevent sending the first draft from clearing w2!
-  const secondW2DraftId = await client.createSession('w2');
-  expect(
-    client.getSnapshot().sessions.find((session) => session.id === secondW2DraftId)?.draft,
-  ).toBe('Short W2 prompt');
+  // Probe A: Two drafts in w1; attach A.pdf to D1, switch D1 to w2, edit D2 -> D3 has NO A.pdf.
+  const d1Id = await client.createSession('w1');
+  const d2Id = await client.createSession('w1');
+  expect(client.addDraftAttachments?.(d1Id, [pdf])).toBeUndefined();
+  client.setDraftConfiguration?.(d1Id, 'w2', 'coding');
+  client.setDraft(d2Id, 'Independent D2 text');
+  const d3Id = await client.createSession('w1');
+  const d3 = client.getSnapshot().sessions.find((session) => session.id === d3Id);
+  expect(d3?.draft).toBe('Independent D2 text');
+  expect(d3?.draftAttachments ?? []).toHaveLength(0);
 
-  // Send the original draft (initialDraft) in w2 (aborting before SSE wait finishes after 202 acceptance).
-  const accepted = new Promise<void>((resolve) => {
+  // Probe B: Two empty w2 chats; persist text in second, attach PDF-only in first and send -> second's text survives.
+  const emptyA = await client.createSession('w2');
+  const emptyB = await client.createSession('w2');
+  client.setDraft(emptyB, 'Saved W2 prompt');
+  expect(client.addDraftAttachments?.(emptyA, [pdf])).toBeUndefined();
+  const pdfAccepted = new Promise<void>((resolve) => {
     void client
-      .send(initialDraft.id, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .send(emptyA, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
       .catch(() => undefined);
   });
-  await accepted;
-
-  // Opening a third new chat in w2 sees an empty draft (already-sent text was retired).
-  const thirdW2DraftId = await client.createSession('w2');
+  await pdfAccepted;
+  const checkW2AfterPdfOnly = await client.createSession('w2');
   expect(
-    client.getSnapshot().sessions.find((session) => session.id === thirdW2DraftId)?.draft,
-  ).toBe('');
+    client.getSnapshot().sessions.find((session) => session.id === checkW2AfterPdfOnly)?.draft,
+  ).toBe('Saved W2 prompt');
 
-  // Aborting client cleans up stashed w1 attachment preview URLs cleanly.
+  // Probe C: Stale copy switching away from w2 must NOT overwrite newer w2 text or resurrect retired text.
+  const staleCopy = await client.createSession('w2');
+  const newerCopy = await client.createSession('w2');
+  expect(client.getSnapshot().sessions.find((session) => session.id === staleCopy)?.draft).toBe(
+    'Saved W2 prompt',
+  );
+  client.setDraft(newerCopy, 'Newer W2 prompt');
+  client.setDraftConfiguration?.(staleCopy, 'w1', 'coding');
+  const afterStaleSwitch = await client.createSession('w2');
+  expect(
+    client.getSnapshot().sessions.find((session) => session.id === afterStaleSwitch)?.draft,
+  ).toBe('Newer W2 prompt');
+
+  // Probe D: Merely opening another copy (read-only) does NOT block original send from retiring text;
+  // switching away from the leftover copy afterwards does NOT resurrect retired text.
+  const copyReadOnly = await client.createSession('w2');
+  expect(client.getSnapshot().sessions.find((session) => session.id === copyReadOnly)?.draft).toBe(
+    'Newer W2 prompt',
+  );
+  const retiredAccepted = new Promise<void>((resolve) => {
+    void client
+      .send(newerCopy, { mode: 'Standard mode', attachments: [], onAccepted: resolve })
+      .catch(() => undefined);
+  });
+  await retiredAccepted;
+  client.setDraftConfiguration?.(copyReadOnly, 'w1', 'coding');
+  const afterRetire = await client.createSession('w2');
+  expect(client.getSnapshot().sessions.find((session) => session.id === afterRetire)?.draft).toBe(
+    '',
+  );
+
+  // Empty draft switching into a workspace with saved text hydrates it cleanly.
+  const emptySwitch = await client.createSession('w2');
+  client.setDraftConfiguration?.(emptySwitch, 'w1', 'coding');
+  expect(client.getSnapshot().sessions.find((session) => session.id === emptySwitch)?.draft).toBe(
+    'Independent D2 text',
+  );
+
   controller.abort();
   expect(revokedUrls.length).toBeGreaterThanOrEqual(0);
 });

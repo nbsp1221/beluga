@@ -1,186 +1,80 @@
 import type { DraftAttachment, Session } from '../contract.js';
 import type { DraftPersistence, DraftReader } from './draft-store.js';
-import { revokeDraftAttachment } from './attachments.js';
 
-interface WorkspaceDraftEntry {
-  text: string;
-  stashedAttachments: readonly DraftAttachment[];
-  revision: number;
-}
-
-export function createWorkspaceDraftStore(drafts: DraftPersistence, signal: AbortSignal) {
-  const entries = new Map<string, WorkspaceDraftEntry>();
+export function createWorkspaceDraftStore(drafts: DraftPersistence) {
+  const revisions = new Map<string, number>();
   const sessionRevisions = new Map<string, { workspaceId: string | null; revision: number }>();
 
   const keyFor = (workspaceId: string | null) => workspaceId ?? '__none__';
+  const currentRevision = (workspaceId: string | null) => revisions.get(keyFor(workspaceId)) ?? 0;
 
-  const clearEntry = (workspaceId: string | null, entry: WorkspaceDraftEntry) => {
-    for (const attachment of entry.stashedAttachments) {
-      revokeDraftAttachment(attachment);
-    }
-    entry.text = '';
-    entry.stashedAttachments = [];
-    entry.revision += 1;
-    drafts.clearWorkspaceDraft(workspaceId);
+  const bumpRevision = (workspaceId: string | null) => {
+    const next = currentRevision(workspaceId) + 1;
+    revisions.set(keyFor(workspaceId), next);
+    return next;
   };
 
-  const ensureEntry = (
+  const hydrateFromStorage = (
+    sessionId: string,
     workspaceId: string | null,
     reader: Pick<DraftReader, 'readWorkspaceDraft'>,
-  ): WorkspaceDraftEntry => {
-    const key = keyFor(workspaceId);
-    const existing = entries.get(key);
-    if (existing) {
-      return existing;
+    skipHydrate: boolean,
+  ): string => {
+    if (skipHydrate) {
+      sessionRevisions.delete(sessionId);
+      return '';
     }
     const text = reader.readWorkspaceDraft(workspaceId);
-    const created: WorkspaceDraftEntry = {
-      text,
-      stashedAttachments: [],
-      revision: text ? 1 : 0,
-    };
-    entries.set(key, created);
-    return created;
+    // Reading/opening a draft records the observed revision without incrementing it.
+    if (text) {
+      sessionRevisions.set(sessionId, { workspaceId, revision: currentRevision(workspaceId) });
+    } else {
+      sessionRevisions.delete(sessionId);
+    }
+    return text;
   };
 
-  signal.addEventListener(
-    'abort',
-    () => {
-      for (const entry of entries.values()) {
-        for (const attachment of entry.stashedAttachments) {
-          revokeDraftAttachment(attachment);
-        }
-      }
-      entries.clear();
-      sessionRevisions.clear();
-    },
-    { once: true },
-  );
-
   return {
-    hydrateNewDraft(
-      sessionId: string,
-      workspaceId: string | null,
-      reader: Pick<DraftReader, 'readWorkspaceDraft'>,
-      skipHydrate: boolean,
-    ): { draft: string; draftAttachments: readonly DraftAttachment[] } {
-      if (skipHydrate) {
-        sessionRevisions.delete(sessionId);
-        return { draft: '', draftAttachments: [] };
-      }
-      const entry = ensureEntry(workspaceId, reader);
-      // Opening/reading another draft records the observed revision without incrementing it.
-      if (entry.text || entry.stashedAttachments.length > 0) {
-        sessionRevisions.set(sessionId, { workspaceId, revision: entry.revision });
-      } else {
-        sessionRevisions.delete(sessionId);
-      }
-      // Move stashed attachments so each DraftAttachment preview URL has at most one live owner.
-      const attachments = entry.stashedAttachments;
-      if (attachments.length > 0) {
-        entry.stashedAttachments = [];
-      }
-      return { draft: entry.text, draftAttachments: attachments };
-    },
+    hydrateNewDraft: hydrateFromStorage,
     releaseSession(sessionId: string) {
       sessionRevisions.delete(sessionId);
     },
-    commit: (id: string, workspaceId: string | null, draftText: string) => {
+    commit: (id: string, _workspaceId: string | null, draftText: string) => {
       if (draftText) {
         drafts.setSessionDraft(id, draftText);
       }
       const observed = sessionRevisions.get(id);
       sessionRevisions.delete(id);
-      if (!observed || observed.workspaceId !== workspaceId) {
-        return;
-      }
-      const entry = entries.get(keyFor(workspaceId));
-      if (entry && entry.revision === observed.revision) {
-        clearEntry(workspaceId, entry);
+      if (observed && observed.revision === currentRevision(observed.workspaceId)) {
+        bumpRevision(observed.workspaceId);
+        drafts.clearWorkspaceDraft(observed.workspaceId);
       }
     },
     switchWorkspace(
       id: string,
-      fromWorkspaceId: string | null,
       toWorkspaceId: string | null,
       currentDraft: string,
       currentAttachments: readonly DraftAttachment[],
-    ): { draft: string; draftAttachments: readonly DraftAttachment[] } {
-      const hasCurrent = Boolean(currentDraft) || currentAttachments.length > 0;
-      if (fromWorkspaceId === null && toWorkspaceId !== null && hasCurrent) {
-        const detachedEntry = entries.get(keyFor(null));
-        const observed = sessionRevisions.get(id);
-        if (
-          detachedEntry &&
-          observed?.workspaceId === null &&
-          observed.revision === detachedEntry.revision
-        ) {
-          clearEntry(null, detachedEntry);
-        }
-        const targetEntry = ensureEntry(toWorkspaceId, drafts);
-        const targetHasDraft =
-          Boolean(targetEntry.text) || targetEntry.stashedAttachments.length > 0;
-        if (!targetHasDraft) {
-          targetEntry.text = currentDraft;
-          targetEntry.revision += 1;
-          sessionRevisions.set(id, { workspaceId: toWorkspaceId, revision: targetEntry.revision });
-          if (currentDraft) {
-            drafts.setWorkspaceDraft(toWorkspaceId, currentDraft);
-          }
-        } else {
-          // Preserve the untouched destination workspace draft and do not clear it when this detached draft commits.
-          sessionRevisions.delete(id);
-        }
-        return { draft: currentDraft, draftAttachments: currentAttachments };
+      skipHydrate: boolean,
+    ): string {
+      // Keep non-empty live text and attachments with the session without touching workspace storage.
+      if (currentDraft || currentAttachments.length > 0) {
+        return currentDraft;
       }
-
-      const fromEntry = ensureEntry(fromWorkspaceId, drafts);
-      fromEntry.text = currentDraft;
-      if (fromEntry.stashedAttachments.length > 0) {
-        for (const attachment of fromEntry.stashedAttachments) {
-          if (!currentAttachments.includes(attachment)) {
-            revokeDraftAttachment(attachment);
-          }
-        }
-      }
-      fromEntry.stashedAttachments = currentAttachments;
-
-      const toEntry = ensureEntry(toWorkspaceId, drafts);
-      const nextAttachments = toEntry.stashedAttachments;
-      if (nextAttachments.length > 0) {
-        toEntry.stashedAttachments = [];
-      }
-      if (toEntry.text || nextAttachments.length > 0) {
-        sessionRevisions.set(id, { workspaceId: toWorkspaceId, revision: toEntry.revision });
-      } else {
-        sessionRevisions.delete(id);
-      }
-      return { draft: toEntry.text, draftAttachments: nextAttachments };
+      return hydrateFromStorage(id, toWorkspaceId, drafts, skipHydrate);
     },
     writeDraft(target: Session, draft: string) {
       if (!target.isDraft) {
         drafts.setSessionDraft(target.id, draft);
         return;
       }
-      const entry = ensureEntry(target.workspaceId, drafts);
-      entry.text = draft;
-      entry.revision += 1;
-      sessionRevisions.set(target.id, {
-        workspaceId: target.workspaceId,
-        revision: entry.revision,
-      });
-      drafts.setWorkspaceDraft(target.workspaceId, draft);
-    },
-    touchAttachments(target: Session) {
-      if (!target.isDraft) {
-        return;
+      const revision = bumpRevision(target.workspaceId);
+      if (draft) {
+        sessionRevisions.set(target.id, { workspaceId: target.workspaceId, revision });
+      } else {
+        sessionRevisions.delete(target.id);
       }
-      const entry = ensureEntry(target.workspaceId, drafts);
-      entry.revision += 1;
-      sessionRevisions.set(target.id, {
-        workspaceId: target.workspaceId,
-        revision: entry.revision,
-      });
+      drafts.setWorkspaceDraft(target.workspaceId, draft);
     },
   };
 }
