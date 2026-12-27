@@ -39,7 +39,7 @@ export const mcpToolsCapability: AgentCapabilityPlugin = {
               parse: parseToolArgs,
               execute(args, signal) {
                 checkPermission();
-                return mcp.callTool(tool.serverName, tool.publicName, args, signal);
+                return mcp.callTool(tool, args, signal);
               },
             }),
           );

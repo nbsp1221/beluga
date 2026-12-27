@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +13,7 @@ const storedStdioConfigSchema = z.object({
   args: z.array(z.string()),
   cwd: z.string().optional(),
   envKeys: z.array(z.string()),
+  credentialsId: z.string().min(1).optional(),
 });
 
 const storedHttpConfigSchema = z.object({
@@ -20,6 +22,7 @@ const storedHttpConfigSchema = z.object({
   enabled: z.boolean(),
   url: z.string(),
   headerKeys: z.array(z.string()),
+  credentialsId: z.string().min(1).optional(),
 });
 
 const storedConfigSchema = z.discriminatedUnion('transport', [
@@ -50,21 +53,37 @@ function sortedKeys(secrets: Record<string, string>): string[] {
   return Object.keys(secrets).sort();
 }
 
+function declaredSecretKeys(config: StoredMcpServerConfig): readonly string[] {
+  return config.transport === 'stdio' ? config.envKeys : config.headerKeys;
+}
+
 export function withSecretKeys(
   config: StoredMcpServerConfig,
   secrets: Record<string, string>,
+  credentialsId?: string,
 ): StoredMcpServerConfig {
   const keys = sortedKeys(secrets);
-  return config.transport === 'stdio'
-    ? { ...config, envKeys: keys }
-    : { ...config, headerKeys: keys };
+  if (config.transport === 'stdio') {
+    const { credentialsId: _ignored, ...rest } = config;
+    return {
+      ...rest,
+      envKeys: keys,
+      ...(credentialsId ? { credentialsId } : {}),
+    };
+  }
+  const { credentialsId: _ignored, ...rest } = config;
+  return {
+    ...rest,
+    headerKeys: keys,
+    ...(credentialsId ? { credentialsId } : {}),
+  };
 }
 
 export function openMcpServerStore(databasePath: string, dataDir: string): McpServerStore {
   const db = new DatabaseSync(databasePath);
   const secretDir = join(dataDir, 'mcp-credentials');
 
-  const secretPath = (name: string) => join(secretDir, `${name}.json`);
+  const secretPath = (credentialsId: string) => join(secretDir, `${credentialsId}.json`);
 
   try {
     db.exec(`
@@ -91,82 +110,136 @@ export function openMcpServerStore(databasePath: string, dataDir: string): McpSe
     const parseRow = (value: unknown): StoredMcpServerConfig =>
       storedConfigSchema.parse(JSON.parse(String(value)));
 
-    const readSecrets = async (name: string): Promise<Record<string, string>> => {
-      const raw = await readFile(secretPath(name), 'utf8').catch(() => undefined);
-      if (!raw) {
-        return {};
-      }
-      const parsed = secretsFileSchema.safeParse(JSON.parse(raw));
-      return parsed.success ? parsed.data : {};
+    const getConfig = (name: string): StoredMcpServerConfig | undefined => {
+      const row = selectOne.get(name);
+      return row ? parseRow(row.config) : undefined;
     };
 
-    const writeSecrets = async (name: string, secrets: Record<string, string>) => {
+    const writeSecretFile = async (
+      secrets: Record<string, string>,
+    ): Promise<string | undefined> => {
       if (Object.keys(secrets).length === 0) {
-        await rm(secretPath(name), { force: true });
+        return undefined;
+      }
+      const credentialsId = randomUUID();
+      await mkdir(secretDir, { recursive: true, mode: 0o700 });
+      await writeFile(secretPath(credentialsId), JSON.stringify(secrets), {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      return credentialsId;
+    };
+
+    const removeSecretFile = async (credentialsId: string | undefined) => {
+      if (!credentialsId) {
         return;
       }
-      await mkdir(secretDir, { recursive: true, mode: 0o700 });
-      await writeFile(secretPath(name), JSON.stringify(secrets), { mode: 0o600 });
+      await rm(secretPath(credentialsId), { force: true }).catch(() => {
+        console.error(`Could not remove MCP credentials file "${credentialsId}".`);
+      });
+    };
+
+    const readSecrets = async (name: string): Promise<Record<string, string>> => {
+      const config = getConfig(name);
+      if (!config) {
+        return {};
+      }
+      const expectedKeys = declaredSecretKeys(config);
+      if (expectedKeys.length === 0 && !config.credentialsId) {
+        return {};
+      }
+      if (!config.credentialsId) {
+        throw new Error(
+          `Saved credentials for MCP server "${name}" are missing. Re-enter them in Settings.`,
+        );
+      }
+
+      let raw: string;
+      try {
+        raw = await readFile(secretPath(config.credentialsId), 'utf8');
+      } catch (error) {
+        throw new Error(
+          `Saved credentials for MCP server "${name}" could not be read. Re-enter them in Settings.`,
+          { cause: error },
+        );
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(
+          `Saved credentials for MCP server "${name}" are corrupted. Re-enter them in Settings.`,
+          { cause: error },
+        );
+      }
+
+      const parsed = secretsFileSchema.safeParse(parsedJson);
+      if (!parsed.success || expectedKeys.some((key) => !Object.hasOwn(parsed.data, key))) {
+        throw new Error(
+          `Saved credentials for MCP server "${name}" are invalid or incomplete. Re-enter them in Settings.`,
+        );
+      }
+      return parsed.data;
     };
 
     return {
       listConfigs() {
         return selectAll.all().map((row) => parseRow(row.config));
       },
-      getConfig(name) {
-        const row = selectOne.get(name);
-        return row ? parseRow(row.config) : undefined;
-      },
+      getConfig,
       readSecrets,
       async create(config, secrets) {
         if (selectOne.get(config.name)) {
           throw new McpConflictError(`An MCP server named "${config.name}" already exists.`);
         }
-        const normalized = withSecretKeys(config, secrets);
+        const credentialsId = await writeSecretFile(secrets);
+        const normalized = withSecretKeys(config, secrets, credentialsId);
         const maxRow = selectMaxOrder.get();
         const nextOrder = Number(maxRow?.max_order ?? 0) + 1;
 
-        await writeSecrets(normalized.name, secrets);
         try {
           insertRow.run(normalized.name, JSON.stringify(normalized), nextOrder);
         } catch (error) {
-          await rm(secretPath(normalized.name), { force: true }).catch(() => {});
+          await removeSecretFile(credentialsId);
           throw error;
         }
       },
       async update(name, config, secrets) {
-        const existing = selectOne.get(name);
+        const existing = getConfig(name);
         if (!existing) {
           throw new McpNotFoundError(`MCP server "${name}" was not found.`);
         }
-        const previousSecrets = await readSecrets(name).catch(() => ({}));
-        const normalized = withSecretKeys({ ...config, name }, secrets);
+        const nextCredentialsId = await writeSecretFile(secrets);
+        const normalized = withSecretKeys({ ...config, name }, secrets, nextCredentialsId);
 
-        await writeSecrets(name, secrets);
         try {
           updateRow.run(JSON.stringify(normalized), name);
         } catch (error) {
-          await writeSecrets(name, previousSecrets).catch(() => {});
+          await removeSecretFile(nextCredentialsId);
           throw error;
         }
+        await removeSecretFile(existing.credentialsId);
       },
       setEnabled(name, enabled) {
-        const row = selectOne.get(name);
-        if (!row) {
+        const existing = getConfig(name);
+        if (!existing) {
           throw new McpNotFoundError(`MCP server "${name}" was not found.`);
         }
-        const updated: StoredMcpServerConfig = { ...parseRow(row.config), enabled };
+        const updated: StoredMcpServerConfig = { ...existing, enabled };
         updateRow.run(JSON.stringify(updated), name);
         return updated;
       },
       async remove(name) {
+        const existing = getConfig(name);
+        if (!existing) {
+          return false;
+        }
         const result = deleteRow.run(name);
         if (!result.changes) {
           return false;
         }
-        await rm(secretPath(name), { force: true }).catch(() => {
-          console.error(`Could not remove MCP credentials for "${name}".`);
-        });
+        await removeSecretFile(existing.credentialsId);
         return true;
       },
       close() {

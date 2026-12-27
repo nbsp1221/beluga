@@ -9,7 +9,12 @@ const SAFE_TOOL_SEGMENT = /^[A-Za-z0-9_-]+$/;
 export function toPublicMcpToolName(serverName: string, rawName: string): string {
   const prefix = `mcp__${serverName}__`;
   const direct = `${prefix}${rawName}`;
-  if (SAFE_TOOL_SEGMENT.test(rawName) && direct.length <= MAX_PUBLIC_TOOL_NAME_LENGTH) {
+  if (
+    !serverName.includes('__') &&
+    !rawName.includes('__') &&
+    SAFE_TOOL_SEGMENT.test(rawName) &&
+    direct.length <= MAX_PUBLIC_TOOL_NAME_LENGTH
+  ) {
     return direct;
   }
 
@@ -41,6 +46,7 @@ export function normalizeToolInputSchema(schema: unknown): Record<string, unknow
 
 export function buildMcpToolEntries(
   serverName: string,
+  generation: number,
   tools: readonly Tool[],
 ): Map<string, McpBoundTool> {
   const byPublicName = new Map<string, McpBoundTool>();
@@ -59,6 +65,7 @@ export function buildMcpToolEntries(
 
     byPublicName.set(publicName, {
       serverName,
+      generation,
       rawName: tool.name,
       publicName,
       description: tool.description?.trim() || `Call MCP tool ${tool.name} on ${serverName}.`,

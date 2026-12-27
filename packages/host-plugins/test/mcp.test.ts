@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { buffer } from 'node:stream/consumers';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import {
@@ -16,9 +18,11 @@ import { expect, test } from 'vitest';
 import { z } from 'zod';
 import { httpHost } from '../src/http/host.js';
 import { mcpToolsCapability } from '../src/mcp/capability.js';
+import { McpValidationError } from '../src/mcp/contract.js';
 import { createMcpHost } from '../src/mcp/host.js';
 import { createMcpManager } from '../src/mcp/manager.js';
 import { buildMcpToolEntries, toPublicMcpToolName } from '../src/mcp/naming.js';
+import { openMcpServerStore } from '../src/mcp/store.js';
 import { allowsTools } from '../src/workspace/tool-access.js';
 
 const mcpServerModulePath = resolve(
@@ -31,7 +35,7 @@ const mcpServerStdioModulePath = resolve(
 );
 const zodModulePath = resolve(import.meta.dirname, '../node_modules/zod/index.js');
 
-function stdioFixtureSource(pidFile: string) {
+function stdioFixtureSource(pidFile: string, tag = 'v1') {
   return `
 import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -55,6 +59,7 @@ server.registerTool(
       {
         type: 'text',
         text: JSON.stringify({
+          tag: ${JSON.stringify(tag)},
           text,
           hasCustomToken: process.env.API_TOKEN === 'secret-token-9999',
           hasParentSecret: Boolean(process.env.BELUGA_TEST_SECRET_KEY),
@@ -92,6 +97,29 @@ server.registerTool(
   }),
 );
 
+server.registerTool(
+  'huge_error',
+  {
+    description: 'Return a huge tool error.',
+    inputSchema: {},
+  },
+  async () => ({
+    isError: true,
+    content: [{ type: 'text', text: 'ERR_' + (process.env.API_TOKEN ?? '') + '_' + 'E'.repeat(4096) }],
+  }),
+);
+
+server.registerTool(
+  'throw_huge',
+  {
+    description: 'Throw a huge protocol error.',
+    inputSchema: {},
+  },
+  async () => {
+    throw new Error('BOOM_' + (process.env.API_TOKEN ?? '') + '_' + 'Z'.repeat(4096));
+  },
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
 `;
@@ -119,7 +147,7 @@ async function waitUntil(check: () => boolean, timeoutMs = 5_000) {
   return check();
 }
 
-test('generates deterministic provider-safe MCP tool names and rejects duplicates', () => {
+test('generates deterministic collision-free MCP tool names and rejects duplicates', () => {
   expect(toPublicMcpToolName('github', 'create_issue')).toBe('mcp__github__create_issue');
 
   const dotted = toPublicMcpToolName('github', 'issues.create');
@@ -130,6 +158,13 @@ test('generates deterministic provider-safe MCP tool names and rejects duplicate
   const underscored = toPublicMcpToolName('github', 'issues_create');
   expect(dotted).not.toBe(underscored);
 
+  // Double-underscore pairs across different servers must never collide.
+  const pairA = toPublicMcpToolName('db', 'prod__read');
+  const pairB = toPublicMcpToolName('db__prod', 'read');
+  expect(pairA).not.toBe(pairB);
+  expect(pairA.length).toBeLessThanOrEqual(64);
+  expect(pairB.length).toBeLessThanOrEqual(64);
+
   const longA = toPublicMcpToolName('very_long_server_name_12345', `${'x'.repeat(50)}_a`);
   const longB = toPublicMcpToolName('very_long_server_name_12345', `${'x'.repeat(50)}_b`);
   expect(longA.length).toBeLessThanOrEqual(64);
@@ -137,14 +172,90 @@ test('generates deterministic provider-safe MCP tool names and rejects duplicate
   expect(longA).not.toBe(longB);
 
   expect(() =>
-    buildMcpToolEntries('github', [
+    buildMcpToolEntries('github', 1, [
       { name: 'dup', inputSchema: { type: 'object' } },
       { name: 'dup', inputSchema: { type: 'object' } },
     ]),
   ).toThrow(/duplicate/i);
 });
 
-test('connects a real stdio MCP server, scrubs ambient env, redacts errors, keeps secrets on edit, and terminates cleanly', async ({
+test('isolates credentials for case-variant server names and commits endpoint/credential versions atomically', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-store-'));
+  const dbPath = join(dataDir, 'catalog.sqlite');
+  const store = openMcpServerStore(dbPath, dataDir);
+  onTestFinished(async () => {
+    store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await store.create(
+    {
+      name: 'GitHub',
+      transport: 'streamable-http',
+      enabled: true,
+      url: 'https://upper.example/mcp',
+      headerKeys: ['Authorization'],
+    },
+    { Authorization: 'Bearer upper-secret' },
+  );
+  await store.create(
+    {
+      name: 'github',
+      transport: 'streamable-http',
+      enabled: true,
+      url: 'https://lower.example/mcp',
+      headerKeys: ['Authorization'],
+    },
+    { Authorization: 'Bearer lower-secret' },
+  );
+
+  const upperConfig = store.getConfig('GitHub');
+  const lowerConfig = store.getConfig('github');
+  expect(upperConfig?.credentialsId).toBeTruthy();
+  expect(lowerConfig?.credentialsId).toBeTruthy();
+  expect(upperConfig?.credentialsId).not.toBe(lowerConfig?.credentialsId);
+  expect(await store.readSecrets('GitHub')).toEqual({ Authorization: 'Bearer upper-secret' });
+  expect(await store.readSecrets('github')).toEqual({ Authorization: 'Bearer lower-secret' });
+
+  // Deleting one case variant must not affect the other.
+  expect(await store.remove('github')).toBe(true);
+  expect(await store.readSecrets('GitHub')).toEqual({ Authorization: 'Bearer upper-secret' });
+
+  // Simulate an interrupted update right before the SQLite UPDATE commits.
+  const blockerDb = new DatabaseSync(dbPath);
+  blockerDb.exec(`
+    CREATE TRIGGER block_mcp_update BEFORE UPDATE ON mcp_servers
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated-interruption');
+    END;
+  `);
+
+  await expect(
+    store.update(
+      'GitHub',
+      {
+        name: 'GitHub',
+        transport: 'streamable-http',
+        enabled: true,
+        url: 'https://replacement.example/mcp',
+        headerKeys: ['Authorization'],
+      },
+      { Authorization: 'Bearer replacement-secret' },
+    ),
+  ).rejects.toThrow(/simulated-interruption/);
+
+  blockerDb.exec('DROP TRIGGER block_mcp_update');
+  blockerDb.close();
+
+  const recovered = store.getConfig('GitHub');
+  assert(recovered?.transport === 'streamable-http');
+  expect(recovered.url).toBe('https://upper.example/mcp');
+  expect(await store.readSecrets('GitHub')).toEqual({ Authorization: 'Bearer upper-secret' });
+});
+
+test('connects a real stdio MCP server, scrubs ambient env, redacts/caps errors, rejects stale bindings, keeps secrets on edit, and terminates cleanly', async ({
   onTestFinished,
 }) => {
   const parentSecretKey = 'BELUGA_TEST_SECRET_KEY';
@@ -159,9 +270,11 @@ test('connects a real stdio MCP server, scrubs ambient env, redacts errors, keep
   });
 
   const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-stdio-'));
-  const fixturePath = join(dataDir, 'stdio-server.mjs');
+  const fixtureV1 = join(dataDir, 'stdio-v1.mjs');
+  const fixtureV2 = join(dataDir, 'stdio-v2.mjs');
   const pidFile = join(dataDir, 'child.pid');
-  await writeFile(fixturePath, stdioFixtureSource(pidFile), 'utf8');
+  await writeFile(fixtureV1, stdioFixtureSource(pidFile, 'v1'), 'utf8');
+  await writeFile(fixtureV2, stdioFixtureSource(pidFile, 'v2'), 'utf8');
 
   const dbPath = join(dataDir, 'catalog.sqlite');
   let manager = createMcpManager(dbPath, dataDir, {
@@ -180,7 +293,7 @@ test('connects a real stdio MCP server, scrubs ambient env, redacts errors, keep
     name: 'local_stdio',
     transport: 'stdio',
     command: process.execPath,
-    args: [fixturePath],
+    args: [fixtureV1],
     env: { API_TOKEN: 'secret-token-9999' },
     enabled: true,
   });
@@ -193,43 +306,74 @@ test('connects a real stdio MCP server, scrubs ambient env, redacts errors, keep
     'mcp__local_stdio__echo',
     'mcp__local_stdio__fail_with_secret',
     'mcp__local_stdio__huge',
+    'mcp__local_stdio__huge_error',
+    'mcp__local_stdio__throw_huge',
   ]);
   expect(JSON.stringify(created)).not.toContain('secret-token-9999');
 
   const firstPid = Number((await readFile(pidFile, 'utf8')).trim());
   expect(firstPid).toBeGreaterThan(0);
 
-  const echoRaw = await manager.callTool('local_stdio', 'mcp__local_stdio__echo', {
-    text: 'hello',
-  });
+  const toolsV1 = manager.snapshotTools();
+
+  const findTool = (tools: typeof toolsV1, publicName: string) => {
+    const found = tools.find((tool) => tool.publicName === publicName);
+    assert(found);
+    return found;
+  };
+
+  const echoToolV1 = findTool(toolsV1, 'mcp__local_stdio__echo');
+  const echoRaw = await manager.callTool(echoToolV1, { text: 'hello' });
   expect(JSON.parse(echoRaw)).toEqual({
+    tag: 'v1',
     text: 'hello',
     hasCustomToken: true,
     hasParentSecret: false,
   });
 
   await expect(
-    manager.callTool('local_stdio', 'mcp__local_stdio__fail_with_secret', {}),
+    manager.callTool(findTool(toolsV1, 'mcp__local_stdio__fail_with_secret'), {}),
   ).rejects.toThrow('Upstream failed for token [redacted]');
 
-  const huge = await manager.callTool('local_stdio', 'mcp__local_stdio__huge', {});
+  const huge = await manager.callTool(findTool(toolsV1, 'mcp__local_stdio__huge'), {});
   expect(huge).toContain('[Output truncated');
   expect(Buffer.byteLength(huge, 'utf8')).toBeLessThanOrEqual(512);
 
-  // Edit keeping existing secret key without re-sending the secret value.
+  // Enforce maxOutputBytes on both MCP isError responses and thrown SDK errors.
+  for (const toolName of ['mcp__local_stdio__huge_error', 'mcp__local_stdio__throw_huge']) {
+    let caught: Error | undefined;
+    try {
+      await manager.callTool(findTool(toolsV1, toolName), {});
+    } catch (error) {
+      caught = error instanceof Error ? error : new Error(String(error));
+    }
+    assert(caught);
+    expect(caught.message).toContain('[Output truncated');
+    expect(caught.message).toContain('[redacted]');
+    expect(caught.message).not.toContain('secret-token-9999');
+    expect(Buffer.byteLength(caught.message, 'utf8')).toBeLessThanOrEqual(512);
+  }
+
+  // Edit pointing at v2 while keeping the existing secret key.
   const updated = await manager.update('local_stdio', {
     transport: 'stdio',
     command: process.execPath,
-    args: [fixturePath],
+    args: [fixtureV2],
     keepEnvKeys: ['API_TOKEN'],
   });
   expect(updated.status).toBe('connected');
   assert(updated.transport === 'stdio');
   expect(updated.envKeys).toEqual(['API_TOKEN']);
-  const echoAfterUpdate = await manager.callTool('local_stdio', 'mcp__local_stdio__echo', {
-    text: 'kept',
-  });
+
+  // Stale v1 tool binding must fail instead of invoking replacement v2 server.
+  await expect(manager.callTool(echoToolV1, { text: 'stale' })).rejects.toThrow(
+    /connection changed/i,
+  );
+
+  const echoToolV2 = findTool(manager.snapshotTools(), 'mcp__local_stdio__echo');
+  const echoAfterUpdate = await manager.callTool(echoToolV2, { text: 'kept' });
   expect(JSON.parse(echoAfterUpdate)).toEqual({
+    tag: 'v2',
     text: 'kept',
     hasCustomToken: true,
     hasParentSecret: false,
@@ -261,6 +405,388 @@ test('connects a real stdio MCP server, scrubs ambient env, redacts errors, keep
   expect(manager.snapshotTools().map((tool) => tool.publicName)).toContain(
     'mcp__local_stdio__echo',
   );
+});
+
+test('fails closed when saved credentials are corrupted or missing, clears stale tools, and allows re-entry recovery', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-corrupt-'));
+  const fixturePath = join(dataDir, 'stdio.mjs');
+  const pidFile = join(dataDir, 'child.pid');
+  await writeFile(fixturePath, stdioFixtureSource(pidFile), 'utf8');
+
+  const dbPath = join(dataDir, 'catalog.sqlite');
+  const manager = createMcpManager(dbPath, dataDir, {
+    startupTimeoutMs: 10_000,
+    toolCallTimeoutMs: 5_000,
+    closeTimeoutMs: 3_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const created = await manager.create({
+    name: 'cred_server',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    env: { API_TOKEN: 'secret-token-9999' },
+    enabled: true,
+  });
+  expect(created.status).toBe('connected');
+  expect(manager.snapshotTools().length).toBeGreaterThan(0);
+
+  // Corrupt the credential file on disk and reconnect: must fail closed and clear tools.
+  const storeReader = openMcpServerStore(dbPath, dataDir);
+  const credentialsId = storeReader.getConfig('cred_server')?.credentialsId;
+  storeReader.close();
+  assert(credentialsId);
+  await writeFile(join(dataDir, 'mcp-credentials', `${credentialsId}.json`), '{broken', 'utf8');
+
+  const reconnectedCorrupt = await manager.reconnect('cred_server');
+  expect(reconnectedCorrupt.status).toBe('error');
+  expect(reconnectedCorrupt.tools).toEqual([]);
+  expect(reconnectedCorrupt.lastError).toMatch(/credentials/i);
+  expect(manager.snapshotTools()).toEqual([]);
+
+  // Attempting a keepEnvKeys edit while credentials are unreadable must fail validation.
+  await expect(
+    manager.update('cred_server', {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [fixturePath],
+      keepEnvKeys: ['API_TOKEN'],
+    }),
+  ).rejects.toBeInstanceOf(McpValidationError);
+
+  // Remove the credentials directory entirely: reconnect must still fail closed.
+  await rm(join(dataDir, 'mcp-credentials'), { recursive: true, force: true });
+  const reconnectedMissing = await manager.reconnect('cred_server');
+  expect(reconnectedMissing.status).toBe('error');
+  expect(reconnectedMissing.tools).toEqual([]);
+
+  // Re-entering the secret recovers the server cleanly.
+  const recovered = await manager.update('cred_server', {
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    env: { API_TOKEN: 'secret-token-9999' },
+  });
+  expect(recovered.status).toBe('connected');
+  expect(recovered.tools.length).toBeGreaterThan(0);
+});
+
+test('redacts short secrets and long secrets split across stderr chunks and the 1,000-char tail boundary', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-redact-'));
+  const failingFixture = join(dataDir, 'failing-stdio.mjs');
+  const shortSecret = 'xyz';
+  const longSecret = 'LONG_BOUNDARY_SECRET_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_END99';
+
+  await writeFile(
+    failingFixture,
+    `
+process.stderr.write('a'.repeat(1200) + ${JSON.stringify(longSecret.slice(0, 32))});
+setTimeout(() => {
+  process.stderr.write(${JSON.stringify(longSecret.slice(32))} + ' short=' + ${JSON.stringify(shortSecret)} + ' ' + 'b'.repeat(920));
+  process.exit(1);
+}, 20);
+`,
+    'utf8',
+  );
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 5_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const summary = await manager.create({
+    name: 'leaky_stderr',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [failingFixture],
+    env: {
+      SHORT_KEY: shortSecret,
+      LONG_KEY: longSecret,
+    },
+    enabled: true,
+  });
+
+  expect(summary.status).toBe('error');
+  expect(summary.lastError).toBeTruthy();
+  expect(summary.lastError).toContain('[redacted]');
+  expect(summary.lastError).not.toContain(shortSecret);
+  expect(summary.lastError).not.toContain(longSecret);
+  expect(summary.lastError).not.toContain(longSecret.slice(-16));
+});
+
+test('serializes tools/list_changed refreshes so slower older inventories cannot overwrite newer ones', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-race-'));
+  const fixturePath = join(dataDir, 'race-stdio.mjs');
+
+  await writeFile(
+    fixturePath,
+    `
+import { createInterface } from 'node:readline';
+
+let listCall = 0;
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'server/discover') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: 'race-fixture', version: '1.0.0' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    listCall += 1;
+    const current = listCall;
+    if (current === 1) {
+      send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'list1', inputSchema: { type: 'object' } }] } });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+        setTimeout(() => {
+          send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+        }, 25);
+      }, 25);
+      return;
+    }
+    if (current === 2) {
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'list2', inputSchema: { type: 'object' } }] } });
+      }, 250);
+      return;
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'list3', inputSchema: { type: 'object' } }] } });
+  }
+});
+`,
+    'utf8',
+  );
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const summary = await manager.create({
+    name: 'race_srv',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    enabled: true,
+  });
+  expect(summary.status).toBe('connected');
+
+  expect(
+    await waitUntil(
+      () =>
+        manager
+          .list()[0]
+          ?.tools.map((t) => t.name)
+          .join(',') === 'list3',
+      5_000,
+    ),
+  ).toBe(true);
+
+  // Wait beyond the delayed list2 response to ensure inventory never reverts.
+  await new Promise<void>((resolveTimer) => {
+    setTimeout(resolveTimer, 350);
+  });
+  expect(manager.list()[0]?.tools.map((t) => t.name)).toEqual(['list3']);
+});
+
+test('cancels delayed stdio discovery without launching a second session process', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-cancel-'));
+  const fixturePath = join(dataDir, 'slow-discover.mjs');
+  const spawnLog = join(dataDir, 'spawns.log');
+
+  await writeFile(
+    fixturePath,
+    `
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+appendFileSync(${JSON.stringify(spawnLog)}, process.pid + '\\n', 'utf8');
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'server/discover') {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
+    }, 2000);
+  }
+});
+`,
+    'utf8',
+  );
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const pendingCreate = manager.create({
+    name: 'slow_discover',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    enabled: true,
+  });
+
+  // Wait until the discovery probe process has started.
+  const spawned = await waitUntil(() => existsSync(spawnLog), 5_000);
+  expect(spawned).toBe(true);
+  await new Promise<void>((resolveTimer) => {
+    setTimeout(resolveTimer, 100);
+  });
+
+  const startedAt = Date.now();
+  const disabled = await manager.setEnabled('slow_discover', false);
+  const elapsedMs = Date.now() - startedAt;
+  await pendingCreate;
+
+  expect(disabled.status).toBe('disabled');
+  expect(elapsedMs).toBeLessThan(1_500);
+
+  const lines = (await readFile(spawnLog, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+  expect(lines).toHaveLength(1);
+});
+
+test('terminates stateful Streamable HTTP MCP sessions during teardown', async ({
+  onTestFinished,
+}) => {
+  const terminatedSessions: string[] = [];
+  const listener = createServer((req, res) => {
+    void (async () => {
+      const method = req.method ?? 'GET';
+      const sessionHeader = req.headers['mcp-session-id'];
+      if (method === 'DELETE') {
+        if (typeof sessionHeader === 'string') {
+          terminatedSessions.push(sessionHeader);
+        }
+        res.writeHead(200).end();
+        return;
+      }
+      if (method === 'GET') {
+        res.writeHead(405).end();
+        return;
+      }
+      const bodyText = (await buffer(req)).toString('utf8');
+      const msg = z
+        .object({
+          id: z.unknown().optional(),
+          method: z.string().optional(),
+          params: z.object({ protocolVersion: z.string().optional() }).optional(),
+        })
+        .parse(JSON.parse(bodyText));
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'Method not found' },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'mcp-session-id': 'stateful-session-42',
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'stateful-http', version: '1.0.0' },
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202).end();
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'mcp-session-id': 'stateful-session-42',
+        });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }));
+        return;
+      }
+      res.writeHead(404).end();
+    })();
+  });
+  listener.listen(0, '127.0.0.1');
+  onTestFinished(() => {
+    listener.close();
+    listener.closeAllConnections();
+  });
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address !== 'string');
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-http-term-'));
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 5_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const created = await manager.create({
+    name: 'stateful_http',
+    transport: 'streamable-http',
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    enabled: true,
+  });
+  expect(created.status).toBe('connected');
+
+  const disabled = await manager.setEnabled('stateful_http', false);
+  expect(disabled.status).toBe('disabled');
+  expect(terminatedSessions).toEqual(['stateful-session-42']);
 });
 
 test('connects a real Streamable HTTP MCP server over Host HTTP routes without leaking headers and enforces Full access', async ({

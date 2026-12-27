@@ -3,6 +3,7 @@ import type { AgentCapability } from '../agent-capabilities/host.js';
 
 export interface McpBoundTool {
   readonly serverName: string;
+  readonly generation: number;
   readonly rawName: string;
   readonly publicName: string;
   readonly description: string;
@@ -10,8 +11,8 @@ export interface McpBoundTool {
 }
 
 export class McpValidationError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'McpValidationError';
   }
 }
@@ -39,8 +40,7 @@ export interface McpService {
   remove(name: string): Promise<boolean>;
   snapshotTools(): readonly McpBoundTool[];
   callTool(
-    serverName: string,
-    publicName: string,
+    tool: Pick<McpBoundTool, 'serverName' | 'generation' | 'publicName'>,
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<string>;
