@@ -144,119 +144,121 @@ export function McpSettings({ client }: { client: McpServersClient }) {
                 const badge = statusBadge(server);
                 return (
                   <li key={server.name} className="min-w-0 py-3 first:pt-0 last:pb-0">
-                    <Field orientation="responsive">
-                      <FieldContent className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <FieldTitle className="min-w-0 break-words">{server.name}</FieldTitle>
-                          <Badge variant="outline">
-                            {server.transport === 'stdio' ? 'stdio' : 'HTTP'}
-                          </Badge>
-                          <Badge variant={badge.variant}>{badge.label}</Badge>
+                    <div className="flex min-w-0 flex-col gap-2">
+                      <Field orientation="responsive">
+                        <FieldContent className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <FieldTitle className="min-w-0 break-words">{server.name}</FieldTitle>
+                            <Badge variant="outline">
+                              {server.transport === 'stdio' ? 'stdio' : 'HTTP'}
+                            </Badge>
+                            <Badge variant={badge.variant}>{badge.label}</Badge>
+                          </div>
+
+                          <FieldDescription className="break-all">
+                            {targetSummary(server)}
+                            {server.serverVersion ? ` · ${server.serverVersion}` : ''}
+                          </FieldDescription>
+                        </FieldContent>
+
+                        <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
+                          <Switch
+                            checked={server.enabled}
+                            disabled={busy}
+                            aria-label={`${server.enabled ? 'Disable' : 'Enable'} ${server.name}`}
+                            onCheckedChange={(checked) => {
+                              void apply(
+                                () => client.toggleServer(server.name, checked),
+                                checked
+                                  ? `Enabled MCP server ${server.name}.`
+                                  : `Disabled MCP server ${server.name}.`,
+                              );
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="touch-target"
+                            disabled={busy || !server.enabled}
+                            aria-label={`Reconnect ${server.name}`}
+                            onClick={() => {
+                              void apply(
+                                () => client.reconnectServer(server.name),
+                                `Reconnected MCP server ${server.name}.`,
+                              );
+                            }}
+                          >
+                            <RefreshCw data-icon="inline-start" />
+                            Reconnect
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="touch-target"
+                            disabled={busy}
+                            onClick={() => {
+                              setError('');
+                              setStatus('');
+                              setFormState({ mode: 'edit', server });
+                            }}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="touch-target"
+                            disabled={busy}
+                            onClick={() => {
+                              setError('');
+                              setStatus('');
+                              setRemoving(server);
+                            }}
+                          >
+                            Remove
+                          </Button>
                         </div>
+                      </Field>
 
-                        <FieldDescription className="break-all">
-                          {targetSummary(server)}
-                          {server.serverVersion ? ` · ${server.serverVersion}` : ''}
-                        </FieldDescription>
+                      {server.lastError && <FieldError>{server.lastError}</FieldError>}
 
-                        {server.lastError && <FieldError>{server.lastError}</FieldError>}
-
-                        {server.tools.length > 0 && (
-                          <Collapsible className="mt-1">
-                            <CollapsibleTrigger
-                              render={
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  className="group -ml-2 text-muted-foreground"
-                                />
-                              }
-                            >
-                              <ChevronRight className="size-3.5 transition-transform group-data-[panel-open]:rotate-90" />
-                              View tools ({server.tools.length})
-                            </CollapsibleTrigger>
-                            <CollapsibleContent className="pt-2">
-                              <ul className="flex flex-col gap-1.5 border-l pl-3">
-                                {server.tools.map((tool) => (
-                                  <li key={tool.publicName} className="min-w-0 text-xs">
-                                    <div className="font-mono break-all text-foreground">
-                                      {tool.publicName}
+                      {server.tools.length > 0 && (
+                        <Collapsible>
+                          <CollapsibleTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                className="group -ml-2 text-muted-foreground"
+                              />
+                            }
+                          >
+                            <ChevronRight className="size-3.5 transition-transform group-data-[panel-open]:rotate-90" />
+                            View tools ({server.tools.length})
+                          </CollapsibleTrigger>
+                          <CollapsibleContent className="pt-2">
+                            <ul className="flex flex-col gap-2 border-l pl-3">
+                              {server.tools.map((tool) => (
+                                <li key={tool.publicName} className="min-w-0 text-xs">
+                                  <div className="font-mono break-all text-foreground">
+                                    {tool.publicName}
+                                  </div>
+                                  {tool.description && (
+                                    <div className="line-clamp-2 text-muted-foreground">
+                                      {tool.description}
                                     </div>
-                                    {tool.description && (
-                                      <div className="text-muted-foreground">
-                                        {tool.description}
-                                      </div>
-                                    )}
-                                  </li>
-                                ))}
-                              </ul>
-                            </CollapsibleContent>
-                          </Collapsible>
-                        )}
-                      </FieldContent>
-
-                      <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
-                        <Switch
-                          checked={server.enabled}
-                          disabled={busy}
-                          aria-label={`${server.enabled ? 'Disable' : 'Enable'} ${server.name}`}
-                          onCheckedChange={(checked) => {
-                            void apply(
-                              () => client.toggleServer(server.name, checked),
-                              checked
-                                ? `Enabled MCP server ${server.name}.`
-                                : `Disabled MCP server ${server.name}.`,
-                            );
-                          }}
-                        />
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="touch-target"
-                          disabled={busy || !server.enabled}
-                          aria-label={`Reconnect ${server.name}`}
-                          onClick={() => {
-                            void apply(
-                              () => client.reconnectServer(server.name),
-                              `Reconnected MCP server ${server.name}.`,
-                            );
-                          }}
-                        >
-                          <RefreshCw data-icon="inline-start" />
-                          Reconnect
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="touch-target"
-                          disabled={busy}
-                          onClick={() => {
-                            setError('');
-                            setStatus('');
-                            setFormState({ mode: 'edit', server });
-                          }}
-                        >
-                          Edit
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="touch-target"
-                          disabled={busy}
-                          onClick={() => {
-                            setError('');
-                            setStatus('');
-                            setRemoving(server);
-                          }}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                    </Field>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </CollapsibleContent>
+                        </Collapsible>
+                      )}
+                    </div>
                   </li>
                 );
               })}
