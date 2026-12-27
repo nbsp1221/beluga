@@ -10,6 +10,7 @@ import { buffer } from 'node:stream/consumers';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import {
   MCP_SERVERS_PATH,
+  mcpServerCreateSchema,
   mcpServersResponseSchema,
   mcpToolsCapabilityId,
 } from '@workspace/protocol/host';
@@ -483,9 +484,18 @@ test('fails closed when saved credentials are corrupted or missing, clears stale
   expect(recovered.tools.length).toBeGreaterThan(0);
 });
 
-test('redacts short secrets and long secrets split across stderr chunks and the 1,000-char tail boundary', async ({
+test('does not leak configured secrets from child stderr into lastError and rejects unpaired surrogates in protocol schemas', async ({
   onTestFinished,
 }) => {
+  expect(
+    mcpServerCreateSchema.safeParse({
+      name: 'bad_unicode',
+      transport: 'stdio',
+      command: 'node',
+      env: { RAW: 'bad\uD800val' },
+    }).success,
+  ).toBe(false);
+
   const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-redact-'));
   const failingFixture = join(dataDir, 'failing-stdio.mjs');
   const shortSecret = 'xyz';
@@ -494,11 +504,8 @@ test('redacts short secrets and long secrets split across stderr chunks and the 
   await writeFile(
     failingFixture,
     `
-process.stderr.write('a'.repeat(1200) + ${JSON.stringify(longSecret.slice(0, 32))});
-setTimeout(() => {
-  process.stderr.write(${JSON.stringify(longSecret.slice(32))} + ' short=' + ${JSON.stringify(shortSecret)} + ' ' + 'b'.repeat(920));
-  process.exit(1);
-}, 20);
+process.stderr.write(${JSON.stringify(longSecret)} + ' ' + ${JSON.stringify(shortSecret)} + '\\n');
+process.exit(1);
 `,
     'utf8',
   );
@@ -526,7 +533,6 @@ setTimeout(() => {
 
   expect(summary.status).toBe('error');
   expect(summary.lastError).toBeTruthy();
-  expect(summary.lastError).toContain('[redacted]');
   expect(summary.lastError).not.toContain(shortSecret);
   expect(summary.lastError).not.toContain(longSecret);
   expect(summary.lastError).not.toContain(longSecret.slice(-16));
@@ -1086,34 +1092,103 @@ process.stdin.on('end', () => {
   expect(terminatedSessions).toEqual(['pending-http-session-99']);
 });
 
-test('redacts overlapping secrets in complete errors and split stderr, and handles unpaired surrogates safely', async ({
-  onTestFinished,
-}) => {
-  // Complete error overlapping prefix/suffix redaction.
+test('redacts overlapping, short, UTF-8 converted, and dense 1 MiB diagnostic payloads efficiently', () => {
   expect(redactSecrets('failed xxabcSecretLong done', ['xxab', 'abcSecretLong'])).toBe(
     'failed [redacted] done',
   );
-  // Unpaired UTF-16 surrogate must not throw URIError.
-  expect(redactSecrets('err bad\uD800val ok', ['bad\uD800val'])).toBe('err [redacted] ok');
-
-  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-overlap-'));
-  const overlapFixture = join(dataDir, 'overlap.mjs');
-  const okFixture = join(dataDir, 'ok.mjs');
-  const pidFile = join(dataDir, 'ok.pid');
-
-  await writeFile(
-    overlapFixture,
-    `
-process.stderr.write('prefix xxabc');
-setTimeout(() => {
-  process.stderr.write('SecretLong suffix');
-  process.exit(1);
-}, 20);
-`,
-    'utf8',
+  expect(redactSecrets('short xyz secret', ['xyz'])).toBe('short [redacted] secret');
+  expect(redactSecrets('err bad\uD800val and bad\uFFFDval ok', ['bad\uD800val'])).toBe(
+    'err [redacted] and [redacted] ok',
   );
-  await writeFile(okFixture, stdioFixtureSource(pidFile, 'ok'), 'utf8');
 
+  const densePayload = '0'.repeat(1024 * 1024);
+  expect(redactSecrets(densePayload, ['0', '00', '000'])).toBe('[redacted]');
+});
+
+test('sends exactly one HTTP DELETE when disabled during pending notifications/initialized', async ({
+  onTestFinished,
+}) => {
+  const terminatedSessions: string[] = [];
+  let initializedStarted = false;
+  let releaseInitialized: (() => void) | undefined;
+
+  const listener = createServer((req, res) => {
+    void (async () => {
+      const method = req.method ?? 'GET';
+      const sessionHeader = req.headers['mcp-session-id'];
+      if (method === 'DELETE') {
+        if (typeof sessionHeader === 'string') {
+          terminatedSessions.push(sessionHeader);
+        }
+        releaseInitialized?.();
+        res.writeHead(200).end();
+        return;
+      }
+      if (method === 'GET') {
+        res.writeHead(405).end();
+        return;
+      }
+      const msg = z
+        .object({
+          id: z.unknown().optional(),
+          method: z.string().optional(),
+          params: z.object({ protocolVersion: z.string().optional() }).optional(),
+        })
+        .parse(JSON.parse((await buffer(req)).toString('utf8')));
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'Method not found' },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'mcp-session-id': 'init-session-7',
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'init-pending-http', version: '1.0.0' },
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        initializedStarted = true;
+        await new Promise<void>((resolveWait) => {
+          releaseInitialized = resolveWait;
+          req.on('close', resolveWait);
+        });
+        if (!res.writableEnded) {
+          res.writeHead(202).end();
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    })();
+  });
+  listener.listen(0, '127.0.0.1');
+  onTestFinished(() => {
+    releaseInitialized?.();
+    listener.close();
+    listener.closeAllConnections();
+  });
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address !== 'string');
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-http-init-cancel-'));
   const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
     startupTimeoutMs: 10_000,
     closeTimeoutMs: 2_000,
@@ -1123,32 +1198,135 @@ setTimeout(() => {
     await rm(dataDir, { recursive: true, force: true });
   });
 
-  const failed = await manager.create({
-    name: 'overlap_stderr',
-    transport: 'stdio',
-    command: process.execPath,
-    args: [overlapFixture],
-    env: { SHORT_S: 'abc', LONG_S: 'xxabcSecretLong' },
+  const pendingCreate = manager.create({
+    name: 'init_http',
+    transport: 'streamable-http',
+    url: `http://127.0.0.1:${address.port}/mcp`,
     enabled: true,
   });
-  expect(failed.status).toBe('error');
-  expect(failed.lastError).toContain('[redacted]');
-  expect(failed.lastError).not.toContain('SecretLong');
-  expect(failed.lastError).not.toContain('xxabc');
+  expect(await waitUntil(() => initializedStarted, 5_000)).toBe(true);
 
-  // Unpaired surrogate in an env value must connect cleanly without HTTP 500 / URIError.
-  const surrogateServer = await manager.create({
-    name: 'surrogate_srv',
-    transport: 'stdio',
-    command: process.execPath,
-    args: [okFixture],
-    env: { RAW_VAL: 'bad\uD800surrogate' },
-    enabled: true,
-  });
-  expect(surrogateServer.status).toBe('connected');
+  const disabled = await manager.setEnabled('init_http', false);
+  await pendingCreate;
+  expect(disabled.status).toBe('disabled');
+  expect(terminatedSessions).toEqual(['init-session-7']);
 });
 
-test('preserves upstream stderr failure diagnostic when a server exits during a tools/list refresh', async ({
+test('preserves upstream startup catalog error when startup deadline expires during slow teardown', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-slow-teardown-err-'));
+  const fixturePath = join(dataDir, 'catalog-fail.mjs');
+
+  await writeFile(
+    fixturePath,
+    `
+import { createInterface } from 'node:readline';
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'server/discover') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'catalog-fail', version: '1.0.0' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'CATALOG_FAILURE_REASON' } });
+  }
+});
+process.stdin.on('end', () => {
+  setTimeout(() => process.exit(0), 700);
+});
+`,
+    'utf8',
+  );
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 500,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const created = await manager.create({
+    name: 'catalog_fail',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    enabled: true,
+  });
+  expect(created.status).toBe('error');
+  expect(created.lastError).toContain('CATALOG_FAILURE_REASON');
+});
+
+test('invokes store.update onCommit synchronously upon SQLite commit before old credential cleanup finishes', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-commit-hook-'));
+  const store = openMcpServerStore(join(dataDir, 'catalog.sqlite'), dataDir);
+  onTestFinished(async () => {
+    store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await store.create(
+    {
+      name: 'hook_srv',
+      transport: 'streamable-http',
+      enabled: true,
+      url: 'https://v1.example/mcp',
+      headerKeys: ['Authorization'],
+    },
+    { Authorization: 'Bearer v1' },
+  );
+  const oldCredentialsId = store.getConfig('hook_srv')?.credentialsId;
+  assert(oldCredentialsId);
+
+  let seenUrlAtCommit: string | undefined;
+  let oldFileStillPresentAtCommit = false;
+  await store.update(
+    'hook_srv',
+    {
+      name: 'hook_srv',
+      transport: 'streamable-http',
+      enabled: true,
+      url: 'https://v2.example/mcp',
+      headerKeys: ['Authorization'],
+    },
+    { Authorization: 'Bearer v2' },
+    () => {
+      const committed = store.getConfig('hook_srv');
+      seenUrlAtCommit = committed?.transport === 'streamable-http' ? committed.url : undefined;
+      oldFileStillPresentAtCommit = existsSync(
+        join(dataDir, 'mcp-credentials', `${oldCredentialsId}.json`),
+      );
+    },
+  );
+
+  expect(seenUrlAtCommit).toBe('https://v2.example/mcp');
+  expect(oldFileStillPresentAtCommit).toBe(true);
+  expect(existsSync(join(dataDir, 'mcp-credentials', `${oldCredentialsId}.json`))).toBe(false);
+});
+
+test('preserves unexpected close diagnostic when a server exits during a tools/list refresh', async ({
   onTestFinished,
 }) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-refresh-exit-'));
@@ -1192,7 +1370,6 @@ rl.on('line', (line) => {
       }, 30);
       return;
     }
-    process.stderr.write('UPSTREAM_REFRESH_CRASH_REASON');
     setTimeout(() => process.exit(1), 20);
   }
 });
@@ -1223,7 +1400,7 @@ rl.on('line', (line) => {
     setTimeout(resolveTimer, 100);
   });
   const afterCrash = manager.list()[0];
-  expect(afterCrash.lastError).toContain('UPSTREAM_REFRESH_CRASH_REASON');
+  expect(afterCrash.lastError).toContain('MCP server connection closed unexpectedly.');
   expect(afterCrash.lastError).not.toMatch(/aborted/i);
 });
 

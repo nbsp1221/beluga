@@ -24,13 +24,24 @@ export const mcpHeaderKeySchema = z
     message: 'Enter a valid HTTP header name.',
   });
 
-const mcpSecretValueSchema = z.string().max(4096);
+function isWellFormedUnicode(value: string): boolean {
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const mcpSecretValueSchema = z.string().max(4096).refine(isWellFormedUnicode, {
+  message: 'Secret values must be valid Unicode strings.',
+});
 
 const mcpHeaderValueSchema = z
   .string()
   .max(4096)
-  .refine((value) => !/[\r\n\0]/.test(value), {
-    message: 'Header values cannot contain line breaks.',
+  .refine((value) => isWellFormedUnicode(value) && !/[\r\n\0]/.test(value), {
+    message: 'Header values must be valid Unicode strings without line breaks.',
   });
 
 export const mcpHttpUrlSchema = z

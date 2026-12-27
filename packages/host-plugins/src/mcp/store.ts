@@ -43,6 +43,7 @@ export interface McpServerStore {
     name: string,
     config: StoredMcpServerConfig,
     secrets: Record<string, string>,
+    onCommit?: () => void,
   ): Promise<void>;
   setEnabled(name: string, enabled: boolean): StoredMcpServerConfig;
   remove(name: string): Promise<boolean>;
@@ -205,7 +206,7 @@ export function openMcpServerStore(databasePath: string, dataDir: string): McpSe
           throw error;
         }
       },
-      async update(name, config, secrets) {
+      async update(name, config, secrets, onCommit) {
         const existing = getConfig(name);
         if (!existing) {
           throw new McpNotFoundError(`MCP server "${name}" was not found.`);
@@ -219,6 +220,7 @@ export function openMcpServerStore(databasePath: string, dataDir: string): McpSe
           await removeSecretFile(nextCredentialsId);
           throw error;
         }
+        onCommit?.();
         await removeSecretFile(existing.credentialsId);
       },
       setEnabled(name, enabled) {

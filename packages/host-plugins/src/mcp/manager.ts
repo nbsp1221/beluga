@@ -33,7 +33,6 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
-const STDERR_TAIL_MAX_CHARS = 1_000;
 const SENSITIVE_ENV_NAME = /KEY|PASSWORD|SECRET|TOKEN/i;
 const BELUGA_ENV_NAME = /^BELUGA_/i;
 
@@ -54,160 +53,84 @@ function scrubbedStdioEnv(overrides: Record<string, string>): Record<string, str
   return { ...base, ...overrides };
 }
 
-function safeEncodeURIComponent(value: string): string | undefined {
-  try {
-    return encodeURIComponent(value);
-  } catch {
-    return undefined;
-  }
-}
-
 function buildSecretCandidates(secretValues: readonly string[]): string[] {
   const candidates = new Set<string>();
   for (const value of secretValues) {
     if (value.length > 0) {
       candidates.add(value);
-      const encoded = safeEncodeURIComponent(value);
-      if (encoded && encoded !== value) {
+      const utf8Value = Buffer.from(value, 'utf8').toString('utf8');
+      if (utf8Value !== value) {
+        candidates.add(utf8Value);
+      }
+      const encoded = encodeURIComponent(utf8Value);
+      if (encoded !== utf8Value) {
         candidates.add(encoded);
       }
     }
   }
-  return [...candidates].sort((left, right) => right.length - left.length);
-}
-
-function findMergedSecretRanges(
-  text: string,
-  candidates: readonly string[],
-): Array<[number, number]> {
-  if (!text || candidates.length === 0) {
-    return [];
-  }
-  const ranges: Array<[number, number]> = [];
-  for (const secret of candidates) {
-    let from = 0;
-    while (from <= text.length - secret.length) {
-      const index = text.indexOf(secret, from);
-      if (index === -1) {
-        break;
-      }
-      ranges.push([index, index + secret.length]);
-      from = index + 1;
-    }
-  }
-  if (ranges.length <= 1) {
-    return ranges;
-  }
-  ranges.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
-  const merged: Array<[number, number]> = [[ranges[0][0], ranges[0][1]]];
-  for (let index = 1; index < ranges.length; index += 1) {
-    const current = ranges[index];
-    const last = merged[merged.length - 1];
-    if (current[0] <= last[1]) {
-      last[1] = Math.max(last[1], current[1]);
-    } else {
-      merged.push([current[0], current[1]]);
-    }
-  }
-  return merged;
-}
-
-function redactWithCandidates(text: string, candidates: readonly string[]): string {
-  const ranges = findMergedSecretRanges(text, candidates);
-  if (ranges.length === 0) {
-    return text;
-  }
-  let output = '';
-  let cursor = 0;
-  for (const [start, end] of ranges) {
-    output += text.slice(cursor, start);
-    output += '[redacted]';
-    cursor = end;
-  }
-  return output + text.slice(cursor);
+  return [...candidates];
 }
 
 export function redactSecrets(text: string, secretValues: readonly string[]): string {
   if (!text || secretValues.length === 0) {
     return text;
   }
-  return redactWithCandidates(text, buildSecretCandidates(secretValues));
-}
-
-function createStderrRedactor(secretValues: readonly string[]) {
   const candidates = buildSecretCandidates(secretValues);
-  const maxLength = candidates[0]?.length ?? 0;
-  const overlap = Math.max(0, maxLength - 1);
-  const maxRawBuffer = Math.max(STDERR_TAIL_MAX_CHARS * 2, maxLength * 4);
-  let committed = '';
-  let rawPending = '';
+  if (candidates.length === 0) {
+    return text;
+  }
 
-  const commit = (text: string) => {
-    if (text) {
-      committed = (committed + text).slice(-STDERR_TAIL_MAX_CHARS);
+  const len = text.length;
+  const maxEnd = new Uint32Array(len);
+  let matched = false;
+  for (const secret of candidates) {
+    const secretLen = secret.length;
+    let from = 0;
+    while (from <= len - secretLen) {
+      const index = text.indexOf(secret, from);
+      if (index === -1) {
+        break;
+      }
+      const end = index + secretLen;
+      if (end > maxEnd[index]) {
+        maxEnd[index] = end;
+      }
+      matched = true;
+      from = index + 1;
     }
-  };
+  }
+  if (!matched) {
+    return text;
+  }
 
-  return {
-    push(chunk: string) {
-      if (!chunk) {
-        return;
+  let output = '';
+  let cursor = 0;
+  let index = 0;
+  while (index < len) {
+    let end = maxEnd[index];
+    if (end === 0) {
+      index += 1;
+      continue;
+    }
+    let scan = index + 1;
+    while (scan <= end && scan < len) {
+      const nextEnd = maxEnd[scan];
+      if (nextEnd > end) {
+        end = nextEnd;
       }
-      if (candidates.length === 0) {
-        commit(chunk);
-        return;
-      }
-
-      rawPending += chunk;
-      if (rawPending.length <= overlap) {
-        return;
-      }
-
-      const safeCut = rawPending.length - overlap;
-      const ranges = findMergedSecretRanges(rawPending, candidates);
-      let cursor = 0;
-      let stopAt = safeCut;
-
-      for (const [start, end] of ranges) {
-        if (start >= safeCut) {
-          break;
-        }
-        if (end <= safeCut) {
-          commit(rawPending.slice(cursor, start));
-          commit('[redacted]');
-          cursor = end;
-        } else if (rawPending.length - start <= maxRawBuffer) {
-          commit(rawPending.slice(cursor, start));
-          cursor = start;
-          stopAt = start;
-          break;
-        } else {
-          commit(rawPending.slice(cursor, start));
-          commit('[redacted]');
-          cursor = safeCut;
-          stopAt = safeCut;
-          break;
-        }
-      }
-
-      if (cursor < stopAt) {
-        commit(rawPending.slice(cursor, stopAt));
-      }
-      rawPending = rawPending.slice(stopAt);
-    },
-    read() {
-      return (committed + redactWithCandidates(rawPending, candidates)).slice(
-        -STDERR_TAIL_MAX_CHARS,
-      );
-    },
-  };
+      scan += 1;
+    }
+    output += text.slice(cursor, index);
+    output += '[redacted]';
+    cursor = end;
+    index = end;
+  }
+  return output + text.slice(cursor);
 }
 
-function formatError(error: unknown, secretValues: readonly string[], stderrTail?: string): string {
+function formatError(error: unknown, secretValues: readonly string[]): string {
   const base = error instanceof Error ? error.message : String(error);
-  const tail = stderrTail?.trim();
-  const combined = tail && !base.includes(tail) ? `${base} (${tail})` : base;
-  return redactSecrets(combined, secretValues);
+  return redactSecrets(base, secretValues);
 }
 
 async function closeWithTimeout(closeFn: () => Promise<void>, timeoutMs: number): Promise<void> {
@@ -272,12 +195,14 @@ class McpConnection {
   }
 
   close(closeTimeoutMs: number): Promise<void> {
-    this.closing ??= this.finish(closeTimeoutMs);
+    if (!this.closing) {
+      this.closing = Promise.resolve().then(() => this.finish(closeTimeoutMs));
+      this.lifetime.abort(new Error('MCP connection closed.'));
+    }
     return this.closing;
   }
 
   private async finish(closeTimeoutMs: number): Promise<void> {
-    this.lifetime.abort(new Error('MCP connection closed.'));
     const client = this.client;
     const transport = this.transport;
     if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
@@ -446,21 +371,14 @@ function buildSummary(config: StoredMcpServerConfig, runtime: RuntimeEntry): Mcp
 function createServerTransport(
   config: StoredMcpServerConfig,
   secrets: Record<string, string>,
-  onStderr: (chunk: string) => void,
 ): Transport {
   if (config.transport === 'stdio') {
-    const stdio = new StdioClientTransport({
+    return new StdioClientTransport({
       command: config.command,
       args: config.args,
       env: scrubbedStdioEnv(secrets),
       ...(config.cwd ? { cwd: config.cwd } : {}),
-      stderr: 'pipe',
     });
-    stdio.stderr?.on('error', () => {});
-    stdio.stderr?.on('data', (chunk: Buffer | string) => {
-      onStderr(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
-    });
-    return stdio;
   }
   return new StreamableHTTPClientTransport(new URL(config.url), {
     requestInit: {
@@ -522,7 +440,6 @@ async function connectServerInstance({
 
   const timeoutSignal = AbortSignal.timeout(settings.startupTimeoutMs);
   const startupSignal = AbortSignal.any([lifetime, conn.lifetime.signal, timeoutSignal]);
-  let stderr = createStderrRedactor([]);
 
   try {
     const secrets = await store.readSecrets(name);
@@ -532,11 +449,8 @@ async function connectServerInstance({
 
     const secretValues = Object.values(secrets);
     conn.secretValues = secretValues;
-    stderr = createStderrRedactor(secretValues);
 
-    const serverTransport = createServerTransport(config, secrets, (chunk) => {
-      stderr.push(chunk);
-    });
+    const serverTransport = createServerTransport(config, secrets);
 
     const refresh = { ready: false, inFlight: false, pending: false };
 
@@ -664,7 +578,6 @@ async function connectServerInstance({
       runtime.lastError = formatError(
         new Error('MCP server connection closed unexpectedly.'),
         secretValues,
-        stderr.read(),
       );
     };
 
@@ -673,6 +586,7 @@ async function connectServerInstance({
       void drainToolsRefresh();
     }
   } catch (error) {
+    const timedOut = timeoutSignal.aborted;
     if (runtime.pending === conn) {
       runtime.pending = undefined;
     }
@@ -683,11 +597,7 @@ async function connectServerInstance({
     runtime.status = 'error';
     runtime.tools = new Map();
     runtime.serverVersion = undefined;
-    runtime.lastError = formatError(
-      timeoutSignal.aborted ? timeoutSignal.reason : error,
-      conn.secretValues,
-      stderr.read(),
-    );
+    runtime.lastError = formatError(timedOut ? timeoutSignal.reason : error, conn.secretValues);
   }
 }
 
@@ -816,7 +726,20 @@ export function createMcpManager(
         const secrets = await resolveUpdatedSecrets(name, store, input);
         const enabled = input.enabled ?? existing.enabled;
         const nextConfig = buildStoredConfig(name, enabled, input, secrets);
-        await store.update(name, nextConfig, secrets);
+        const runtime = runtimes.get(name);
+        let retiredActive: McpConnection | undefined;
+        await store.update(name, nextConfig, secrets, () => {
+          if (runtime?.active) {
+            retiredActive = runtime.active;
+            runtime.active = undefined;
+            runtime.tools = new Map();
+            runtime.serverVersion = undefined;
+            runtime.status = enabled ? 'connecting' : 'disabled';
+          }
+        });
+        if (retiredActive) {
+          await retiredActive.cancel(settings.closeTimeoutMs);
+        }
         await connectLocked(name);
         const saved = store.getConfig(name);
         if (!saved) {
