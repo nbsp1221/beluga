@@ -141,43 +141,30 @@ function ArgumentsField({
       </div>
       {rows.length > 0 && (
         <div className="flex flex-col gap-2">
-          {rows.map((row, index) => {
-            const multiline = row.value.includes('\n') || row.value.includes('\r');
-            return (
-              <div key={row.id} className="flex items-start gap-2">
-                {multiline ? (
-                  <Textarea
-                    aria-label={`Argument ${index + 1}`}
-                    value={row.value}
-                    disabled={busy}
-                    rows={2}
-                    className="min-w-0 flex-1"
-                    onChange={(event) => onUpdate(row.id, event.target.value)}
-                  />
-                ) : (
-                  <Input
-                    aria-label={`Argument ${index + 1}`}
-                    value={row.value}
-                    disabled={busy}
-                    placeholder={index === 0 ? '-y' : '@modelcontextprotocol/server-everything'}
-                    className="min-w-0 flex-1"
-                    onChange={(event) => onUpdate(row.id, event.target.value)}
-                  />
-                )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="touch-target shrink-0"
-                  disabled={busy}
-                  aria-label={`Remove argument ${index + 1}`}
-                  onClick={() => onRemove(row.id)}
-                >
-                  <Trash2 className="size-4" />
-                </Button>
-              </div>
-            );
-          })}
+          {rows.map((row, index) => (
+            <div key={row.id} className="flex items-start gap-2">
+              <Textarea
+                aria-label={`Argument ${index + 1}`}
+                value={row.value}
+                disabled={busy}
+                rows={1}
+                placeholder={index === 0 ? '-y' : '@modelcontextprotocol/server-everything'}
+                className="min-h-8 min-w-0 flex-1 py-1.5"
+                onChange={(event) => onUpdate(row.id, event.target.value)}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="touch-target shrink-0"
+                disabled={busy}
+                aria-label={`Remove argument ${index + 1}`}
+                onClick={() => onRemove(row.id)}
+              >
+                <Trash2 className="size-4" />
+              </Button>
+            </div>
+          ))}
         </div>
       )}
       <FieldDescription>

@@ -37,19 +37,6 @@ const STDERR_TAIL_MAX_CHARS = 1_000;
 const SENSITIVE_ENV_NAME = /KEY|PASSWORD|SECRET|TOKEN/i;
 const BELUGA_ENV_NAME = /^BELUGA_/i;
 
-interface RuntimeEntry {
-  status: McpServerStatus;
-  tools: Map<string, McpBoundTool>;
-  serverVersion?: string;
-  lastError?: string;
-  client?: Client;
-  transport?: Transport;
-  connectAbort?: AbortController;
-  connectionAbort?: AbortController;
-  generation: number;
-  secretValues: string[];
-}
-
 interface ManagerSettings {
   startupTimeoutMs: number;
   toolCallTimeoutMs: number;
@@ -67,45 +54,91 @@ function scrubbedStdioEnv(overrides: Record<string, string>): Record<string, str
   return { ...base, ...overrides };
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function safeEncodeURIComponent(value: string): string | undefined {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
 }
 
-function buildSecretPattern(secretValues: readonly string[]): {
-  pattern?: RegExp;
-  maxLength: number;
-} {
+function buildSecretCandidates(secretValues: readonly string[]): string[] {
   const candidates = new Set<string>();
   for (const value of secretValues) {
     if (value.length > 0) {
       candidates.add(value);
-      const encoded = encodeURIComponent(value);
-      if (encoded !== value) {
+      const encoded = safeEncodeURIComponent(value);
+      if (encoded && encoded !== value) {
         candidates.add(encoded);
       }
     }
   }
-  const ordered = [...candidates].sort((left, right) => right.length - left.length);
-  if (ordered.length === 0) {
-    return { maxLength: 0 };
+  return [...candidates].sort((left, right) => right.length - left.length);
+}
+
+function findMergedSecretRanges(
+  text: string,
+  candidates: readonly string[],
+): Array<[number, number]> {
+  if (!text || candidates.length === 0) {
+    return [];
   }
-  return {
-    pattern: new RegExp(ordered.map(escapeRegExp).join('|'), 'g'),
-    maxLength: ordered[0]?.length ?? 0,
-  };
+  const ranges: Array<[number, number]> = [];
+  for (const secret of candidates) {
+    let from = 0;
+    while (from <= text.length - secret.length) {
+      const index = text.indexOf(secret, from);
+      if (index === -1) {
+        break;
+      }
+      ranges.push([index, index + secret.length]);
+      from = index + 1;
+    }
+  }
+  if (ranges.length <= 1) {
+    return ranges;
+  }
+  ranges.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+  const merged: Array<[number, number]> = [[ranges[0][0], ranges[0][1]]];
+  for (let index = 1; index < ranges.length; index += 1) {
+    const current = ranges[index];
+    const last = merged[merged.length - 1];
+    if (current[0] <= last[1]) {
+      last[1] = Math.max(last[1], current[1]);
+    } else {
+      merged.push([current[0], current[1]]);
+    }
+  }
+  return merged;
+}
+
+function redactWithCandidates(text: string, candidates: readonly string[]): string {
+  const ranges = findMergedSecretRanges(text, candidates);
+  if (ranges.length === 0) {
+    return text;
+  }
+  let output = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    output += text.slice(cursor, start);
+    output += '[redacted]';
+    cursor = end;
+  }
+  return output + text.slice(cursor);
 }
 
 export function redactSecrets(text: string, secretValues: readonly string[]): string {
   if (!text || secretValues.length === 0) {
     return text;
   }
-  const { pattern } = buildSecretPattern(secretValues);
-  return pattern ? text.replace(pattern, '[redacted]') : text;
+  return redactWithCandidates(text, buildSecretCandidates(secretValues));
 }
 
 function createStderrRedactor(secretValues: readonly string[]) {
-  const { pattern, maxLength } = buildSecretPattern(secretValues);
+  const candidates = buildSecretCandidates(secretValues);
+  const maxLength = candidates[0]?.length ?? 0;
   const overlap = Math.max(0, maxLength - 1);
+  const maxRawBuffer = Math.max(STDERR_TAIL_MAX_CHARS * 2, maxLength * 4);
   let committed = '';
   let rawPending = '';
 
@@ -120,31 +153,52 @@ function createStderrRedactor(secretValues: readonly string[]) {
       if (!chunk) {
         return;
       }
-      if (!pattern) {
+      if (candidates.length === 0) {
         commit(chunk);
         return;
       }
 
       rawPending += chunk;
-      pattern.lastIndex = 0;
-      let cursor = 0;
-      let matched = pattern.exec(rawPending);
-      while (matched !== null) {
-        commit(rawPending.slice(cursor, matched.index));
-        commit('[redacted]');
-        cursor = matched.index + matched[0].length;
-        matched = pattern.exec(rawPending);
+      if (rawPending.length <= overlap) {
+        return;
       }
 
-      rawPending = rawPending.slice(cursor);
-      if (rawPending.length > overlap) {
-        const cut = rawPending.length - overlap;
-        commit(rawPending.slice(0, cut));
-        rawPending = rawPending.slice(cut);
+      const safeCut = rawPending.length - overlap;
+      const ranges = findMergedSecretRanges(rawPending, candidates);
+      let cursor = 0;
+      let stopAt = safeCut;
+
+      for (const [start, end] of ranges) {
+        if (start >= safeCut) {
+          break;
+        }
+        if (end <= safeCut) {
+          commit(rawPending.slice(cursor, start));
+          commit('[redacted]');
+          cursor = end;
+        } else if (rawPending.length - start <= maxRawBuffer) {
+          commit(rawPending.slice(cursor, start));
+          cursor = start;
+          stopAt = start;
+          break;
+        } else {
+          commit(rawPending.slice(cursor, start));
+          commit('[redacted]');
+          cursor = safeCut;
+          stopAt = safeCut;
+          break;
+        }
       }
+
+      if (cursor < stopAt) {
+        commit(rawPending.slice(cursor, stopAt));
+      }
+      rawPending = rawPending.slice(stopAt);
     },
     read() {
-      return (committed + rawPending).slice(-STDERR_TAIL_MAX_CHARS);
+      return (committed + redactWithCandidates(rawPending, candidates)).slice(
+        -STDERR_TAIL_MAX_CHARS,
+      );
     },
   };
 }
@@ -173,30 +227,77 @@ async function closeWithTimeout(closeFn: () => Promise<void>, timeoutMs: number)
   }
 }
 
-async function closeClientHandles(
-  client: Client | undefined,
-  transport: Transport | undefined,
-  closeTimeoutMs: number,
-): Promise<void> {
-  if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
-    await closeWithTimeout(() => transport.terminateSession(), Math.min(1_000, closeTimeoutMs));
+/**
+ * Single connection generation tracking its own lifetime and idempotent
+ * single-flight teardown (DSH `McpGeneration` + OpenCode `terminateSession`).
+ */
+class McpConnection {
+  readonly id: number;
+  readonly lifetime = new AbortController();
+  client?: Client;
+  transport?: Transport;
+  secretValues: string[] = [];
+  cancelled = false;
+  private closing?: Promise<void>;
+
+  constructor(id: number) {
+    this.id = id;
   }
-  if (client) {
-    await closeWithTimeout(() => client.close(), closeTimeoutMs);
-  } else if (transport) {
-    await closeWithTimeout(() => transport.close(), closeTimeoutMs);
+
+  attach(client: Client, transport: Transport) {
+    const startTransport = transport.start.bind(transport);
+    transport.start = async () => {
+      if (this.lifetime.signal.aborted) {
+        throw this.lifetime.signal.reason instanceof Error
+          ? this.lifetime.signal.reason
+          : new Error('MCP connection aborted.');
+      }
+      await startTransport();
+    };
+
+    const closeTransport = transport.close.bind(transport);
+    let closingTransport: Promise<void> | undefined;
+    transport.close = () => {
+      closingTransport ??= closeTransport();
+      return closingTransport;
+    };
+
+    this.client = client;
+    this.transport = transport;
+  }
+
+  cancel(closeTimeoutMs: number): Promise<void> {
+    this.cancelled = true;
+    return this.close(closeTimeoutMs);
+  }
+
+  close(closeTimeoutMs: number): Promise<void> {
+    this.closing ??= this.finish(closeTimeoutMs);
+    return this.closing;
+  }
+
+  private async finish(closeTimeoutMs: number): Promise<void> {
+    this.lifetime.abort(new Error('MCP connection closed.'));
+    const client = this.client;
+    const transport = this.transport;
+    if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
+      await closeWithTimeout(() => transport.terminateSession(), Math.min(1_000, closeTimeoutMs));
+    }
+    if (client?.transport !== undefined) {
+      await closeWithTimeout(() => client.close(), closeTimeoutMs);
+    } else if (transport) {
+      await closeWithTimeout(() => transport.close(), closeTimeoutMs);
+    }
   }
 }
 
-async function closeConnection(entry: RuntimeEntry, closeTimeoutMs: number): Promise<void> {
-  const client = entry.client;
-  const transport = entry.transport;
-  const connectionAbort = entry.connectionAbort;
-  entry.client = undefined;
-  entry.transport = undefined;
-  entry.connectionAbort = undefined;
-  connectionAbort?.abort();
-  await closeClientHandles(client, transport, closeTimeoutMs);
+interface RuntimeEntry {
+  status: McpServerStatus;
+  tools: Map<string, McpBoundTool>;
+  serverVersion?: string;
+  lastError?: string;
+  active?: McpConnection;
+  pending?: McpConnection;
 }
 
 function formatToolResultBlocks(result: CallToolResult): string {
@@ -369,109 +470,92 @@ function createServerTransport(
   });
 }
 
+async function closeRuntimeConnections(
+  runtime: RuntimeEntry,
+  closeTimeoutMs: number,
+): Promise<void> {
+  const active = runtime.active;
+  const pending = runtime.pending;
+  runtime.active = undefined;
+  runtime.pending = undefined;
+  await Promise.allSettled([
+    active ? active.cancel(closeTimeoutMs) : Promise.resolve(),
+    pending && pending !== active ? pending.cancel(closeTimeoutMs) : Promise.resolve(),
+  ]);
+}
+
 async function connectServerInstance({
   name,
   store,
   runtime,
   lifetime,
   settings,
+  nextId,
 }: {
   name: string;
   store: McpServerStore;
   runtime: RuntimeEntry;
   lifetime: AbortSignal;
   settings: ManagerSettings;
+  nextId: () => number;
 }): Promise<void> {
   const config = store.getConfig(name);
-  runtime.generation += 1;
-  const generation = runtime.generation;
-
-  const isStale = () => lifetime.aborted || runtime.generation !== generation;
-
-  await closeConnection(runtime, settings.closeTimeoutMs);
+  await closeRuntimeConnections(runtime, settings.closeTimeoutMs);
 
   if (!config || lifetime.aborted || !config.enabled) {
     runtime.status = 'disabled';
     runtime.tools = new Map();
     runtime.serverVersion = undefined;
     runtime.lastError = undefined;
-    runtime.secretValues = [];
     return;
   }
 
+  const conn = new McpConnection(nextId());
+
+  const isCancelled = () => lifetime.aborted || conn.cancelled;
+
+  runtime.pending = conn;
   runtime.status = 'connecting';
   runtime.tools = new Map();
   runtime.serverVersion = undefined;
   runtime.lastError = undefined;
-  runtime.secretValues = [];
 
-  const connectAbort = new AbortController();
-  const connectionAbort = new AbortController();
-  runtime.connectAbort = connectAbort;
-  runtime.connectionAbort = connectionAbort;
-  const startupSignal = AbortSignal.any([
-    lifetime,
-    connectAbort.signal,
-    AbortSignal.timeout(settings.startupTimeoutMs),
-  ]);
-
-  let secretValues: string[] = [];
-  let stderr = createStderrRedactor(secretValues);
-  let transport: Transport | undefined;
-  let client: Client | undefined;
-  let removeAbortListener: (() => void) | undefined;
+  const timeoutSignal = AbortSignal.timeout(settings.startupTimeoutMs);
+  const startupSignal = AbortSignal.any([lifetime, conn.lifetime.signal, timeoutSignal]);
+  let stderr = createStderrRedactor([]);
 
   try {
     const secrets = await store.readSecrets(name);
-    if (isStale()) {
+    if (isCancelled()) {
       return;
     }
-    secretValues = Object.values(secrets);
-    runtime.secretValues = secretValues;
+
+    const secretValues = Object.values(secrets);
+    conn.secretValues = secretValues;
     stderr = createStderrRedactor(secretValues);
 
     const serverTransport = createServerTransport(config, secrets, (chunk) => {
       stderr.push(chunk);
     });
-    transport = serverTransport;
-
-    const startTransport = serverTransport.start.bind(serverTransport);
-    serverTransport.start = async () => {
-      if (startupSignal.aborted || isStale()) {
-        throw startupSignal.reason instanceof Error
-          ? startupSignal.reason
-          : new Error('MCP connection aborted.');
-      }
-      await startTransport();
-    };
-
-    const onStartupAbort = () => {
-      void serverTransport.close().catch(() => {});
-    };
-
-    if (startupSignal.aborted) {
-      throw startupSignal.reason instanceof Error
-        ? startupSignal.reason
-        : new Error('MCP connection aborted.');
-    }
-    startupSignal.addEventListener('abort', onStartupAbort, { once: true });
-    removeAbortListener = () => startupSignal.removeEventListener('abort', onStartupAbort);
 
     const refresh = { ready: false, inFlight: false, pending: false };
 
+    const isRefreshActive = () =>
+      !lifetime.aborted && !conn.lifetime.signal.aborted && runtime.active === conn;
+
     const drainToolsRefresh = async (): Promise<void> => {
-      if (refresh.inFlight || isStale() || !client) {
+      if (refresh.inFlight || !isRefreshActive() || !conn.client) {
         return;
       }
-      const activeClient = client;
+      const activeClient = conn.client;
       refresh.inFlight = true;
       try {
-        while (refresh.pending && !isStale()) {
+        while (refresh.pending && isRefreshActive()) {
           refresh.pending = false;
           try {
             const refreshSignal = AbortSignal.any([
               lifetime,
-              connectionAbort.signal,
+              conn.lifetime.signal,
               AbortSignal.timeout(settings.startupTimeoutMs),
             ]);
             const listed = await activeClient.listTools(undefined, {
@@ -479,13 +563,13 @@ async function connectServerInstance({
               timeout: settings.startupTimeoutMs,
               cacheMode: 'refresh',
             });
-            if (isStale()) {
+            if (!isRefreshActive()) {
               return;
             }
-            runtime.tools = buildMcpToolEntries(name, generation, listed.tools);
+            runtime.tools = buildMcpToolEntries(name, conn.id, listed.tools);
             runtime.lastError = undefined;
           } catch (toolError) {
-            if (isStale()) {
+            if (!isRefreshActive()) {
               return;
             }
             runtime.lastError = formatError(toolError, secretValues);
@@ -497,7 +581,7 @@ async function connectServerInstance({
     };
 
     const scheduleToolsRefresh = () => {
-      if (isStale()) {
+      if (lifetime.aborted || conn.lifetime.signal.aborted) {
         return;
       }
       refresh.pending = true;
@@ -524,32 +608,44 @@ async function connectServerInstance({
         },
       },
     );
-    client = mcpClient;
-    runtime.client = mcpClient;
-    runtime.transport = serverTransport;
+    conn.attach(mcpClient, serverTransport);
 
-    await mcpClient.connect(serverTransport, {
-      signal: startupSignal,
-      timeout: settings.startupTimeoutMs,
-    });
+    // Abort listener during connect() only: invokes the SDK's discovery-probe close hook
+    // without interfering with normal listTools() teardown or HTTP session termination.
+    const onConnectAbort = () => {
+      void conn.close(settings.closeTimeoutMs);
+    };
+
+    if (startupSignal.aborted) {
+      throw startupSignal.reason instanceof Error
+        ? startupSignal.reason
+        : new Error('MCP connection aborted.');
+    }
+    startupSignal.addEventListener('abort', onConnectAbort, { once: true });
+    try {
+      await mcpClient.connect(serverTransport, {
+        signal: startupSignal,
+        timeout: settings.startupTimeoutMs,
+      });
+    } finally {
+      startupSignal.removeEventListener('abort', onConnectAbort);
+    }
+
     const listed = await mcpClient.listTools(undefined, {
       signal: startupSignal,
       timeout: settings.startupTimeoutMs,
       cacheMode: 'refresh',
     });
 
-    if (isStale()) {
-      if (runtime.client === mcpClient && runtime.transport === serverTransport) {
-        await closeConnection(runtime, settings.closeTimeoutMs);
-      } else {
-        connectionAbort.abort();
-        await closeClientHandles(mcpClient, serverTransport, settings.closeTimeoutMs);
-      }
+    if (isCancelled() || runtime.pending !== conn) {
+      await conn.close(settings.closeTimeoutMs);
       return;
     }
 
-    const boundTools = buildMcpToolEntries(name, generation, listed.tools);
+    const boundTools = buildMcpToolEntries(name, conn.id, listed.tools);
     const versionInfo = mcpClient.getServerVersion();
+    runtime.pending = undefined;
+    runtime.active = conn;
     runtime.tools = boundTools;
     runtime.serverVersion = versionInfo
       ? `${versionInfo.name}${versionInfo.version ? ` ${versionInfo.version}` : ''}`
@@ -558,15 +654,13 @@ async function connectServerInstance({
     runtime.lastError = undefined;
 
     mcpClient.onclose = () => {
-      if (lifetime.aborted || runtime.generation !== generation) {
+      if (lifetime.aborted || conn.lifetime.signal.aborted || runtime.active !== conn) {
         return;
       }
-      connectionAbort.abort();
+      conn.lifetime.abort(new Error('MCP server connection closed unexpectedly.'));
+      runtime.active = undefined;
       runtime.status = 'error';
       runtime.tools = new Map();
-      runtime.client = undefined;
-      runtime.transport = undefined;
-      runtime.connectionAbort = undefined;
       runtime.lastError = formatError(
         new Error('MCP server connection closed unexpectedly.'),
         secretValues,
@@ -579,24 +673,21 @@ async function connectServerInstance({
       void drainToolsRefresh();
     }
   } catch (error) {
-    if (runtime.client === client && runtime.transport === transport) {
-      await closeConnection(runtime, settings.closeTimeoutMs);
-    } else {
-      connectionAbort.abort();
-      await closeClientHandles(client, transport, settings.closeTimeoutMs);
+    if (runtime.pending === conn) {
+      runtime.pending = undefined;
     }
-    if (isStale()) {
+    await conn.close(settings.closeTimeoutMs);
+    if (isCancelled()) {
       return;
     }
     runtime.status = 'error';
     runtime.tools = new Map();
     runtime.serverVersion = undefined;
-    runtime.lastError = formatError(error, secretValues, stderr.read());
-  } finally {
-    removeAbortListener?.();
-    if (runtime.connectAbort === connectAbort) {
-      runtime.connectAbort = undefined;
-    }
+    runtime.lastError = formatError(
+      timeoutSignal.aborted ? timeoutSignal.reason : error,
+      conn.secretValues,
+      stderr.read(),
+    );
   }
 }
 
@@ -616,6 +707,12 @@ export function createMcpManager(
   const runtimes = new Map<string, RuntimeEntry>();
   const queues = new Map<string, Promise<void>>();
   const lifetime = new AbortController();
+  let nextGeneration = 0;
+
+  const nextId = () => {
+    nextGeneration += 1;
+    return nextGeneration;
+  };
 
   const ensureRuntime = (name: string, enabled: boolean): RuntimeEntry => {
     let entry = runtimes.get(name);
@@ -623,8 +720,6 @@ export function createMcpManager(
       entry = {
         status: enabled ? 'connecting' : 'disabled',
         tools: new Map(),
-        generation: 0,
-        secretValues: [],
       };
       runtimes.set(name, entry);
     }
@@ -656,8 +751,7 @@ export function createMcpManager(
     if (!config) {
       const existing = runtimes.get(name);
       if (existing) {
-        existing.generation += 1;
-        await closeConnection(existing, settings.closeTimeoutMs);
+        await closeRuntimeConnections(existing, settings.closeTimeoutMs);
         runtimes.delete(name);
       }
       return;
@@ -668,15 +762,14 @@ export function createMcpManager(
       runtime: ensureRuntime(name, config.enabled),
       lifetime: lifetime.signal,
       settings,
+      nextId,
     });
   };
 
   const interruptPendingConnect = (name: string) => {
     const entry = runtimes.get(name);
-    if (entry) {
-      entry.generation += 1;
-      entry.connectAbort?.abort();
-      entry.connectionAbort?.abort();
+    if (entry?.pending) {
+      void entry.pending.cancel(settings.closeTimeoutMs);
     }
   };
 
@@ -764,8 +857,7 @@ export function createMcpManager(
       return enqueue(name, async () => {
         const existing = runtimes.get(name);
         if (existing) {
-          existing.generation += 1;
-          await closeConnection(existing, settings.closeTimeoutMs);
+          await closeRuntimeConnections(existing, settings.closeTimeoutMs);
           runtimes.delete(name);
         }
         return store.remove(name);
@@ -787,11 +879,12 @@ export function createMcpManager(
       signal?: AbortSignal,
     ) {
       const runtime = runtimes.get(tool.serverName);
+      const conn = runtime?.active;
       if (
         !runtime ||
         runtime.status !== 'connected' ||
-        !runtime.client ||
-        runtime.generation !== tool.generation
+        !conn?.client ||
+        conn.id !== tool.generation
       ) {
         throw new Error(
           `MCP server "${tool.serverName}" connection changed; retry with the updated tools.`,
@@ -804,12 +897,12 @@ export function createMcpManager(
         );
       }
 
-      const client = runtime.client;
-      const secretValues = runtime.secretValues;
+      const client = conn.client;
+      const secretValues = conn.secretValues;
       const timeoutSignal = AbortSignal.timeout(settings.toolCallTimeoutMs);
       const combinedSignal = signal
-        ? AbortSignal.any([lifetime.signal, signal, timeoutSignal])
-        : AbortSignal.any([lifetime.signal, timeoutSignal]);
+        ? AbortSignal.any([lifetime.signal, conn.lifetime.signal, signal, timeoutSignal])
+        : AbortSignal.any([lifetime.signal, conn.lifetime.signal, timeoutSignal]);
 
       let result: CallToolResult;
       try {
@@ -845,15 +938,19 @@ export function createMcpManager(
       }
       lifetime.abort(new Error('MCP manager closed.'));
 
+      const entries = [...runtimes.values()];
+      for (const entry of entries) {
+        if (entry.pending) {
+          void entry.pending.cancel(settings.closeTimeoutMs);
+        }
+      }
+
       await Promise.allSettled(queues.values());
 
       const active = [...runtimes.values()];
       runtimes.clear();
       await Promise.allSettled(
-        active.map((entry) => {
-          entry.generation += 1;
-          return closeConnection(entry, settings.closeTimeoutMs);
-        }),
+        active.map((entry) => closeRuntimeConnections(entry, settings.closeTimeoutMs)),
       );
       store.close();
     },

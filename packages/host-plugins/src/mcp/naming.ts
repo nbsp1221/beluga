@@ -11,7 +11,9 @@ export function toPublicMcpToolName(serverName: string, rawName: string): string
   const direct = `${prefix}${rawName}`;
   if (
     !serverName.includes('__') &&
+    !serverName.endsWith('_') &&
     !rawName.includes('__') &&
+    !rawName.startsWith('_') &&
     SAFE_TOOL_SEGMENT.test(rawName) &&
     direct.length <= MAX_PUBLIC_TOOL_NAME_LENGTH
   ) {

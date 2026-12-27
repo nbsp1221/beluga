@@ -167,6 +167,48 @@ test('round-trips stdio arguments verbatim including empty and multiline values'
   });
 });
 
+test('preserves pasted multiline stdio arguments and retains focus when clearing them', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const initialServer: McpServerSummary = {
+    name: 'script_srv',
+    transport: 'stdio',
+    enabled: true,
+    command: 'node',
+    args: ['first\nsecond'],
+    envKeys: [],
+    status: 'connected',
+    tools: [],
+  };
+  const client = createFakeMcpClient([initialServer]);
+  const { runtime } = await renderMcpSettings(client);
+  onTestFinished(() => runtime.dispose());
+
+  await user.click(screen.getByRole('button', { name: 'Edit' }));
+
+  const firstArg = screen.getByRole('textbox', { name: 'Argument 1' });
+  await user.click(firstArg);
+  await user.clear(firstArg);
+  expect(document.activeElement).toBe(firstArg);
+
+  await user.click(screen.getByRole('button', { name: 'Add argument' }));
+  const secondArg = screen.getByRole('textbox', { name: 'Argument 2' });
+  await user.click(secondArg);
+  await user.paste('lineA\nlineB');
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+  await waitFor(() => {
+    expect(client.updateServer).toHaveBeenCalledTimes(1);
+  });
+  expect(client.updateServer).toHaveBeenCalledWith('script_srv', {
+    transport: 'stdio',
+    command: 'node',
+    args: ['', 'lineA\nlineB'],
+    keepEnvKeys: [],
+  });
+});
+
 test('reports reconnect failures accurately without announcing success', async ({
   onTestFinished,
 }) => {

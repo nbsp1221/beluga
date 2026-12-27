@@ -20,7 +20,7 @@ import { httpHost } from '../src/http/host.js';
 import { mcpToolsCapability } from '../src/mcp/capability.js';
 import { McpValidationError } from '../src/mcp/contract.js';
 import { createMcpHost } from '../src/mcp/host.js';
-import { createMcpManager } from '../src/mcp/manager.js';
+import { createMcpManager, redactSecrets } from '../src/mcp/manager.js';
 import { buildMcpToolEntries, toPublicMcpToolName } from '../src/mcp/naming.js';
 import { openMcpServerStore } from '../src/mcp/store.js';
 import { allowsTools } from '../src/workspace/tool-access.js';
@@ -158,12 +158,18 @@ test('generates deterministic collision-free MCP tool names and rejects duplicat
   const underscored = toPublicMcpToolName('github', 'issues_create');
   expect(dotted).not.toBe(underscored);
 
-  // Double-underscore pairs across different servers must never collide.
+  // Double-underscore and boundary-underscore pairs across different servers must never collide.
   const pairA = toPublicMcpToolName('db', 'prod__read');
   const pairB = toPublicMcpToolName('db__prod', 'read');
   expect(pairA).not.toBe(pairB);
   expect(pairA.length).toBeLessThanOrEqual(64);
   expect(pairB.length).toBeLessThanOrEqual(64);
+
+  const boundaryA = toPublicMcpToolName('db_', 'read');
+  const boundaryB = toPublicMcpToolName('db', '_read');
+  expect(boundaryA).not.toBe(boundaryB);
+  expect(boundaryA.length).toBeLessThanOrEqual(64);
+  expect(boundaryB.length).toBeLessThanOrEqual(64);
 
   const longA = toPublicMcpToolName('very_long_server_name_12345', `${'x'.repeat(50)}_a`);
   const longB = toPublicMcpToolName('very_long_server_name_12345', `${'x'.repeat(50)}_b`);
@@ -787,6 +793,438 @@ test('terminates stateful Streamable HTTP MCP sessions during teardown', async (
   const disabled = await manager.setEnabled('stateful_http', false);
   expect(disabled.status).toBe('disabled');
   expect(terminatedSessions).toEqual(['stateful-session-42']);
+});
+
+test('rejects captured tool bindings after delete and recreate under the same server name', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-recreate-'));
+  const fixtureV1 = join(dataDir, 'v1.mjs');
+  const fixtureV2 = join(dataDir, 'v2.mjs');
+  const pidFile = join(dataDir, 'child.pid');
+  await writeFile(fixtureV1, stdioFixtureSource(pidFile, 'v1'), 'utf8');
+  await writeFile(fixtureV2, stdioFixtureSource(pidFile, 'v2'), 'utf8');
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await manager.create({
+    name: 'recreate_srv',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixtureV1],
+    enabled: true,
+  });
+  const v1Tool = manager.snapshotTools().find((t) => t.rawName === 'echo');
+  assert(v1Tool);
+
+  expect(await manager.remove('recreate_srv')).toBe(true);
+  await manager.create({
+    name: 'recreate_srv',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixtureV2],
+    enabled: true,
+  });
+
+  await expect(manager.callTool(v1Tool, { text: 'old' })).rejects.toThrow(/connection changed/i);
+  const v2Tool = manager.snapshotTools().find((t) => t.rawName === 'echo');
+  assert(v2Tool);
+  expect(JSON.parse(await manager.callTool(v2Tool, { text: 'new' }))).toMatchObject({
+    tag: 'v2',
+    text: 'new',
+  });
+});
+
+test('keeps live tools usable after rejected SQLite or missing keep-key edits', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-rejected-edit-'));
+  const fixtureV1 = join(dataDir, 'v1.mjs');
+  const pidFile = join(dataDir, 'child.pid');
+  await writeFile(fixtureV1, stdioFixtureSource(pidFile, 'v1'), 'utf8');
+  const dbPath = join(dataDir, 'catalog.sqlite');
+
+  const manager = createMcpManager(dbPath, dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await manager.create({
+    name: 'live_srv',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixtureV1],
+    env: { API_TOKEN: 'secret-token-9999' },
+    enabled: true,
+  });
+
+  // Missing keepEnvKeys must reject without breaking the active connection.
+  await expect(
+    manager.update('live_srv', {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [fixtureV1],
+      keepEnvKeys: ['DOES_NOT_EXIST'],
+    }),
+  ).rejects.toBeInstanceOf(McpValidationError);
+
+  const afterValidation = manager.snapshotTools().find((t) => t.rawName === 'echo');
+  assert(afterValidation);
+  expect(JSON.parse(await manager.callTool(afterValidation, { text: 'ok1' }))).toMatchObject({
+    tag: 'v1',
+    text: 'ok1',
+  });
+
+  // SQLite trigger rejection must also leave the active connection usable.
+  const blockerDb = new DatabaseSync(dbPath);
+  blockerDb.exec(`
+    CREATE TRIGGER block_live_update BEFORE UPDATE ON mcp_servers
+    BEGIN
+      SELECT RAISE(ABORT, 'blocked-update');
+    END;
+  `);
+
+  await expect(
+    manager.update('live_srv', {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [fixtureV1],
+      keepEnvKeys: ['API_TOKEN'],
+    }),
+  ).rejects.toThrow(/blocked-update/);
+
+  blockerDb.exec('DROP TRIGGER block_live_update');
+  blockerDb.close();
+
+  const afterSqlite = manager.snapshotTools().find((t) => t.rawName === 'echo');
+  assert(afterSqlite);
+  expect(JSON.parse(await manager.callTool(afterSqlite, { text: 'ok2' }))).toMatchObject({
+    tag: 'v1',
+    text: 'ok2',
+  });
+});
+
+test('awaits stdio child exit and sends HTTP DELETE when disabled during initial tools/list', async ({
+  onTestFinished,
+}) => {
+  // Part A: stdio child waits 250ms after stdin closes before exiting.
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-delaylist-'));
+  const fixturePath = join(dataDir, 'delay-list.mjs');
+  const listMarker = join(dataDir, 'listing.pid');
+
+  await writeFile(
+    fixturePath,
+    `
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'server/discover') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'delay-list', version: '1.0.0' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    writeFileSync(${JSON.stringify(listMarker)}, String(process.pid), 'utf8');
+  }
+});
+process.stdin.on('end', () => {
+  setTimeout(() => process.exit(0), 250);
+});
+`,
+    'utf8',
+  );
+
+  // Part B: stateful HTTP server holds initial tools/list open.
+  const terminatedSessions: string[] = [];
+  let httpListStarted = false;
+  let releaseHttpList: (() => void) | undefined;
+  const listener = createServer((req, res) => {
+    void (async () => {
+      const method = req.method ?? 'GET';
+      const sessionHeader = req.headers['mcp-session-id'];
+      if (method === 'DELETE') {
+        if (typeof sessionHeader === 'string') {
+          terminatedSessions.push(sessionHeader);
+        }
+        releaseHttpList?.();
+        res.writeHead(200).end();
+        return;
+      }
+      if (method === 'GET') {
+        res.writeHead(405).end();
+        return;
+      }
+      const msg = z
+        .object({
+          id: z.unknown().optional(),
+          method: z.string().optional(),
+          params: z.object({ protocolVersion: z.string().optional() }).optional(),
+        })
+        .parse(JSON.parse((await buffer(req)).toString('utf8')));
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'Method not found' },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'mcp-session-id': 'pending-http-session-99',
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'pending-http', version: '1.0.0' },
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202).end();
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        httpListStarted = true;
+        await new Promise<void>((resolveWait) => {
+          releaseHttpList = resolveWait;
+          req.on('close', resolveWait);
+        });
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    })();
+  });
+  listener.listen(0, '127.0.0.1');
+  onTestFinished(() => {
+    releaseHttpList?.();
+    listener.close();
+    listener.closeAllConnections();
+  });
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address !== 'string');
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 3_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  // Stdio disable during initial tools/list must await child exit.
+  const pendingStdio = manager.create({
+    name: 'delay_stdio',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    enabled: true,
+  });
+  expect(await waitUntil(() => existsSync(listMarker), 5_000)).toBe(true);
+  const childPid = Number((await readFile(listMarker, 'utf8')).trim());
+  const disabledStdio = await manager.setEnabled('delay_stdio', false);
+  await pendingStdio;
+  expect(disabledStdio.status).toBe('disabled');
+  expect(isProcessAlive(childPid)).toBe(false);
+
+  // Stateful HTTP disable during initial tools/list must send DELETE.
+  const pendingHttp = manager.create({
+    name: 'delay_http',
+    transport: 'streamable-http',
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    enabled: true,
+  });
+  expect(await waitUntil(() => httpListStarted, 5_000)).toBe(true);
+  const disabledHttp = await manager.setEnabled('delay_http', false);
+  await pendingHttp;
+  expect(disabledHttp.status).toBe('disabled');
+  expect(terminatedSessions).toEqual(['pending-http-session-99']);
+});
+
+test('redacts overlapping secrets in complete errors and split stderr, and handles unpaired surrogates safely', async ({
+  onTestFinished,
+}) => {
+  // Complete error overlapping prefix/suffix redaction.
+  expect(redactSecrets('failed xxabcSecretLong done', ['xxab', 'abcSecretLong'])).toBe(
+    'failed [redacted] done',
+  );
+  // Unpaired UTF-16 surrogate must not throw URIError.
+  expect(redactSecrets('err bad\uD800val ok', ['bad\uD800val'])).toBe('err [redacted] ok');
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-overlap-'));
+  const overlapFixture = join(dataDir, 'overlap.mjs');
+  const okFixture = join(dataDir, 'ok.mjs');
+  const pidFile = join(dataDir, 'ok.pid');
+
+  await writeFile(
+    overlapFixture,
+    `
+process.stderr.write('prefix xxabc');
+setTimeout(() => {
+  process.stderr.write('SecretLong suffix');
+  process.exit(1);
+}, 20);
+`,
+    'utf8',
+  );
+  await writeFile(okFixture, stdioFixtureSource(pidFile, 'ok'), 'utf8');
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const failed = await manager.create({
+    name: 'overlap_stderr',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [overlapFixture],
+    env: { SHORT_S: 'abc', LONG_S: 'xxabcSecretLong' },
+    enabled: true,
+  });
+  expect(failed.status).toBe('error');
+  expect(failed.lastError).toContain('[redacted]');
+  expect(failed.lastError).not.toContain('SecretLong');
+  expect(failed.lastError).not.toContain('xxabc');
+
+  // Unpaired surrogate in an env value must connect cleanly without HTTP 500 / URIError.
+  const surrogateServer = await manager.create({
+    name: 'surrogate_srv',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [okFixture],
+    env: { RAW_VAL: 'bad\uD800surrogate' },
+    enabled: true,
+  });
+  expect(surrogateServer.status).toBe('connected');
+});
+
+test('preserves upstream stderr failure diagnostic when a server exits during a tools/list refresh', async ({
+  onTestFinished,
+}) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'beluga-mcp-refresh-exit-'));
+  const fixturePath = join(dataDir, 'refresh-exit.mjs');
+
+  await writeFile(
+    fixturePath,
+    `
+import { createInterface } from 'node:readline';
+
+let listCall = 0;
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'server/discover') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: 'refresh-exit', version: '1.0.0' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    listCall += 1;
+    if (listCall === 1) {
+      send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 't1', inputSchema: { type: 'object' } }] } });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      }, 30);
+      return;
+    }
+    process.stderr.write('UPSTREAM_REFRESH_CRASH_REASON');
+    setTimeout(() => process.exit(1), 20);
+  }
+});
+`,
+    'utf8',
+  );
+
+  const manager = createMcpManager(join(dataDir, 'catalog.sqlite'), dataDir, {
+    startupTimeoutMs: 10_000,
+    closeTimeoutMs: 2_000,
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const created = await manager.create({
+    name: 'refresh_crash',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fixturePath],
+    enabled: true,
+  });
+  expect(created.status).toBe('connected');
+
+  expect(await waitUntil(() => manager.list()[0]?.status === 'error', 5_000)).toBe(true);
+  await new Promise<void>((resolveTimer) => {
+    setTimeout(resolveTimer, 100);
+  });
+  const afterCrash = manager.list()[0];
+  expect(afterCrash.lastError).toContain('UPSTREAM_REFRESH_CRASH_REASON');
+  expect(afterCrash.lastError).not.toMatch(/aborted/i);
 });
 
 test('connects a real Streamable HTTP MCP server over Host HTTP routes without leaking headers and enforces Full access', async ({
