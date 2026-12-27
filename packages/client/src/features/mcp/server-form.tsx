@@ -31,11 +31,16 @@ import { type RefObject, useId, useState } from 'react';
 
 type TransportKind = McpServerSummary['transport'];
 
+interface ArgRow {
+  id: number;
+  value: string;
+}
+
 interface KeyValueRow {
   id: number;
   key: string;
   value: string;
-  saved: boolean;
+  originalKey?: string;
 }
 
 const transportLabels: Record<TransportKind, string> = {
@@ -43,13 +48,21 @@ const transportLabels: Record<TransportKind, string> = {
   'streamable-http': 'Remote server (Streamable HTTP)',
 };
 
+function initialArgRows(args: readonly string[]): ArgRow[] {
+  return args.map((value, index) => ({ id: index + 1, value }));
+}
+
 function initialKeyValueRows(keys: readonly string[]): KeyValueRow[] {
   return keys.map((key, index) => ({
     id: index + 1,
     key,
     value: '',
-    saved: true,
+    originalKey: key,
   }));
+}
+
+function isPreservingSavedKey(row: KeyValueRow): boolean {
+  return row.originalKey !== undefined && row.key.trim() === row.originalKey;
 }
 
 function collectSecrets(kind: TransportKind, activeRows: readonly KeyValueRow[], editing: boolean) {
@@ -78,14 +91,100 @@ function collectSecrets(kind: TransportKind, activeRows: readonly KeyValueRow[],
     }
     seen.add(dedupeKey);
 
-    if (editing && row.saved && row.value === '') {
-      keepKeys.push(parsedKey.data);
+    if (editing && row.originalKey !== undefined && row.value === '') {
+      if (parsedKey.data === row.originalKey) {
+        keepKeys.push(row.originalKey);
+      } else {
+        return {
+          error:
+            kind === 'stdio'
+              ? `Enter a value for renamed environment variable ${parsedKey.data}.`
+              : `Enter a value for renamed HTTP header ${parsedKey.data}.`,
+        };
+      }
     } else {
       entries[parsedKey.data] = row.value;
     }
   }
 
   return { entries, keepKeys };
+}
+
+function ArgumentsField({
+  rows,
+  busy,
+  onAdd,
+  onUpdate,
+  onRemove,
+}: {
+  rows: readonly ArgRow[];
+  busy: boolean;
+  onAdd: () => void;
+  onUpdate: (rowId: number, value: string) => void;
+  onRemove: (rowId: number) => void;
+}) {
+  return (
+    <Field>
+      <div className="flex items-center justify-between gap-2">
+        <FieldLabel>Arguments (optional)</FieldLabel>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="touch-target"
+          disabled={busy || rows.length >= 128}
+          onClick={onAdd}
+        >
+          <Plus data-icon="inline-start" />
+          Add argument
+        </Button>
+      </div>
+      {rows.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {rows.map((row, index) => {
+            const multiline = row.value.includes('\n') || row.value.includes('\r');
+            return (
+              <div key={row.id} className="flex items-start gap-2">
+                {multiline ? (
+                  <Textarea
+                    aria-label={`Argument ${index + 1}`}
+                    value={row.value}
+                    disabled={busy}
+                    rows={2}
+                    className="min-w-0 flex-1"
+                    onChange={(event) => onUpdate(row.id, event.target.value)}
+                  />
+                ) : (
+                  <Input
+                    aria-label={`Argument ${index + 1}`}
+                    value={row.value}
+                    disabled={busy}
+                    placeholder={index === 0 ? '-y' : '@modelcontextprotocol/server-everything'}
+                    className="min-w-0 flex-1"
+                    onChange={(event) => onUpdate(row.id, event.target.value)}
+                  />
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-target shrink-0"
+                  disabled={busy}
+                  aria-label={`Remove argument ${index + 1}`}
+                  onClick={() => onRemove(row.id)}
+                >
+                  <Trash2 className="size-4" />
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <FieldDescription>
+        Passed verbatim to the command without shell splitting or trimming.
+      </FieldDescription>
+    </Field>
+  );
 }
 
 function SecretEntriesField({
@@ -123,45 +222,49 @@ function SecretEntriesField({
       </div>
       {rows.length > 0 && (
         <div className="flex flex-col gap-2">
-          {rows.map((row) => (
-            <div key={row.id} className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <Input
-                aria-label={transport === 'stdio' ? 'Variable name' : 'Header name'}
-                value={row.key}
-                disabled={busy}
-                placeholder={transport === 'stdio' ? 'GITHUB_TOKEN' : 'Authorization'}
-                className="sm:w-44 sm:shrink-0"
-                onChange={(event) => onUpdate(row.id, { key: event.target.value })}
-              />
-              <Input
-                aria-label={transport === 'stdio' ? 'Variable value' : 'Header value'}
-                type="password"
-                autoComplete="off"
-                value={row.value}
-                disabled={busy}
-                placeholder={
-                  row.saved
-                    ? 'Saved on Host — leave blank to keep'
-                    : transport === 'stdio'
-                      ? 'Value'
-                      : 'Bearer ...'
-                }
-                className="min-w-0 flex-1"
-                onChange={(event) => onUpdate(row.id, { value: event.target.value })}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="touch-target shrink-0 self-end sm:self-center"
-                disabled={busy}
-                aria-label={`Remove ${row.key || 'entry'}`}
-                onClick={() => onRemove(row.id)}
-              >
-                <Trash2 className="size-4" />
-              </Button>
-            </div>
-          ))}
+          {rows.map((row) => {
+            const preserving = isPreservingSavedKey(row);
+            const valuePlaceholder = preserving
+              ? 'Saved on Host — leave blank to keep'
+              : row.originalKey !== undefined
+                ? 'Enter a value for the renamed key'
+                : transport === 'stdio'
+                  ? 'Value'
+                  : 'Bearer ...';
+            return (
+              <div key={row.id} className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <Input
+                  aria-label={transport === 'stdio' ? 'Variable name' : 'Header name'}
+                  value={row.key}
+                  disabled={busy}
+                  placeholder={transport === 'stdio' ? 'GITHUB_TOKEN' : 'Authorization'}
+                  className="sm:w-44 sm:shrink-0"
+                  onChange={(event) => onUpdate(row.id, { key: event.target.value })}
+                />
+                <Input
+                  aria-label={transport === 'stdio' ? 'Variable value' : 'Header value'}
+                  type="password"
+                  autoComplete="off"
+                  value={row.value}
+                  disabled={busy}
+                  placeholder={valuePlaceholder}
+                  className="min-w-0 flex-1"
+                  onChange={(event) => onUpdate(row.id, { value: event.target.value })}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-target shrink-0 self-end sm:self-center"
+                  disabled={busy}
+                  aria-label={`Remove ${row.key || 'entry'}`}
+                  onClick={() => onRemove(row.id)}
+                >
+                  <Trash2 className="size-4" />
+                </Button>
+              </div>
+            );
+          })}
         </div>
       )}
       <FieldDescription>
@@ -193,8 +296,8 @@ export function McpServerForm({
   const [transport, setTransport] = useState<TransportKind>(initial?.transport ?? 'stdio');
   const [name, setName] = useState(initial?.name ?? '');
   const [command, setCommand] = useState(initial?.transport === 'stdio' ? initial.command : '');
-  const [argsText, setArgsText] = useState(
-    initial?.transport === 'stdio' ? initial.args.join('\n') : '',
+  const [argRows, setArgRows] = useState<ArgRow[]>(() =>
+    initial?.transport === 'stdio' ? initialArgRows(initial.args) : [],
   );
   const [cwd, setCwd] = useState(initial?.transport === 'stdio' ? (initial.cwd ?? '') : '');
   const [url, setUrl] = useState(initial?.transport === 'streamable-http' ? initial.url : '');
@@ -204,29 +307,45 @@ export function McpServerForm({
   const [headerRows, setHeaderRows] = useState<KeyValueRow[]>(() =>
     initial?.transport === 'streamable-http' ? initialKeyValueRows(initial.headerKeys) : [],
   );
-  const [nextRowId, setNextRowId] = useState(100);
+  const [nextRowId, setNextRowId] = useState(
+    () =>
+      Math.max(
+        initial?.transport === 'stdio' ? initial.args.length : 0,
+        initial?.transport === 'stdio' ? initial.envKeys.length : 0,
+        initial?.transport === 'streamable-http' ? initial.headerKeys.length : 0,
+      ) + 100,
+  );
   const [validationError, setValidationError] = useState('');
 
   const rows = transport === 'stdio' ? envRows : headerRows;
   const setRows = transport === 'stdio' ? setEnvRows : setHeaderRows;
 
+  function addArgRow() {
+    setArgRows((current) => [...current, { id: nextRowId, value: '' }]);
+    setNextRowId((value) => value + 1);
+  }
+
+  function updateArgRow(rowId: number, value: string) {
+    setArgRows((current) => current.map((row) => (row.id === rowId ? { ...row, value } : row)));
+    if (validationError) {
+      setValidationError('');
+    }
+  }
+
+  function removeArgRow(rowId: number) {
+    setArgRows((current) => current.filter((row) => row.id !== rowId));
+    if (validationError) {
+      setValidationError('');
+    }
+  }
+
   function addRow() {
-    setRows((current) => [...current, { id: nextRowId, key: '', value: '', saved: false }]);
+    setRows((current) => [...current, { id: nextRowId, key: '', value: '' }]);
     setNextRowId((value) => value + 1);
   }
 
   function updateRow(rowId: number, patch: Partial<Pick<KeyValueRow, 'key' | 'value'>>) {
-    setRows((current) =>
-      current.map((row) =>
-        row.id === rowId
-          ? {
-              ...row,
-              ...patch,
-              saved: patch.key !== undefined && patch.key !== row.key ? false : row.saved,
-            }
-          : row,
-      ),
-    );
+    setRows((current) => current.map((row) => (row.id === rowId ? { ...row, ...patch } : row)));
     if (validationError) {
       setValidationError('');
     }
@@ -261,10 +380,7 @@ export function McpServerForm({
         setValidationError('Enter the command to launch this MCP server.');
         return;
       }
-      const args = argsText
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
+      const args = argRows.map((row) => row.value);
       const trimmedCwd = cwd.trim();
       const base = {
         transport: 'stdio' as const,
@@ -390,19 +506,13 @@ export function McpServerForm({
               />
             </Field>
 
-            <Field>
-              <FieldLabel htmlFor={`${id}-args`}>Arguments (optional)</FieldLabel>
-              <Textarea
-                id={`${id}-args`}
-                name="args"
-                value={argsText}
-                disabled={busy}
-                rows={3}
-                placeholder={'-y\n@modelcontextprotocol/server-everything'}
-                onChange={(event) => setArgsText(event.target.value)}
-              />
-              <FieldDescription>Enter one argument per line.</FieldDescription>
-            </Field>
+            <ArgumentsField
+              rows={argRows}
+              busy={busy}
+              onAdd={addArgRow}
+              onUpdate={updateArgRow}
+              onRemove={removeArgRow}
+            />
 
             <Field>
               <FieldLabel htmlFor={`${id}-cwd`}>Working directory (optional)</FieldLabel>

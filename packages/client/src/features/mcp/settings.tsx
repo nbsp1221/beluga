@@ -60,8 +60,153 @@ function targetSummary(server: McpServerSummary) {
   return server.url;
 }
 
+function describeServerOutcome(
+  result: McpServersResponse,
+  name: string,
+  action: 'saved' | 'updated' | 'enabled' | 'reconnected',
+): string {
+  const server = result.servers.find((item) => item.name === name);
+  if (action === 'reconnected') {
+    if (server?.status === 'connected') {
+      return `Reconnected MCP server ${name}.`;
+    }
+    if (server?.status === 'error') {
+      return `Could not reconnect MCP server ${name}.`;
+    }
+    if (server?.status === 'connecting') {
+      return `Reconnecting MCP server ${name}…`;
+    }
+    return `Updated MCP server ${name}.`;
+  }
+  if (action === 'enabled') {
+    return server?.status === 'error'
+      ? `Enabled MCP server ${name}, but connection failed.`
+      : `Enabled MCP server ${name}.`;
+  }
+  if (action === 'saved') {
+    return server?.status === 'error'
+      ? `Saved MCP server ${name}, but connection failed.`
+      : `Saved MCP server ${name}.`;
+  }
+  return server?.status === 'error'
+    ? `Updated MCP server ${name}, but connection failed.`
+    : `Updated MCP server ${name}.`;
+}
+
+function McpServerRow({
+  server,
+  busy,
+  onToggle,
+  onReconnect,
+  onEdit,
+  onRemove,
+}: {
+  server: McpServerSummary;
+  busy: boolean;
+  onToggle: (checked: boolean) => void;
+  onReconnect: () => void;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const badge = statusBadge(server);
+  return (
+    <li className="min-w-0 py-3 first:pt-0 last:pb-0">
+      <div className="flex min-w-0 flex-col gap-2">
+        <Field orientation="responsive">
+          <FieldContent className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <FieldTitle className="min-w-0 break-words">{server.name}</FieldTitle>
+              <Badge variant="outline">{server.transport === 'stdio' ? 'stdio' : 'HTTP'}</Badge>
+              <Badge variant={badge.variant}>{badge.label}</Badge>
+            </div>
+
+            <FieldDescription className="break-all">
+              {targetSummary(server)}
+              {server.serverVersion ? ` · ${server.serverVersion}` : ''}
+            </FieldDescription>
+          </FieldContent>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
+            <Switch
+              checked={server.enabled}
+              disabled={busy}
+              aria-label={`${server.enabled ? 'Disable' : 'Enable'} ${server.name}`}
+              onCheckedChange={onToggle}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="touch-target"
+              disabled={busy || !server.enabled}
+              aria-label={`Reconnect ${server.name}`}
+              onClick={onReconnect}
+            >
+              <RefreshCw data-icon="inline-start" />
+              Reconnect
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="touch-target"
+              disabled={busy}
+              onClick={onEdit}
+            >
+              Edit
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="touch-target"
+              disabled={busy}
+              onClick={onRemove}
+            >
+              Remove
+            </Button>
+          </div>
+        </Field>
+
+        {server.lastError && <FieldError>{server.lastError}</FieldError>}
+
+        {server.tools.length > 0 && (
+          <Collapsible>
+            <CollapsibleTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="group -ml-2 text-muted-foreground"
+                />
+              }
+            >
+              <ChevronRight className="size-3.5 transition-transform group-data-[panel-open]:rotate-90" />
+              View tools ({server.tools.length})
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-2">
+              <ul className="flex flex-col gap-2 border-l pl-3">
+                {server.tools.map((tool) => (
+                  <li key={tool.publicName} className="min-w-0 text-xs">
+                    <div className="font-mono break-all text-foreground">{tool.publicName}</div>
+                    {tool.description && (
+                      <div className="line-clamp-2 text-muted-foreground">{tool.description}</div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export function McpSettings({ client }: { client: McpServersClient }) {
   const { servers } = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const hasConnecting = servers?.some((server) => server.status === 'connecting') ?? false;
   const [formState, setFormState] = useState<
     { mode: 'closed' } | { mode: 'add' } | { mode: 'edit'; server: McpServerSummary }
   >({ mode: 'closed' });
@@ -93,6 +238,35 @@ export function McpSettings({ client }: { client: McpServersClient }) {
     };
   }, [client]);
 
+  useEffect(() => {
+    if (!hasConnecting) {
+      return;
+    }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const schedule = () => {
+      timer = setTimeout(() => {
+        void client
+          .refresh()
+          .catch(() => {})
+          .finally(() => {
+            if (active) {
+              schedule();
+            }
+          });
+      }, 1_000);
+    };
+
+    schedule();
+    return () => {
+      active = false;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    };
+  }, [client, hasConnecting]);
+
   function closeForm() {
     restoreFocusRef.current = true;
     setFormState({ mode: 'closed' });
@@ -100,15 +274,15 @@ export function McpSettings({ client }: { client: McpServersClient }) {
 
   async function apply(
     change: () => Promise<McpServersResponse>,
-    success: string,
+    describeSuccess: (result: McpServersResponse) => string,
     onSuccess?: () => void,
   ) {
     setBusy(true);
     setError('');
     setStatus('');
     try {
-      await change();
-      setStatus(success);
+      const result = await change();
+      setStatus(describeSuccess(result));
       onSuccess?.();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not update MCP servers.');
@@ -118,11 +292,19 @@ export function McpSettings({ client }: { client: McpServersClient }) {
   }
 
   async function handleCreate(input: McpServerCreateInput) {
-    await apply(() => client.createServer(input), `Saved MCP server ${input.name}.`, closeForm);
+    await apply(
+      () => client.createServer(input),
+      (result) => describeServerOutcome(result, input.name, 'saved'),
+      closeForm,
+    );
   }
 
   async function handleUpdate(name: string, input: McpServerUpdateInput) {
-    await apply(() => client.updateServer(name, input), `Updated MCP server ${name}.`, closeForm);
+    await apply(
+      () => client.updateServer(name, input),
+      (result) => describeServerOutcome(result, name, 'updated'),
+      closeForm,
+    );
   }
 
   return (
@@ -140,128 +322,38 @@ export function McpSettings({ client }: { client: McpServersClient }) {
             </FieldDescription>
           ) : (
             <ul className="flex min-w-0 flex-col divide-y">
-              {servers.map((server) => {
-                const badge = statusBadge(server);
-                return (
-                  <li key={server.name} className="min-w-0 py-3 first:pt-0 last:pb-0">
-                    <div className="flex min-w-0 flex-col gap-2">
-                      <Field orientation="responsive">
-                        <FieldContent className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <FieldTitle className="min-w-0 break-words">{server.name}</FieldTitle>
-                            <Badge variant="outline">
-                              {server.transport === 'stdio' ? 'stdio' : 'HTTP'}
-                            </Badge>
-                            <Badge variant={badge.variant}>{badge.label}</Badge>
-                          </div>
-
-                          <FieldDescription className="break-all">
-                            {targetSummary(server)}
-                            {server.serverVersion ? ` · ${server.serverVersion}` : ''}
-                          </FieldDescription>
-                        </FieldContent>
-
-                        <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
-                          <Switch
-                            checked={server.enabled}
-                            disabled={busy}
-                            aria-label={`${server.enabled ? 'Disable' : 'Enable'} ${server.name}`}
-                            onCheckedChange={(checked) => {
-                              void apply(
-                                () => client.toggleServer(server.name, checked),
-                                checked
-                                  ? `Enabled MCP server ${server.name}.`
-                                  : `Disabled MCP server ${server.name}.`,
-                              );
-                            }}
-                          />
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="touch-target"
-                            disabled={busy || !server.enabled}
-                            aria-label={`Reconnect ${server.name}`}
-                            onClick={() => {
-                              void apply(
-                                () => client.reconnectServer(server.name),
-                                `Reconnected MCP server ${server.name}.`,
-                              );
-                            }}
-                          >
-                            <RefreshCw data-icon="inline-start" />
-                            Reconnect
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="touch-target"
-                            disabled={busy}
-                            onClick={() => {
-                              setError('');
-                              setStatus('');
-                              setFormState({ mode: 'edit', server });
-                            }}
-                          >
-                            Edit
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="touch-target"
-                            disabled={busy}
-                            onClick={() => {
-                              setError('');
-                              setStatus('');
-                              setRemoving(server);
-                            }}
-                          >
-                            Remove
-                          </Button>
-                        </div>
-                      </Field>
-
-                      {server.lastError && <FieldError>{server.lastError}</FieldError>}
-
-                      {server.tools.length > 0 && (
-                        <Collapsible>
-                          <CollapsibleTrigger
-                            render={
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="xs"
-                                className="group -ml-2 text-muted-foreground"
-                              />
-                            }
-                          >
-                            <ChevronRight className="size-3.5 transition-transform group-data-[panel-open]:rotate-90" />
-                            View tools ({server.tools.length})
-                          </CollapsibleTrigger>
-                          <CollapsibleContent className="pt-2">
-                            <ul className="flex flex-col gap-2 border-l pl-3">
-                              {server.tools.map((tool) => (
-                                <li key={tool.publicName} className="min-w-0 text-xs">
-                                  <div className="font-mono break-all text-foreground">
-                                    {tool.publicName}
-                                  </div>
-                                  {tool.description && (
-                                    <div className="line-clamp-2 text-muted-foreground">
-                                      {tool.description}
-                                    </div>
-                                  )}
-                                </li>
-                              ))}
-                            </ul>
-                          </CollapsibleContent>
-                        </Collapsible>
-                      )}
-                    </div>
-                  </li>
-                );
-              })}
+              {servers.map((server) => (
+                <McpServerRow
+                  key={server.name}
+                  server={server}
+                  busy={busy}
+                  onToggle={(checked) => {
+                    void apply(
+                      () => client.toggleServer(server.name, checked),
+                      (result) =>
+                        checked
+                          ? describeServerOutcome(result, server.name, 'enabled')
+                          : `Disabled MCP server ${server.name}.`,
+                    );
+                  }}
+                  onReconnect={() => {
+                    void apply(
+                      () => client.reconnectServer(server.name),
+                      (result) => describeServerOutcome(result, server.name, 'reconnected'),
+                    );
+                  }}
+                  onEdit={() => {
+                    setError('');
+                    setStatus('');
+                    setFormState({ mode: 'edit', server });
+                  }}
+                  onRemove={() => {
+                    setError('');
+                    setStatus('');
+                    setRemoving(server);
+                  }}
+                />
+              ))}
             </ul>
           )}
 
@@ -341,7 +433,7 @@ export function McpSettings({ client }: { client: McpServersClient }) {
                   const target = removing;
                   void apply(
                     () => client.deleteServer(target.name),
-                    `Removed MCP server ${target.name}.`,
+                    () => `Removed MCP server ${target.name}.`,
                     () => {
                       setRemoving(null);
                       if (formState.mode === 'edit' && formState.server.name === target.name) {
