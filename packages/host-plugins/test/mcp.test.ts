@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -7,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buffer } from 'node:stream/consumers';
+import { promisify } from 'node:util';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import {
   MCP_SERVERS_PATH,
@@ -35,6 +37,9 @@ const mcpServerStdioModulePath = resolve(
   '../node_modules/@modelcontextprotocol/server/dist/stdio.mjs',
 );
 const zodModulePath = resolve(import.meta.dirname, '../node_modules/zod/index.js');
+
+const execFileAsync = promisify(execFile);
+const mcpManagerSrcModulePath = resolve(import.meta.dirname, '../src/mcp/manager.ts');
 
 function stdioFixtureSource(pidFile: string, tag = 'v1') {
   return `
@@ -536,6 +541,62 @@ process.exit(1);
   expect(summary.lastError).not.toContain(shortSecret);
   expect(summary.lastError).not.toContain(longSecret);
   expect(summary.lastError).not.toContain(longSecret.slice(-16));
+
+  // Verify the Host process stderr itself does not receive child stderr secrets either.
+  const hostProbePath = join(dataDir, 'host-stderr-probe.mjs');
+  const probeDataDir = join(dataDir, 'probe-host');
+  await writeFile(
+    hostProbePath,
+    `
+import { existsSync, mkdirSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL?.endsWith('.ts')) {
+      const candidate = new URL(specifier.slice(0, -3) + '.ts', context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) {
+        return { url: candidate.href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { createMcpManager } = await import(pathToFileURL(${JSON.stringify(mcpManagerSrcModulePath)}).href);
+mkdirSync(${JSON.stringify(probeDataDir)}, { recursive: true });
+const mgr = createMcpManager(join(${JSON.stringify(probeDataDir)}, 'catalog.sqlite'), ${JSON.stringify(probeDataDir)}, {
+  startupTimeoutMs: 5_000,
+  closeTimeoutMs: 2_000,
+});
+try {
+  const result = await mgr.create({
+    name: 'leaky_probe',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [${JSON.stringify(failingFixture)}],
+    env: {
+      SHORT_KEY: ${JSON.stringify(shortSecret)},
+      LONG_KEY: ${JSON.stringify(longSecret)},
+    },
+    enabled: true,
+  });
+  process.stdout.write(JSON.stringify(result));
+} finally {
+  await mgr.close();
+}
+`,
+    'utf8',
+  );
+  const { stdout: probeStdout, stderr: probeStderr } = await execFileAsync(process.execPath, [
+    hostProbePath,
+  ]);
+  expect(probeStderr).not.toContain(shortSecret);
+  expect(probeStderr).not.toContain(longSecret);
+  expect(probeStdout).not.toContain(shortSecret);
+  expect(probeStdout).not.toContain(longSecret);
 });
 
 test('serializes tools/list_changed refreshes so slower older inventories cannot overwrite newer ones', async ({

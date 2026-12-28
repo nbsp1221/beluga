@@ -378,6 +378,7 @@ function createServerTransport(
       args: config.args,
       env: scrubbedStdioEnv(secrets),
       ...(config.cwd ? { cwd: config.cwd } : {}),
+      stderr: 'ignore',
     });
   }
   return new StreamableHTTPClientTransport(new URL(config.url), {
