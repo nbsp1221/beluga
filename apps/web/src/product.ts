@@ -19,16 +19,21 @@ export async function createProduct(
     return createClientProduct({ connected, data: demoData, plugins: options.plugins });
   }
 
-  const [{ createConnectedPlugins }, { modelProvidersClient }, { agentPresetsClient }] =
-    await Promise.all([
-      import('@workspace/client/bootstrap/connected'),
-      import('@workspace/client/model-providers'),
-      import('@workspace/client/agent-presets'),
-    ]);
+  const [
+    { createConnectedPlugins },
+    { modelProvidersClient },
+    { mcpClient },
+    { agentPresetsClient },
+  ] = await Promise.all([
+    import('@workspace/client/bootstrap/connected'),
+    import('@workspace/client/model-providers'),
+    import('@workspace/client/mcp'),
+    import('@workspace/client/agent-presets'),
+  ]);
 
   return createClientProduct({
     connected,
     data: createConnectedPlugins(options),
-    plugins: [...(options.plugins ?? []), modelProvidersClient, agentPresetsClient],
+    plugins: [...(options.plugins ?? []), modelProvidersClient, mcpClient, agentPresetsClient],
   });
 }

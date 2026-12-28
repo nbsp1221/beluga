@@ -91,6 +91,18 @@
       "types": "./dist/model-providers/host.d.ts",
       "default": "./dist/model-providers/host.js"
     },
+    "./mcp/contract": {
+      "types": "./dist/mcp/contract.d.ts",
+      "default": "./dist/mcp/contract.js"
+    },
+    "./mcp/host": {
+      "types": "./dist/mcp/host.d.ts",
+      "default": "./dist/mcp/host.js"
+    },
+    "./mcp/capability": {
+      "types": "./dist/mcp/capability.d.ts",
+      "default": "./dist/mcp/capability.js"
+    },
     "./agent-presets/host": {
       "types": "./dist/agent-presets/host.d.ts",
       "default": "./dist/agent-presets/host.js"
@@ -119,6 +131,7 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@flue/runtime": "2.3.1",
+    "@modelcontextprotocol/client": "2.6.0",
     "@workspace/protocol": "workspace:*",
     "@workspace/runtime": "workspace:*",
     "defuddle": "0.19.13",
@@ -137,6 +150,7 @@
   },
   "devDependencies": {
     "@flue/sdk": "2.3.1",
+    "@modelcontextprotocol/server": "2.6.0",
     "@types/node": "catalog:",
     "@workspace/tooling-config": "workspace:*",
     "@workspace/typescript-config": "workspace:*",

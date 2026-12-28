@@ -10,6 +10,7 @@
     "file.write",
     "shell.exec",
     "web.search",
-    "web.fetch"
+    "web.fetch",
+    "mcp.tools"
   ]
 }

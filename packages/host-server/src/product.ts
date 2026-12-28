@@ -13,6 +13,8 @@ import { agentSkillsCapability } from '@workspace/host-plugins/agent-skills/host
 import { connectionHost } from '@workspace/host-plugins/connection/host';
 import { createHarnessHost } from '@workspace/host-plugins/harness/host';
 import { authenticatedHttpHost, httpHost } from '@workspace/host-plugins/http/host';
+import { mcpToolsCapability } from '@workspace/host-plugins/mcp/capability';
+import { createMcpHost } from '@workspace/host-plugins/mcp/host';
 import { createModelProvidersHost } from '@workspace/host-plugins/model-providers/host';
 import { createTrajectoryHost } from '@workspace/host-plugins/trajectory/host';
 import { createWebHost } from '@workspace/host-plugins/web/host';
@@ -29,6 +31,7 @@ const toolCapabilities = [
   shellExecCapability,
   webSearchCapability,
   webFetchCapability,
+  mcpToolsCapability,
 ];
 
 export interface HostHarnessOptions {
@@ -60,6 +63,10 @@ export function hostPlugins(options: HostOptions): Plugin[] {
       workspaceFileAccessPolicy,
       createTrajectoryHost(`${options.harness.databasePath}.trajectory`),
       createModelProvidersHost(options.harness.openProviders),
+      createMcpHost(
+        workspaceCatalogPath(options.harness.databasePath),
+        options.harness.instructionsDirectory,
+      ),
       createWebHost(),
       createExaWebSearchHost(),
       createHttpWebFetchHost(),
