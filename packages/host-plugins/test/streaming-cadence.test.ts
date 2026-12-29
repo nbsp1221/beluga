@@ -86,7 +86,7 @@ function createStreamingProvider(tokenCount: number, intervalMs: number): Provid
   };
 }
 
-test('flushes streamed text deltas smoothly (~50ms cadence) and enables SQLite WAL synchronous=NORMAL', async ({
+test('flushes streamed text deltas smoothly (~50ms cadence) while preserving SQLite WAL synchronous=FULL', async ({
   onTestFinished,
 }) => {
   const dir = await mkdtemp(join(tmpdir(), 'beluga-stream-cadence-'));

@@ -312,9 +312,6 @@ export function openModelProviders(databasePath: string, dataDir: string): OpenM
         setCodexConnected(connected) {
           insert.run(codexId, JSON.stringify(connected));
           codexEnabled = connected;
-          if (!connected) {
-            cleanupSessionResources();
-          }
         },
         async disconnect(id) {
           const connection = connections.get(id);

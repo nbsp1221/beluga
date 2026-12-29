@@ -3564,3 +3564,208 @@ test('coalesces batched SSE message deltas into one animation frame and cancels 
   expect(cancelledFrames.length).toBeGreaterThanOrEqual(2);
   expect(publishCount).toBe(4);
 });
+
+test('commits submission lifecycle transitions synchronously so double-Esc never sees a stale activeSubmissionId', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let sseController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let nextFrameId = 1;
+  const scheduledFrames = new Map<number, FrameRequestCallback>();
+
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost' },
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      const id = nextFrameId;
+      nextFrameId += 1;
+      scheduledFrames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => {
+      scheduledFrames.delete(id);
+    },
+  });
+  vi.stubGlobal('document', {
+    visibilityState: 'visible',
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const sseStream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      sseController = streamController;
+    },
+  });
+
+  const fetchHost = vi.fn<typeof fetch>((input) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (url.searchParams.get('view') === 'history') {
+      return Promise.resolve(
+        Response.json({
+          conversationId: 'conv-transition-1',
+          incarnation: 'inc-1',
+          offset: '0_0',
+          messages: [
+            {
+              id: 'user-1',
+              role: 'user',
+              purpose: 'user',
+              display: 'visible',
+              submissionId: 'sub-1',
+              timestamp: '2026-12-28T00:00:00.000Z',
+              parts: [{ type: 'text', text: 'First' }],
+            },
+          ],
+          settlements: [],
+        }),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return Promise.resolve(
+        new Response(sseStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  const request: HostRequest = () => Promise.resolve({});
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [
+      {
+        id: 'conv-transition-1',
+        title: 'Transition test',
+        workspaceId: 'workspace',
+        agentPresetId: 'preset',
+        agentPresetName: 'Standard',
+        agentPresetVersion: 1,
+        agentPresetCapabilities: [],
+        runSettings: { model: 'provider/model', effort: 'default' },
+        accessMode: 'read-only',
+      },
+    ],
+    workspaces: createConnectedWorkspaces(request, [
+      { id: 'workspace', name: 'Workspace', path: '/workspace' },
+    ]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [
+        {
+          id: 'preset',
+          name: 'Standard',
+          description: '',
+          instructions: 'Help.',
+          capabilities: [],
+          version: 1,
+        },
+      ],
+      capabilities: [],
+      defaultPresetId: 'preset',
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: [] }],
+      defaultModel: 'provider/model',
+    }),
+  });
+
+  const stopObserving = client.observeSession?.('conv-transition-1');
+  expect(stopObserving).toBeDefined();
+
+  // Initial hydration commits sub-1 synchronously.
+  const findSession = () =>
+    client.getSnapshot().sessions.find(({ id }) => id === 'conv-transition-1');
+
+  await vi.waitFor(() => {
+    expect(findSession()?.activeSubmissionId).toBe('sub-1');
+  });
+
+  // Same-submission delta defers to rAF as expected.
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'message-started',
+          conversationId: 'conv-transition-1',
+          messageId: 'asst-1',
+          submissionId: 'sub-1',
+          position: { batch: 1, index: 0 },
+        },
+        {
+          type: 'message-delta',
+          conversationId: 'conv-transition-1',
+          messageId: 'asst-1',
+          kind: 'text',
+          delta: 'working',
+          position: { batch: 1, index: 1 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '1_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => expect(scheduledFrames.size).toBe(1));
+
+  // Before that rAF fires, sub-1 settles and sub-2 starts -> must flush synchronously and cancel rAF.
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'submission-settled',
+          conversationId: 'conv-transition-1',
+          submissionId: 'sub-1',
+          outcome: 'completed',
+          position: { batch: 2, index: 0 },
+        },
+        {
+          type: 'message-appended',
+          conversationId: 'conv-transition-1',
+          message: {
+            id: 'user-2',
+            role: 'user',
+            purpose: 'user',
+            display: 'visible',
+            submissionId: 'sub-2',
+            timestamp: '2026-12-28T00:00:01.000Z',
+            parts: [{ type: 'text', text: 'Second' }],
+          },
+          position: { batch: 2, index: 1 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '2_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => {
+    const session = findSession();
+    expect(session?.activeSubmissionId).toBe('sub-2');
+    expect(session?.completedSubmissionId).toBe('sub-1');
+  });
+  expect(scheduledFrames.size).toBe(0);
+
+  // Settling sub-2 back to idle also commits synchronously without waiting for rAF.
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'submission-settled',
+          conversationId: 'conv-transition-1',
+          submissionId: 'sub-2',
+          outcome: 'completed',
+          position: { batch: 3, index: 0 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '3_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => {
+    const session = findSession();
+    expect(session?.activeSubmissionId).toBeUndefined();
+    expect(session?.completedSubmissionId).toBe('sub-2');
+  });
+  expect(scheduledFrames.size).toBe(0);
+
+  stopObserving?.();
+});

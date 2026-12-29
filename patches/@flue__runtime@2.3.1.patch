@@ -973,22 +973,10 @@ index f5471630cc0517063daa21b9172421ac6e47f2d8..d7400102940ad1e71bceeb1e9a0973f5
    stop(): Promise<void>;
    [Symbol.asyncDispose](): Promise<void>;
 diff --git a/dist/node/index.mjs b/dist/node/index.mjs
-index 86411efa826b75584bbd640070d63662e0db7714..e37dc78d4698a5d166ef118d337e4595232dc86d 100644
+index 86411efa826b75584bbd640070d63662e0db7714..78161a2460c693a23d46514b06b34866a908d4b7 100644
 --- a/dist/node/index.mjs
 +++ b/dist/node/index.mjs
-@@ -65,7 +65,10 @@ function createNodeTransactionSync(db) {
- function openDatabase(path) {
- 	if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
- 	const db = new DatabaseSync(path);
--	if (path !== ":memory:") db.exec("PRAGMA journal_mode=WAL");
-+	if (path !== ":memory:") {
-+		db.exec("PRAGMA journal_mode=WAL");
-+		db.exec("PRAGMA synchronous=NORMAL");
-+	}
- 	return {
- 		db,
- 		sql: createNodeSqlStorage(db),
-@@ -412,6 +415,9 @@ async function start(options) {
+@@ -412,6 +412,9 @@ async function start(options) {
  		throw error;
  	}
  	return {

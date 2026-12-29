@@ -449,6 +449,8 @@ function observeConnectedSession({
   setActive(current);
   let disposed = false;
   let lastCommittedConversation: ReturnType<typeof observation.getSnapshot>['conversation'];
+  let lastCommittedActiveId: string | undefined;
+  let lastCommittedSettlementCount = 0;
   let pendingFrame: number | undefined;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -473,6 +475,8 @@ function observeConnectedSession({
     }
     lastCommittedConversation = history;
     const submissionId = activeSubmissionId(history);
+    lastCommittedActiveId = submissionId;
+    lastCommittedSettlementCount = history.settlements.length;
     const completedSubmissionId = history.settlements.findLast(
       ({ outcome }) => outcome === 'completed',
     )?.submissionId;
@@ -519,7 +523,11 @@ function observeConnectedSession({
     if (disposed || !conversation || conversation === lastCommittedConversation) {
       return;
     }
-    if (!lastCommittedConversation) {
+    if (
+      !lastCommittedConversation ||
+      activeSubmissionId(conversation) !== lastCommittedActiveId ||
+      conversation.settlements.length !== lastCommittedSettlementCount
+    ) {
       cancelScheduled();
       commit();
       return;
