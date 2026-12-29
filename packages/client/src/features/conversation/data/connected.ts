@@ -447,12 +447,36 @@ function observeConnectedSession({
   });
   const current = { id, refresh: () => observation.refresh() };
   setActive(current);
-  const unsubscribe = observation.subscribe(() => {
-    const { conversation: history } = observation.getSnapshot();
-    if (!history) {
+  let disposed = false;
+  let lastCommittedConversation: ReturnType<typeof observation.getSnapshot>['conversation'];
+  let lastCommittedActiveId: string | undefined;
+  let lastCommittedSettlementCount = 0;
+  let pendingFrame: number | undefined;
+  let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelScheduled = () => {
+    if (pendingFrame !== undefined) {
+      window.cancelAnimationFrame(pendingFrame);
+      pendingFrame = undefined;
+    }
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      pendingTimer = undefined;
+    }
+  };
+
+  const commit = () => {
+    if (disposed) {
       return;
     }
+    const { conversation: history } = observation.getSnapshot();
+    if (!history || history === lastCommittedConversation) {
+      return;
+    }
+    lastCommittedConversation = history;
     const submissionId = activeSubmissionId(history);
+    lastCommittedActiveId = submissionId;
+    lastCommittedSettlementCount = history.settlements.length;
     const completedSubmissionId = history.settlements.findLast(
       ({ outcome }) => outcome === 'completed',
     )?.submissionId;
@@ -480,9 +504,60 @@ function observeConnectedSession({
         queuedMessages: remainingQueued?.length ? remainingQueued : undefined,
       };
     });
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden' && pendingFrame !== undefined) {
+      window.cancelAnimationFrame(pendingFrame);
+      pendingFrame = undefined;
+      commit();
+    }
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  const unsubscribe = observation.subscribe(() => {
+    const { conversation } = observation.getSnapshot();
+    if (disposed || !conversation || conversation === lastCommittedConversation) {
+      return;
+    }
+    if (
+      !lastCommittedConversation ||
+      activeSubmissionId(conversation) !== lastCommittedActiveId ||
+      conversation.settlements.length !== lastCommittedSettlementCount
+    ) {
+      cancelScheduled();
+      commit();
+      return;
+    }
+    if (pendingFrame !== undefined || pendingTimer !== undefined) {
+      return;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function' &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
+      pendingFrame = window.requestAnimationFrame(() => {
+        pendingFrame = undefined;
+        commit();
+      });
+    } else {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = undefined;
+        commit();
+      }, 0);
+    }
   });
 
   return () => {
+    disposed = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    cancelScheduled();
     unsubscribe();
     observation.close();
     clearActive(current);

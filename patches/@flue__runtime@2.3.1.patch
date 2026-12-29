@@ -617,7 +617,7 @@ index b08e1b3379a7b6429ae9f46e41c6a658ef7776bd..10802b1670aeb1988d83505ddc46d007
 -export { clampLimit as A, renderAgentFunctionWithStructure as C, SUBMISSION_HARNESS_NAME as D, skillCatalogEntries as E, prepareSubmissionAttachments as F, sameSubmissionChunks as I, DURABILITY_DEFAULT_MAX_ATTEMPTS as L, parseAcceptedAt as M, hydratePersistedSubmissionAttachments as N, SUBMISSION_SESSION_NAME as O, matchesPersistedSubmissionAttachments as P, DURABILITY_DEFAULT_TIMEOUT_MS as R, assertRenderStructureInvariance as S, discoverSessionContext as T, submissionSyntheticRequest as _, admitInstanceContact as a, createPublicSession as b, createDispatchAgentSubmissionInput as c, isInstanceContactRejection as d, materializeSubmissionAttachments as f, settleUnclaimableSubmission as g, serializeSubmissionError as h, ensureSqlConversationStreamTables as i, isSubmissionPayload as j, admitSubmissionWithBackend as k, ensureInstanceIdentity as l, reconcileInterruptedSubmission as m, SqliteConversationStreamStore as n, adoptKeyedSubmissionReplay as o, processSubmission as p, StreamListenerRegistry as r, createDirectAgentSubmissionInput as s, InMemoryConversationStreamStore as t, finalizePendingSettlement as u, unreadySubmissionDeadline as v, EMPTY_HARNESS_TOOL_LINEAGE as w, digestInstructions as x, Session as y, LEASE_DURATION_MS as z };
 +export { clampLimit as A, compactAgentInstanceSession, renderAgentFunctionWithStructure as C, SUBMISSION_HARNESS_NAME as D, skillCatalogEntries as E, prepareSubmissionAttachments as F, sameSubmissionChunks as I, DURABILITY_DEFAULT_MAX_ATTEMPTS as L, parseAcceptedAt as M, hydratePersistedSubmissionAttachments as N, SUBMISSION_SESSION_NAME as O, matchesPersistedSubmissionAttachments as P, DURABILITY_DEFAULT_TIMEOUT_MS as R, assertRenderStructureInvariance as S, discoverSessionContext as T, submissionSyntheticRequest as _, admitInstanceContact as a, createPublicSession as b, createDispatchAgentSubmissionInput as c, isInstanceContactRejection as d, materializeSubmissionAttachments as f, settleUnclaimableSubmission as g, serializeSubmissionError as h, ensureSqlConversationStreamTables as i, isSubmissionPayload as j, admitSubmissionWithBackend as k, ensureInstanceIdentity as l, reconcileInterruptedSubmission as m, SqliteConversationStreamStore as n, adoptKeyedSubmissionReplay as o, processSubmission as p, StreamListenerRegistry as r, createDirectAgentSubmissionInput as s, InMemoryConversationStreamStore as t, finalizePendingSettlement as u, unreadySubmissionDeadline as v, EMPTY_HARNESS_TOOL_LINEAGE as w, digestInstructions as x, Session as y, LEASE_DURATION_MS as z };
 diff --git a/dist/dispatch-DTmMreLV.mjs b/dist/dispatch-DTmMreLV.mjs
-index 4af08391f41d94893ede44aede6614283528b44a..5144795fd9c21b5bd2e640358a58a63dd4048fda 100644
+index 4af08391f41d94893ede44aede6614283528b44a..54b6b7696b35ac4cd0c511b963d38257a10ab4b7 100644
 --- a/dist/dispatch-DTmMreLV.mjs
 +++ b/dist/dispatch-DTmMreLV.mjs
 @@ -354,9 +354,10 @@ function isPlainObject(value) {
@@ -869,7 +869,25 @@ index 4af08391f41d94893ede44aede6614283528b44a..5144795fd9c21b5bd2e640358a58a63d
  		addCallUsage(historyResult.usage);
  		summary = historyResult.text;
  	}
-@@ -4243,4 +4312,4 @@ function validateDispatchRequest(request, agent) {
+@@ -3704,9 +3773,14 @@ function sseResponse(store, path, offset, checkpoint, signal, windowReset) {
+ 					if (!read.upToDate) continue;
+ 					if (pending) continue;
+ 					await new Promise((resolve) => {
+-						wake = resolve;
+-						setTimeout(resolve, LONG_POLL_TIMEOUT_MS);
+-						if (pending || !active) resolve();
++						let timer;
++						const finish = () => {
++							clearTimeout(timer);
++							resolve();
++						};
++						wake = finish;
++						timer = setTimeout(finish, LONG_POLL_TIMEOUT_MS);
++						if (pending || !active) finish();
+ 					});
+ 					wake = void 0;
+ 				}
+@@ -4243,4 +4317,4 @@ function validateDispatchRequest(request, agent) {
  	return parseDeliveredMessage(request.message);
  }
  //#endregion
@@ -955,7 +973,7 @@ index f5471630cc0517063daa21b9172421ac6e47f2d8..d7400102940ad1e71bceeb1e9a0973f5
    stop(): Promise<void>;
    [Symbol.asyncDispose](): Promise<void>;
 diff --git a/dist/node/index.mjs b/dist/node/index.mjs
-index 86411efa826b75584bbd640070d63662e0db7714..fccfd60c24b788a91ebf59750755aa1dcb97fa90 100644
+index 86411efa826b75584bbd640070d63662e0db7714..78161a2460c693a23d46514b06b34866a908d4b7 100644
 --- a/dist/node/index.mjs
 +++ b/dist/node/index.mjs
 @@ -412,6 +412,9 @@ async function start(options) {
@@ -968,6 +986,19 @@ index 86411efa826b75584bbd640070d63662e0db7714..fccfd60c24b788a91ebf59750755aa1d
  		stop: () => assembled.close(),
  		[Symbol.asyncDispose]: () => assembled.close()
  	};
+diff --git a/dist/sql-agent-execution-store-BBdk-Dcf.mjs b/dist/sql-agent-execution-store-BBdk-Dcf.mjs
+index 436f51d16181d10adc3a6d07088237258d67ee3c..bfa40ac7d94d5d895ed9370c21cafc65337531ef 100644
+--- a/dist/sql-agent-execution-store-BBdk-Dcf.mjs
++++ b/dist/sql-agent-execution-store-BBdk-Dcf.mjs
+@@ -9,7 +9,7 @@ import { r as migrateFlueSqlSchema } from "./format-version-CbfgskCy.mjs";
+ * (deltas reach observers sooner, in smaller batches) at the cost of more
+ * durable writes; higher = fewer writes but burstier streaming.
+ */
+-const CANONICAL_FLUSH_DELAY_MS = 1e3;
++const CANONICAL_FLUSH_DELAY_MS = 50;
+ var ConversationRecordWriter = class ConversationRecordWriter {
+ 	store;
+ 	path;
 diff --git a/dist/types-BBdvLv_l.d.mts b/dist/types-BBdvLv_l.d.mts
 index 4fbd0a4f2dd28452b0d1bf8d8d4160b86cf3ecfb..4fea4bddfabeca5a072731824e7a82cb4d8cc519 100644
 --- a/dist/types-BBdvLv_l.d.mts

@@ -13,6 +13,7 @@ import {
 } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
+import { cleanupSessionResources } from '@earendil-works/pi-ai/session-resources';
 import { type OpenModelProviders, ProviderConnectionError } from './contract.js';
 
 const codexId = 'openai-codex';
@@ -26,8 +27,6 @@ function codexProvider(connected: () => boolean) {
 
   return {
     ...provider,
-    streamSimple: (...[model, context, options]: Parameters<typeof provider.streamSimple>) =>
-      provider.streamSimple(model, context, { ...options, transport: 'sse' }),
     auth: {
       apiKey: {
         name: 'Codex access token',
@@ -333,6 +332,7 @@ export function openModelProviders(databasePath: string, dataDir: string): OpenM
         close() {
           codexEnabled = false;
           connections.clear();
+          cleanupSessionResources();
           db.close();
         },
       };
