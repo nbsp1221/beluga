@@ -3318,3 +3318,249 @@ test('prevents stale 409 conflict cleanup from releasing a newer retry lock duri
   expect(postMessages).toBe(0);
   controller.abort();
 });
+
+test('coalesces batched SSE message deltas into one animation frame and cancels pending frame on unmount', async ({
+  onTestFinished,
+}) => {
+  const controller = new AbortController();
+  let nextFrameId = 1;
+  const scheduledFrames = new Map<number, FrameRequestCallback>();
+  const cancelledFrames: number[] = [];
+  const visibilityListeners = new Set<() => void>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost' },
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      scheduledFrames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => {
+      cancelledFrames.push(id);
+      scheduledFrames.delete(id);
+    },
+  });
+  vi.stubGlobal('document', {
+    get visibilityState() {
+      return visibilityState;
+    },
+    addEventListener: (event: string, listener: () => void) => {
+      if (event === 'visibilitychange') {
+        visibilityListeners.add(listener);
+      }
+    },
+    removeEventListener: (event: string, listener: () => void) => {
+      if (event === 'visibilitychange') {
+        visibilityListeners.delete(listener);
+      }
+    },
+  });
+
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+
+  const encoder = new TextEncoder();
+  let sseController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const sseStream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      sseController = streamController;
+    },
+  });
+
+  const request: HostRequest = () => Promise.resolve(undefined);
+
+  const fetchHost: typeof fetch = (input) => {
+    const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
+    if (url.searchParams.get('view') === 'history') {
+      return Promise.resolve(
+        Response.json({
+          conversationId: 'conv-stream-1',
+          incarnation: 'inc-1',
+          offset: '0_0',
+          messages: [
+            {
+              id: 'user-1',
+              role: 'user',
+              purpose: 'user',
+              display: 'visible',
+              submissionId: 'sub-1',
+              timestamp: '2026-12-28T00:00:00.000Z',
+              parts: [{ type: 'text', text: 'Hello' }],
+            },
+          ],
+          settlements: [],
+        }),
+      );
+    }
+    if (url.searchParams.get('view') === 'updates') {
+      return Promise.resolve(
+        new Response(sseStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+
+  const session: SessionSummary = {
+    id: 'conv-stream-1',
+    workspaceId: 'ws-1',
+    title: 'Stream test',
+    agentPresetId: 'standard',
+    agentPresetName: 'Standard',
+    agentPresetVersion: 1,
+    agentPresetCapabilities: ['file.read'],
+    runSettings: { model: 'provider/m', effort: 'default' },
+    accessMode: 'read-only',
+  };
+
+  const client = createConnectedConversation({
+    signal: controller.signal,
+    request,
+    fetchHost,
+    sessions: [session],
+    workspaces: createConnectedWorkspaces(request, [{ id: 'ws-1', name: 'Repo', path: '/repo' }]),
+    agentPresets: createConnectedAgentPresets(request, {
+      presets: [],
+      capabilities: [],
+      defaultPresetId: null,
+    }),
+    modelProviders: createConnectedModelProviders(request, {
+      models: [{ id: 'provider/m', name: 'Model', efforts: [], providerName: 'Provider' }],
+      defaultModel: 'provider/m',
+    }),
+  });
+
+  let publishCount = 0;
+  const unsubStore = client.subscribe(() => {
+    publishCount += 1;
+  });
+  onTestFinished(unsubStore);
+
+  const stopObserving = client.observeSession?.('conv-stream-1');
+  expect(stopObserving).toBeDefined();
+
+  // Initial history snapshot commits immediately without waiting for rAF.
+  await vi.waitFor(() => expect(publishCount).toBe(1));
+  expect(scheduledFrames.size).toBe(0);
+
+  // Push one SSE data batch containing message-started + 30 message-delta chunks.
+  const batch1 = [
+    {
+      type: 'message-started',
+      conversationId: 'conv-stream-1',
+      messageId: 'asst-1',
+      submissionId: 'sub-1',
+      position: { batch: 1, index: 0 },
+    },
+    ...Array.from({ length: 30 }, (_, index) => ({
+      type: 'message-delta',
+      conversationId: 'conv-stream-1',
+      messageId: 'asst-1',
+      kind: 'text',
+      delta: `w${index} `,
+      position: { batch: 1, index: index + 1 },
+    })),
+  ];
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify(batch1)}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '1_0', upToDate: true })}\n\n`,
+    ),
+  );
+
+  // All 31 chunks collapse into a single pending rAF callback.
+  await vi.waitFor(() => expect(scheduledFrames.size).toBe(1));
+  // Drain microtasks so all 31 chunks from batch1 finish reducing into streamState.
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 10);
+  });
+  expect(publishCount).toBe(1);
+
+  // Fire the single animation frame -> exactly 1 store publish with all 30 deltas concatenated.
+  const [[frameId, frameCallback]] = [...scheduledFrames.entries()];
+  scheduledFrames.delete(frameId);
+  frameCallback(16);
+
+  expect(publishCount).toBe(2);
+  const afterBatch1 = client.getSnapshot().sessions.find(({ id }) => id === 'conv-stream-1');
+  const assistant1 = afterBatch1?.messages.find((message) => message.role === 'assistant');
+  expect(assistant1?.role === 'assistant' ? assistant1.parts[0] : undefined).toMatchObject({
+    type: 'text',
+    text: Array.from({ length: 30 }, (_, index) => `w${index} `).join(''),
+  });
+
+  // Switching tab to hidden while an rAF is pending flushes immediately instead of stalling.
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'message-delta',
+          conversationId: 'conv-stream-1',
+          messageId: 'asst-1',
+          kind: 'text',
+          delta: 'tail',
+          position: { batch: 2, index: 0 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '2_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => expect(scheduledFrames.size).toBe(1));
+  visibilityState = 'hidden';
+  for (const listener of visibilityListeners) {
+    listener();
+  }
+  expect(scheduledFrames.size).toBe(0);
+  expect(publishCount).toBe(3);
+
+  // While hidden, further updates coalesce via macrotask without scheduling rAF.
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'message-delta',
+          conversationId: 'conv-stream-1',
+          messageId: 'asst-1',
+          kind: 'text',
+          delta: '-a',
+          position: { batch: 3, index: 0 },
+        },
+        {
+          type: 'message-delta',
+          conversationId: 'conv-stream-1',
+          messageId: 'asst-1',
+          kind: 'text',
+          delta: '-b',
+          position: { batch: 3, index: 1 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '3_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => expect(publishCount).toBe(4));
+  expect(scheduledFrames.size).toBe(0);
+
+  // Unsubscribing while visible cancels any pending rAF cleanly.
+  visibilityState = 'visible';
+  sseController?.enqueue(
+    encoder.encode(
+      `event: data\ndata:${JSON.stringify([
+        {
+          type: 'message-delta',
+          conversationId: 'conv-stream-1',
+          messageId: 'asst-1',
+          kind: 'text',
+          delta: 'unmounted',
+          position: { batch: 4, index: 0 },
+        },
+      ])}\n\nevent: control\ndata:${JSON.stringify({ streamNextOffset: '4_0', upToDate: true })}\n\n`,
+    ),
+  );
+  await vi.waitFor(() => expect(scheduledFrames.size).toBe(1));
+  stopObserving?.();
+  expect(scheduledFrames.size).toBe(0);
+  expect(cancelledFrames.length).toBeGreaterThanOrEqual(2);
+  expect(publishCount).toBe(4);
+});

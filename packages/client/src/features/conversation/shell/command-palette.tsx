@@ -68,14 +68,14 @@ function hasOpenOverlay() {
 function useGlobalCommandShortcuts({
   open,
   setOpen,
-  currentSession,
+  getCurrentSession,
   canStop,
   startNewSession,
   stopCurrentSession,
 }: {
   open: boolean;
   setOpen: (updater: (current: boolean) => boolean) => void;
-  currentSession: { id: string; activeSubmissionId?: string } | undefined;
+  getCurrentSession: () => { id: string; activeSubmissionId?: string } | undefined;
   canStop: boolean;
   startNewSession: () => Promise<void>;
   stopCurrentSession: () => Promise<void>;
@@ -83,13 +83,13 @@ function useGlobalCommandShortcuts({
   const lastEscRef = useRef<{ at: number; sessionId: string; submissionId: string } | null>(null);
   const actionsRef = useRef({
     open,
-    currentSession,
+    getCurrentSession,
     startNewSession,
     stopCurrentSession,
   });
 
   useEffect(() => {
-    actionsRef.current = { open, currentSession, startNewSession, stopCurrentSession };
+    actionsRef.current = { open, getCurrentSession, startNewSession, stopCurrentSession };
   });
 
   useEffect(() => {
@@ -117,6 +117,7 @@ function useGlobalCommandShortcuts({
         return;
       }
 
+      const currentSession = actionsRef.current.getCurrentSession();
       if (
         event.key === 'Escape' &&
         !event.repeat &&
@@ -125,13 +126,13 @@ function useGlobalCommandShortcuts({
         !event.altKey &&
         !event.shiftKey &&
         !actionsRef.current.open &&
-        actionsRef.current.currentSession?.activeSubmissionId &&
+        currentSession?.activeSubmissionId &&
         canStop &&
         !hasOpenOverlay()
       ) {
         const now = Date.now();
-        const sessionId = actionsRef.current.currentSession.id;
-        const submissionId = actionsRef.current.currentSession.activeSubmissionId;
+        const sessionId = currentSession.id;
+        const submissionId = currentSession.activeSubmissionId;
         const pending = lastEscRef.current;
         if (
           pending &&
@@ -204,13 +205,7 @@ export function CommandPalette({
   workspaceClient: WorkspaceClient;
 }) {
   const [open, setOpen] = useState(false);
-  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
-  const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
-  const activity = useSyncExternalStore(
-    client.activity?.subscribe ?? subscribeToEmptyStore,
-    client.activity?.getSnapshot ?? getEmptySnapshot,
-  );
-  const { toggleSidebar, openSettings, closeDrawer } = useLayout();
+  const { closeDrawer } = useLayout();
   const navigate = useNavigate();
   const location = useLocation();
   const dismissSeq = overlayDismissSeq(location.state);
@@ -221,14 +216,19 @@ export function CommandPalette({
       setOpen(false);
     }
   }
-  const isMac = useMemo(() => isApplePlatform(), []);
 
   const routeSessionId = location.pathname.startsWith('/chat/')
     ? location.pathname.split('/')[2]
     : undefined;
-  const currentSession = snapshot.sessions.find((session) => session.id === routeSessionId);
+
+  const getCurrentSession = () =>
+    routeSessionId
+      ? client.getSnapshot().sessions.find((session) => session.id === routeSessionId)
+      : undefined;
 
   const startNewSession = async (workspaceId?: string | null) => {
+    const currentSession = getCurrentSession();
+    const workspaces = workspaceClient.getSnapshot();
     const targetWorkspace =
       workspaceId !== undefined
         ? workspaceId
@@ -251,6 +251,7 @@ export function CommandPalette({
   };
 
   const stopCurrentSession = async () => {
+    const currentSession = getCurrentSession();
     if (!currentSession?.activeSubmissionId || !client.stop) {
       return;
     }
@@ -260,6 +261,64 @@ export function CommandPalette({
       toast.add({ type: 'error', title: 'Could not stop the response. Try again.' });
     }
   };
+
+  useGlobalCommandShortcuts({
+    open,
+    setOpen,
+    getCurrentSession,
+    canStop: Boolean(client.stop),
+    startNewSession: () => startNewSession(),
+    stopCurrentSession,
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent
+        showCloseButton={false}
+        className="top-1/3 translate-y-0 overflow-hidden rounded-xl p-0 sm:max-w-lg"
+      >
+        <DialogTitle className="sr-only">Command Palette</DialogTitle>
+        <DialogDescription className="sr-only">
+          Search sessions, workspaces, and commands.
+        </DialogDescription>
+        <CommandPaletteContent
+          client={client}
+          workspaceClient={workspaceClient}
+          routeSessionId={routeSessionId}
+          onClose={() => setOpen(false)}
+          onStartNewSession={startNewSession}
+          onStopCurrentSession={stopCurrentSession}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CommandPaletteContent({
+  client,
+  workspaceClient,
+  routeSessionId,
+  onClose,
+  onStartNewSession,
+  onStopCurrentSession,
+}: {
+  client: ConversationClient;
+  workspaceClient: WorkspaceClient;
+  routeSessionId: string | undefined;
+  onClose: () => void;
+  onStartNewSession: (workspaceId?: string | null) => Promise<void>;
+  onStopCurrentSession: () => Promise<void>;
+}) {
+  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const workspaces = useSyncExternalStore(workspaceClient.subscribe, workspaceClient.getSnapshot);
+  const activity = useSyncExternalStore(
+    client.activity?.subscribe ?? subscribeToEmptyStore,
+    client.activity?.getSnapshot ?? getEmptySnapshot,
+  );
+  const { toggleSidebar, openSettings, closeDrawer } = useLayout();
+  const navigate = useNavigate();
+  const isMac = useMemo(() => isApplePlatform(), []);
+  const currentSession = snapshot.sessions.find((session) => session.id === routeSessionId);
 
   const compactCurrentSession = () =>
     currentSession ? runPaletteCompact(client, currentSession.id) : Promise.resolve();
@@ -271,15 +330,6 @@ export function CommandPalette({
           await navigate(`/chat/${id}`);
         })
       : Promise.resolve();
-
-  useGlobalCommandShortcuts({
-    open,
-    setOpen,
-    currentSession,
-    canStop: Boolean(client.stop),
-    startNewSession: () => startNewSession(),
-    stopCurrentSession,
-  });
 
   const workspaceNames = useMemo(
     () =>
@@ -330,156 +380,145 @@ export function CommandPalette({
   const settingsHint = isMac ? '⌘,' : 'Ctrl+,';
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent
-        showCloseButton={false}
-        className="top-1/3 translate-y-0 overflow-hidden rounded-xl p-0 sm:max-w-lg"
-      >
-        <DialogTitle className="sr-only">Command Palette</DialogTitle>
-        <DialogDescription className="sr-only">
-          Search sessions, workspaces, and commands.
-        </DialogDescription>
-        <Command>
-          <CommandInput placeholder="Search sessions, workspaces, or commands…" />
-          <CommandList>
-            <CommandEmpty>No matching commands or sessions.</CommandEmpty>
-            <CommandGroup heading="Actions">
-              <CommandItem
-                value="New session create chat"
-                onSelect={() => {
-                  void startNewSession();
-                }}
-              >
-                <MessageCirclePlus aria-hidden="true" />
-                <span>New session</span>
-                <CommandShortcut>{newSessionHint}</CommandShortcut>
-              </CommandItem>
-              {canStopCurrent && (
-                <CommandItem
-                  value="Stop current response abort cancel"
-                  onSelect={() => {
-                    setOpen(false);
-                    void stopCurrentSession();
-                  }}
-                >
-                  <Square aria-hidden="true" />
-                  <span>Stop current response</span>
-                  <CommandShortcut>Esc ×2</CommandShortcut>
-                </CommandItem>
-              )}
-              {canCompactCurrent && (
-                <CommandItem
-                  value="Compact conversation context summarize /compact"
-                  onSelect={() => {
-                    setOpen(false);
-                    void compactCurrentSession();
-                  }}
-                >
-                  <Minimize2 aria-hidden="true" />
-                  <span>Compact conversation</span>
-                  <CommandShortcut>/compact</CommandShortcut>
-                </CommandItem>
-              )}
-              {canBranchCurrent && (
-                <CommandItem
-                  value="Branch conversation fork duplicate chat"
-                  onSelect={() => {
-                    setOpen(false);
-                    void branchCurrentSession();
-                  }}
-                >
-                  <GitFork aria-hidden="true" />
-                  <span>Branch conversation</span>
-                </CommandItem>
-              )}
-              <CommandItem
-                value="Toggle sidebar navigation"
-                onSelect={() => {
-                  setOpen(false);
-                  toggleSidebar();
-                }}
-              >
-                <PanelLeft aria-hidden="true" />
-                <span>Toggle sidebar</span>
-                <CommandShortcut>{sidebarHint}</CommandShortcut>
-              </CommandItem>
-              <CommandItem
-                value="Open Settings preferences"
-                onSelect={() => {
-                  setOpen(false);
-                  openSettings('general');
-                }}
-              >
-                <Settings aria-hidden="true" />
-                <span>Open Settings</span>
-                <CommandShortcut>{settingsHint}</CommandShortcut>
-              </CommandItem>
+    <Command>
+      <CommandInput placeholder="Search sessions, workspaces, or commands…" />
+      <CommandList>
+        <CommandEmpty>No matching commands or sessions.</CommandEmpty>
+        <CommandGroup heading="Actions">
+          <CommandItem
+            value="New session create chat"
+            onSelect={() => {
+              void onStartNewSession();
+            }}
+          >
+            <MessageCirclePlus aria-hidden="true" />
+            <span>New session</span>
+            <CommandShortcut>{newSessionHint}</CommandShortcut>
+          </CommandItem>
+          {canStopCurrent && (
+            <CommandItem
+              value="Stop current response abort cancel"
+              onSelect={() => {
+                onClose();
+                void onStopCurrentSession();
+              }}
+            >
+              <Square aria-hidden="true" />
+              <span>Stop current response</span>
+              <CommandShortcut>Esc ×2</CommandShortcut>
+            </CommandItem>
+          )}
+          {canCompactCurrent && (
+            <CommandItem
+              value="Compact conversation context summarize /compact"
+              onSelect={() => {
+                onClose();
+                void compactCurrentSession();
+              }}
+            >
+              <Minimize2 aria-hidden="true" />
+              <span>Compact conversation</span>
+              <CommandShortcut>/compact</CommandShortcut>
+            </CommandItem>
+          )}
+          {canBranchCurrent && (
+            <CommandItem
+              value="Branch conversation fork duplicate chat"
+              onSelect={() => {
+                onClose();
+                void branchCurrentSession();
+              }}
+            >
+              <GitFork aria-hidden="true" />
+              <span>Branch conversation</span>
+            </CommandItem>
+          )}
+          <CommandItem
+            value="Toggle sidebar navigation"
+            onSelect={() => {
+              onClose();
+              toggleSidebar();
+            }}
+          >
+            <PanelLeft aria-hidden="true" />
+            <span>Toggle sidebar</span>
+            <CommandShortcut>{sidebarHint}</CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="Open Settings preferences"
+            onSelect={() => {
+              onClose();
+              openSettings('general');
+            }}
+          >
+            <Settings aria-hidden="true" />
+            <span>Open Settings</span>
+            <CommandShortcut>{settingsHint}</CommandShortcut>
+          </CommandItem>
+        </CommandGroup>
+
+        {recentSessions.length > 0 && (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="Sessions">
+              {recentSessions.map((session) => {
+                const title = sessionTitle(session);
+                const wsName = session.workspaceId
+                  ? workspaceNames.get(session.workspaceId)
+                  : undefined;
+                const running = Boolean(
+                  activity?.[session.id]?.running ||
+                  (session.id === routeSessionId && session.activeSubmissionId),
+                );
+                const Icon = session.pinnedAt ? Pin : MessageCircle;
+                return (
+                  <CommandItem
+                    key={session.id}
+                    value={`${title} ${wsName ?? ''} ${session.id}`}
+                    onSelect={() => {
+                      onClose();
+                      closeDrawer();
+                      void navigate(`/chat/${session.id}`);
+                    }}
+                  >
+                    <Icon aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{title}</span>
+                    {wsName && (
+                      <span className="max-w-36 truncate text-xs text-muted-foreground">
+                        {wsName}
+                      </span>
+                    )}
+                    {running && <Badge variant="secondary">Working</Badge>}
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
+          </>
+        )}
 
-            {recentSessions.length > 0 && (
-              <>
-                <CommandSeparator />
-                <CommandGroup heading="Sessions">
-                  {recentSessions.map((session) => {
-                    const title = sessionTitle(session);
-                    const wsName = session.workspaceId
-                      ? workspaceNames.get(session.workspaceId)
-                      : undefined;
-                    const running = Boolean(
-                      activity?.[session.id]?.running ||
-                      (session.id === routeSessionId && session.activeSubmissionId),
-                    );
-                    const Icon = session.pinnedAt ? Pin : MessageCircle;
-                    return (
-                      <CommandItem
-                        key={session.id}
-                        value={`${title} ${wsName ?? ''} ${session.id}`}
-                        onSelect={() => {
-                          setOpen(false);
-                          closeDrawer();
-                          void navigate(`/chat/${session.id}`);
-                        }}
-                      >
-                        <Icon aria-hidden="true" />
-                        <span className="min-w-0 flex-1 truncate">{title}</span>
-                        {wsName && (
-                          <span className="max-w-36 truncate text-xs text-muted-foreground">
-                            {wsName}
-                          </span>
-                        )}
-                        {running && <Badge variant="secondary">Working</Badge>}
-                      </CommandItem>
-                    );
-                  })}
-                </CommandGroup>
-              </>
-            )}
-
-            {workspaces.length > 0 && (
-              <>
-                <CommandSeparator />
-                <CommandGroup heading="New session in workspace">
-                  {workspaces.map((workspace) => {
-                    const label = workspaceLabel(workspace, workspaces);
-                    return (
-                      <CommandItem
-                        key={workspace.id}
-                        value={`workspace ${label} ${workspace.path} ${workspace.id}`}
-                        onSelect={() => {
-                          void startNewSession(workspace.id);
-                        }}
-                      >
-                        <Folder aria-hidden="true" />
-                        <span className="min-w-0 flex-1 truncate">{label}</span>
-                      </CommandItem>
-                    );
-                  })}
-                </CommandGroup>
-              </>
-            )}
-          </CommandList>
-        </Command>
-      </DialogContent>
-    </Dialog>
+        {workspaces.length > 0 && (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="New session in workspace">
+              {workspaces.map((workspace) => {
+                const label = workspaceLabel(workspace, workspaces);
+                return (
+                  <CommandItem
+                    key={workspace.id}
+                    value={`workspace ${label} ${workspace.path} ${workspace.id}`}
+                    onSelect={() => {
+                      void onStartNewSession(workspace.id);
+                    }}
+                  >
+                    <Folder aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{label}</span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          </>
+        )}
+      </CommandList>
+    </Command>
   );
 }

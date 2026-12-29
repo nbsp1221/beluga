@@ -785,3 +785,47 @@ test('remotely deleted full-access conversation falls back cleanly to read-only 
   ).toBe(false);
   expect(createdPayloads).toEqual([]);
 });
+
+test('CommandPalette subscribes to conversation updates only while open', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const product = await createProduct(false);
+  onTestFinished(() => product.dispose());
+
+  const conversation = product.get('conversation');
+  let activeSubscriptions = 0;
+  const originalSubscribe = conversation.subscribe;
+  conversation.subscribe = (listener) => {
+    activeSubscriptions += 1;
+    const unsubscribe = originalSubscribe(listener);
+    return () => {
+      activeSubscriptions -= 1;
+      unsubscribe();
+    };
+  };
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  await screen.findByRole('textbox', { name: 'Message' }, { timeout: 5000 });
+  const baselineSubscriptions = activeSubscriptions;
+
+  // Opening Command Palette adds its store subscription; closing releases it.
+  await user.keyboard('{Control>}k{/Control}');
+  await screen.findByPlaceholderText(/Search sessions, workspaces, or commands/i);
+  expect(activeSubscriptions).toBe(baselineSubscriptions + 1);
+
+  await user.keyboard('{Escape}');
+  await waitFor(() =>
+    expect(screen.queryByPlaceholderText(/Search sessions, workspaces, or commands/i)).toBeNull(),
+  );
+  await waitFor(() => expect(activeSubscriptions).toBe(baselineSubscriptions));
+});
