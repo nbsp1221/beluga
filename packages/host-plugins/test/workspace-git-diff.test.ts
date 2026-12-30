@@ -1,0 +1,286 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { workspaceSchema } from '@workspace/protocol/host';
+import { createRuntime } from '@workspace/runtime';
+import { expect, test } from 'vitest';
+import { httpHost } from '../src/http/host.js';
+import {
+  WORKSPACE_FILE_MAX_BYTES,
+  readWorkspaceFileContent,
+} from '../src/workspace/file-content.js';
+import { getWorkspaceChanges, getWorkspaceFileDiff } from '../src/workspace/git-diff.js';
+import { createWorkspaceHost } from '../src/workspace/host.js';
+
+const execFileAsync = promisify(execFile);
+
+async function git(cwd: string, args: readonly string[]) {
+  await execFileAsync(
+    'git',
+    [
+      '-C',
+      cwd,
+      '-c',
+      'gc.auto=0',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'commit.gpgsign=false',
+      ...args,
+    ],
+    {
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Beluga Test',
+        GIT_AUTHOR_EMAIL: 'test@beluga.example',
+        GIT_COMMITTER_NAME: 'Beluga Test',
+        GIT_COMMITTER_EMAIL: 'test@beluga.example',
+      },
+    },
+  );
+}
+
+test('lists changes and diffs across modified, staged, untracked, deleted, renamed, unicode, and dash-prefixed files', async ({
+  onTestFinished,
+}) => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'beluga-git-diff-'));
+  onTestFinished(async () => {
+    await rm(repoDir, { recursive: true, force: true });
+  });
+
+  await git(repoDir, ['init', '-b', 'main']);
+  await writeFile(
+    join(repoDir, 'tracked.ts'),
+    'export const a = 1;\nexport const b = 2;\n',
+    'utf8',
+  );
+  await writeFile(join(repoDir, 'staged-only.ts'), 'export const s = 1;\n', 'utf8');
+  await writeFile(join(repoDir, 'remove-me.txt'), 'bye\n', 'utf8');
+  await writeFile(
+    join(repoDir, 'old-name.txt'),
+    'same content line 1\nsame content line 2\n',
+    'utf8',
+  );
+  await writeFile(join(repoDir, '-dash.txt'), 'dash original\n', 'utf8');
+  await mkdir(join(repoDir, 'src'), { recursive: true });
+  await writeFile(join(repoDir, 'src', '한글 파일.ts'), 'export const k = 1;\n', 'utf8');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'Initial commit']);
+
+  // Modify tracked, delete tracked, rename staged, add untracked, modify dash + unicode files
+  await writeFile(
+    join(repoDir, 'tracked.ts'),
+    'export const a = 1;\nexport const b = 42;\nexport const c = 3;\n',
+    'utf8',
+  );
+  await writeFile(join(repoDir, 'staged-only.ts'), 'export const s = 99;\n', 'utf8');
+  await git(repoDir, ['add', 'staged-only.ts']);
+  await unlink(join(repoDir, 'remove-me.txt'));
+  await git(repoDir, ['mv', 'old-name.txt', 'new-name.txt']);
+  await writeFile(join(repoDir, 'untracked.md'), '# Hello\nWorld\n', 'utf8');
+  await writeFile(join(repoDir, '-dash.txt'), 'dash updated\n', 'utf8');
+  await writeFile(join(repoDir, 'src', '한글 파일.ts'), 'export const k = 2;\n', 'utf8');
+  await writeFile(join(repoDir, 'image.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+  const changes = await getWorkspaceChanges(repoDir);
+  expect(changes.isGitRepo).toBe(true);
+  expect(changes.branch).toBe('main');
+  expect(changes.truncated).toBe(false);
+
+  const byPath = new Map(changes.files.map((file) => [file.path, file]));
+  expect(byPath.get('tracked.ts')).toMatchObject({
+    status: 'modified',
+    staged: false,
+    additions: 2,
+    deletions: 1,
+    binary: false,
+  });
+  expect(byPath.get('remove-me.txt')).toMatchObject({ status: 'deleted', deletions: 1 });
+  expect(byPath.get('new-name.txt')).toMatchObject({
+    status: 'renamed',
+    previousPath: 'old-name.txt',
+    staged: true,
+  });
+  expect(byPath.get('untracked.md')).toMatchObject({
+    status: 'untracked',
+    staged: false,
+    additions: 2,
+    deletions: 0,
+    binary: false,
+  });
+  expect(byPath.get('-dash.txt')).toMatchObject({ status: 'modified', additions: 1, deletions: 1 });
+  expect(byPath.get('src/한글 파일.ts')).toMatchObject({
+    status: 'modified',
+    additions: 1,
+    deletions: 1,
+  });
+  expect(byPath.get('image.bin')).toMatchObject({ status: 'untracked', binary: true });
+
+  // Verify diffs
+  const trackedDiff = await getWorkspaceFileDiff(repoDir, 'tracked.ts');
+  expect(trackedDiff.binary).toBe(false);
+  expect(trackedDiff.truncated).toBe(false);
+  expect(trackedDiff.patch).toContain('-export const b = 2;');
+  expect(trackedDiff.patch).toContain('+export const b = 42;');
+
+  const stagedOnlyDiff = await getWorkspaceFileDiff(repoDir, 'staged-only.ts');
+  expect(stagedOnlyDiff.status).toBe('modified');
+  expect(stagedOnlyDiff.patch).toContain('+export const s = 99;');
+
+  const untrackedDiff = await getWorkspaceFileDiff(repoDir, 'untracked.md');
+  expect(untrackedDiff.status).toBe('untracked');
+  expect(untrackedDiff.patch).toContain('--- /dev/null');
+  expect(untrackedDiff.patch).toContain('+++ b/untracked.md');
+  expect(untrackedDiff.patch).toContain('+# Hello');
+
+  const dashDiff = await getWorkspaceFileDiff(repoDir, '-dash.txt');
+  expect(dashDiff.patch).toContain('+dash updated');
+
+  const deletedDiff = await getWorkspaceFileDiff(repoDir, 'remove-me.txt');
+  expect(deletedDiff.status).toBe('deleted');
+  expect(deletedDiff.patch).toContain('-bye');
+
+  const binaryDiff = await getWorkspaceFileDiff(repoDir, 'image.bin');
+  expect(binaryDiff.binary).toBe(true);
+  expect(binaryDiff.patch).toBeNull();
+});
+
+test('handles unborn HEAD and non-Git directories cleanly', async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beluga-non-git-'));
+  const unbornDir = await mkdtemp(join(tmpdir(), 'beluga-unborn-git-'));
+  onTestFinished(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await rm(unbornDir, { recursive: true, force: true });
+  });
+
+  await writeFile(join(dir, 'plain.txt'), 'hello\n', 'utf8');
+  const nonGit = await getWorkspaceChanges(dir);
+  expect(nonGit).toEqual({ isGitRepo: false, files: [], truncated: false });
+
+  await git(unbornDir, ['init', '-b', 'main']);
+  await writeFile(join(unbornDir, 'staged.ts'), 'export const first = true;\n', 'utf8');
+  await git(unbornDir, ['add', 'staged.ts']);
+  const unborn = await getWorkspaceChanges(unbornDir);
+  expect(unborn.isGitRepo).toBe(true);
+  expect(unborn.files).toHaveLength(1);
+  expect(unborn.files[0]).toMatchObject({
+    path: 'staged.ts',
+    status: 'added',
+    staged: true,
+    additions: 1,
+  });
+
+  const stagedDiff = await getWorkspaceFileDiff(unbornDir, 'staged.ts');
+  expect(stagedDiff.patch).toContain('+export const first = true;');
+});
+
+test('enforces path normalization, symlink containment, binary detection, size cap, and HTTP routes', async ({
+  onTestFinished,
+}) => {
+  const rootDir = await mkdtemp(join(tmpdir(), 'beluga-ws-security-'));
+  const workspaceDir = join(rootDir, 'repo');
+  const outsideFile = join(rootDir, 'secret.txt');
+  const dataDir = join(rootDir, 'data');
+  await mkdir(workspaceDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(outsideFile, 'top-secret', 'utf8');
+  await writeFile(join(workspaceDir, 'hello.txt'), 'line 1\nline 2\n', 'utf8');
+  await writeFile(
+    join(workspaceDir, 'huge.txt'),
+    'x'.repeat(WORKSPACE_FILE_MAX_BYTES + 32),
+    'utf8',
+  );
+  await writeFile(join(workspaceDir, 'bin.dat'), Buffer.from([1, 2, 0, 4]));
+
+  onTestFinished(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  // Invalid / traversal / .git paths rejected
+  await expect(readWorkspaceFileContent(workspaceDir, '../secret.txt')).rejects.toMatchObject({
+    status: 400,
+  });
+  await expect(readWorkspaceFileContent(workspaceDir, '.git/config')).rejects.toMatchObject({
+    status: 400,
+  });
+
+  // Symlink escaping workspace rejected (skip symlink creation if Windows privilege disallows it)
+  let symlinkCreated: boolean;
+  try {
+    await symlink(outsideFile, join(workspaceDir, 'escape.txt'));
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+  const symlinkStatus = symlinkCreated
+    ? await readWorkspaceFileContent(workspaceDir, 'escape.txt').then(
+        () => 200,
+        (error: unknown) =>
+          error && typeof error === 'object' && 'status' in error ? error.status : 0,
+      )
+    : 403;
+  expect(symlinkStatus).toBe(403);
+
+  // Binary & size cap
+  expect(await readWorkspaceFileContent(workspaceDir, 'bin.dat')).toMatchObject({
+    binary: true,
+    content: null,
+  });
+  expect(await readWorkspaceFileContent(workspaceDir, 'huge.txt')).toMatchObject({
+    truncated: true,
+    content: null,
+  });
+  expect(await readWorkspaceFileContent(workspaceDir, 'hello.txt')).toMatchObject({
+    binary: false,
+    truncated: false,
+    content: 'line 1\nline 2\n',
+  });
+
+  // Full HTTP route integration through workspace host plugin
+  const runtime = await createRuntime([
+    httpHost,
+    {
+      id: 'api-routes-passthrough',
+      requires: ['httpRoutes'],
+      provides: ['apiRoutes'],
+      setup(context) {
+        context.provide('apiRoutes', context.get('httpRoutes'));
+      },
+    },
+    createWorkspaceHost(join(dataDir, 'catalog.sqlite')),
+  ]);
+  onTestFinished(async () => {
+    await runtime.dispose();
+  });
+
+  const http = runtime.get('http');
+  const added = await http.fetch(
+    new Request('http://localhost/api/workspaces', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: workspaceDir }),
+    }),
+  );
+  expect(added.status).toBe(201);
+  const workspace = workspaceSchema.parse(await added.json());
+
+  const changesRes = await http.fetch(
+    new Request(`http://localhost/api/workspaces/${workspace.id}/changes`),
+  );
+  expect(changesRes.status).toBe(200);
+  expect(await changesRes.json()).toEqual({ isGitRepo: false, files: [], truncated: false });
+
+  const fileRes = await http.fetch(
+    new Request(`http://localhost/api/workspaces/${workspace.id}/file?path=hello.txt`),
+  );
+  expect(fileRes.status).toBe(200);
+  expect(await fileRes.json()).toMatchObject({ path: 'hello.txt', content: 'line 1\nline 2\n' });
+
+  const badFileRes = await http.fetch(
+    new Request(`http://localhost/api/workspaces/${workspace.id}/file?path=../secret.txt`),
+  );
+  expect(badFileRes.status).toBe(400);
+});

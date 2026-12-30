@@ -128,8 +128,8 @@ function GeneralSettings({ views }: { views?: ViewRegistry }) {
               <FieldTitle>Keyboard shortcuts</FieldTitle>
               <FieldDescription>
                 Command Palette: Ctrl+K (⌘K) · New session: Ctrl+Shift+O / Ctrl+N (⌘⇧O / ⌘N) ·
-                Toggle sidebar: Ctrl+B (⌘B) · Settings: Ctrl+, (⌘,) · Stop response: press Esc
-                twice.
+                Toggle sidebar: Ctrl+B (⌘B) · Toggle files panel: Ctrl+Shift+E (⌘⇧E) · Settings:
+                Ctrl+, (⌘,) · Stop response: press Esc twice.
               </FieldDescription>
             </FieldContent>
           </Field>

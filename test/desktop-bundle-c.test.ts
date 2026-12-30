@@ -20,7 +20,7 @@ const DESKTOP_NOTIFY_PATH = '/api/desktop/notify';
 const DESKTOP_EVENTS_PATH = '/api/desktop/events';
 const DESKTOP_PREFERENCES_PATH = '/api/desktop/preferences';
 const DESKTOP_DRAFTS_PATH = '/api/desktop/drafts';
-const maxPreferenceBatch = 41;
+const maxPreferenceBatch = 43;
 const validToken = '00112233-4455-6677-8899-aabbccddeeff';
 
 interface ConnectionRow {
@@ -1004,6 +1004,9 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
     { entries: [{ key: 'beluga:work-collapse', value: 'sometimes' }] },
     { entries: [{ key: 'beluga:sidebar-width', value: '100' }] },
     { entries: [{ key: 'beluga:sidebar-width', value: '999' }] },
+    { entries: [{ key: 'beluga:panel-width', value: '150' }] },
+    { entries: [{ key: 'beluga:panel-width', value: '999' }] },
+    { entries: [{ key: 'beluga:diff-style', value: 'side-by-side' }] },
     {
       entries: Array.from({ length: maxPreferenceBatch + 1 }, (_, index) => ({
         key: `beluga:last-workspace:ssh://overflow-${index}:8917`,
@@ -1036,6 +1039,8 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
           { key: 'beluga:work-collapse', value: 'never' },
           { key: 'beluga:sidebar-collapsed', value: 'true' },
           { key: 'beluga:sidebar-width', value: '280' },
+          { key: 'beluga:panel-width', value: '520' },
+          { key: 'beluga:diff-style', value: 'split' },
           { key: 'beluga:last-workspace', value: 'ws-local-1' },
         ],
       }),
@@ -1078,6 +1083,8 @@ test('desktop preferences persist across bridge restarts, validate inputs, and c
   expect(reloaded['beluga:work-collapse']).toBe('never');
   expect(reloaded['beluga:sidebar-collapsed']).toBe('true');
   expect(reloaded['beluga:sidebar-width']).toBe('280');
+  expect(reloaded['beluga:panel-width']).toBe('520');
+  expect(reloaded['beluga:diff-style']).toBe('split');
   expect(reloaded['beluga:last-workspace']).toBe('ws-local-1');
   expect(reloaded['beluga:last-workspace:ssh://host-1:8917']).toBeUndefined();
   expect(reloaded['beluga:last-workspace:ssh://host-35:8917']).toBe('ws-35');

@@ -14,6 +14,7 @@ Agent tools use [Pi Coding Agent](https://github.com/earendil-works/pi) (MIT).
 Pi uses [fd](https://github.com/sharkdp/fd) and
 [ripgrep](https://github.com/BurntSushi/ripgrep) for workspace search.
 The Host and client use [Flue](https://github.com/withastro/flue) (Apache-2.0).
+The connected Files and Git diff panel uses [@pierre/diffs](https://github.com/pierrecomputer/pierre) (Apache-2.0).
 
 MIT License
 
