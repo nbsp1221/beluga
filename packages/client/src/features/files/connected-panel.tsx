@@ -646,6 +646,15 @@ function ChangesTabView({
   );
 }
 
+function isFocusUnclaimed(element: Element | null): boolean {
+  return (
+    !element ||
+    element === document.body ||
+    element === document.documentElement ||
+    element.getAttribute('role') === 'dialog'
+  );
+}
+
 function FilesTabView({
   workspaceId,
   workspaceName,
@@ -722,12 +731,33 @@ function FilesTabView({
     });
   }, []);
 
+  useEffect(() => {
+    if (selectedPath) {
+      return;
+    }
+
+    const onFocusIn = (event: FocusEvent) => {
+      if (
+        returnFocusRef.current &&
+        event.target instanceof Element &&
+        !isFocusUnclaimed(event.target)
+      ) {
+        returnFocusRef.current = null;
+      }
+    };
+
+    window.addEventListener('focusin', onFocusIn, true);
+    return () => window.removeEventListener('focusin', onFocusIn, true);
+  }, [selectedPath]);
+
   const registerButton = useCallback((path: string, node: HTMLButtonElement | null) => {
     if (node) {
       buttonsRef.current.set(path, node);
       if (returnFocusRef.current === path) {
         returnFocusRef.current = null;
-        node.focus({ preventScroll: true });
+        if (isFocusUnclaimed(document.activeElement)) {
+          node.focus({ preventScroll: true });
+        }
       }
     } else {
       buttonsRef.current.delete(path);

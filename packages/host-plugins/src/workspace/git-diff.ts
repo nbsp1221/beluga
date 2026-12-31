@@ -39,7 +39,18 @@ async function runGit(
 ): Promise<string> {
   const { stdout } = await execFileAsync(
     'git',
-    ['--literal-pathspecs', '-C', root, '-c', 'core.quotepath=false', ...args],
+    [
+      '--literal-pathspecs',
+      '-C',
+      root,
+      '-c',
+      'core.quotepath=false',
+      '-c',
+      'diff.renames=true',
+      '-c',
+      'status.renames=true',
+      ...args,
+    ],
     {
       encoding: 'utf8',
       maxBuffer,
@@ -226,7 +237,7 @@ function parsePorcelainV2(
 
     if (nextEntry && pushOrMergeEntry(entries, byPath, nextEntry, maxEntries)) {
       truncated = true;
-      break;
+      continue;
     }
   }
 
@@ -353,15 +364,29 @@ function splitGitDiffSections(diffStdout: string): string[] {
   return sections;
 }
 
-function filterDiffSectionsForPair(
+function formatGitHeaderPath(prefix: 'a/' | 'b/', filePath: string): string {
+  const full = `${prefix}${filePath}`;
+  if (!/["\\\t\r\n]/.test(full)) {
+    return full;
+  }
+  const escaped = full
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\t', '\\t')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n');
+  return `"${escaped}"`;
+}
+
+export function filterDiffSectionsForPair(
   diffStdout: string,
   previousPath: string,
   targetPath: string,
 ): string {
   const allowedHeaders = new Set([
-    `diff --git a/${previousPath} b/${targetPath}`,
-    `diff --git a/${previousPath} b/${previousPath}`,
-    `diff --git a/${targetPath} b/${targetPath}`,
+    `diff --git ${formatGitHeaderPath('a/', previousPath)} ${formatGitHeaderPath('b/', targetPath)}`,
+    `diff --git ${formatGitHeaderPath('a/', previousPath)} ${formatGitHeaderPath('b/', previousPath)}`,
+    `diff --git ${formatGitHeaderPath('a/', targetPath)} ${formatGitHeaderPath('b/', targetPath)}`,
   ]);
   const kept = splitGitDiffSections(diffStdout).filter((section) => {
     const lineEnd = section.indexOf('\n');
@@ -379,7 +404,15 @@ async function runDiffAgainstBase(
   maxBuffer: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  const baseFlags = ['diff', '--no-color', '--no-ext-diff', '--relative', ...flagArgs];
+  const baseFlags = [
+    'diff',
+    '--no-color',
+    '--no-ext-diff',
+    '--relative',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    ...flagArgs,
+  ];
   if (hasHead) {
     return runGit(root, [...baseFlags, 'HEAD', ...pathArgs], maxBuffer, signal);
   }
@@ -413,7 +446,7 @@ export async function getWorkspaceChanges(
     }
     throw new WorkspaceFileError(500, 'Could not inspect Git changes.', error);
   }
-  const parsed = parsePorcelainV2(statusStdout, prefix, Number.POSITIVE_INFINITY);
+  const parsed = parsePorcelainV2(statusStdout, prefix, MAX_CHANGED_FILES);
 
   let numstat = new Map<string, NumstatEntry>();
   if (parsed.entries.some((entry) => entry.status !== 'untracked')) {

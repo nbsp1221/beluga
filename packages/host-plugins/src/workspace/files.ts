@@ -340,28 +340,42 @@ async function resolveBrowseChildKind(
   }
 }
 
-async function isSafeGitBrowseChild(
+async function resolveGitBrowseChildKind(
   realRoot: string,
   absoluteDir: string,
   name: string,
-): Promise<boolean> {
+): Promise<'directory' | 'file' | null> {
   try {
-    const info = await lstat(path.join(absoluteDir, name));
-    if (!info.isSymbolicLink()) {
-      return true;
+    const childPath = path.join(absoluteDir, name);
+    const info = await lstat(childPath);
+    if (info.isDirectory()) {
+      return 'directory';
     }
-    const realTarget = await realpath(path.join(absoluteDir, name));
+    if (info.isFile()) {
+      return 'file';
+    }
+    if (!info.isSymbolicLink()) {
+      return null;
+    }
+    const realTarget = await realpath(childPath);
     const resolvedRelative = path.relative(realRoot, realTarget);
     if (
       resolvedRelative.startsWith('..') ||
       path.isAbsolute(resolvedRelative) ||
       (resolvedRelative && !normalizeWorkspaceRelativePath(resolvedRelative))
     ) {
-      return false;
+      return null;
     }
-    return true;
+    const targetInfo = await stat(realTarget);
+    if (targetInfo.isDirectory()) {
+      return 'directory';
+    }
+    if (targetInfo.isFile()) {
+      return 'file';
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -418,7 +432,7 @@ async function browseWithGit(
         .map((entry) => normalizeRelativePath(entry))
         .filter((entry): entry is string => entry !== null),
     );
-    const childrenByName = new Map<string, 'directory' | 'file'>();
+    const visibleNames = new Set<string>();
     for (const rawPath of stdout.split('\0')) {
       if (!rawPath) {
         continue;
@@ -432,15 +446,13 @@ async function browseWithGit(
       if (name.toLowerCase() === '.git') {
         continue;
       }
-      const kind: 'directory' | 'file' = slash > 0 ? 'directory' : 'file';
-      if (!childrenByName.has(name) || kind === 'directory') {
-        childrenByName.set(name, kind);
-      }
+      visibleNames.add(name);
     }
 
     const items: WorkspaceFileEntry[] = [];
-    for (const [name, kind] of childrenByName) {
-      if (!(await isSafeGitBrowseChild(realRoot, absoluteDir, name))) {
+    for (const name of visibleNames) {
+      const kind = await resolveGitBrowseChildKind(realRoot, absoluteDir, name);
+      if (!kind) {
         continue;
       }
       const relPath = relativeDir ? `${relativeDir}/${name}` : name;

@@ -31,12 +31,14 @@ function createConnectedFetchMock({
     },
   ],
   onListChanges,
+  onRootDirRequest,
 }: {
   isGitRepo?: boolean;
   patchOverride?: string;
   workspaces?: Array<{ id: string; name: string; path: string }>;
   sessions?: Array<Record<string, unknown>>;
   onListChanges?: () => void;
+  onRootDirRequest?: () => Promise<void>;
 } = {}) {
   const fetchHost = vi.fn<typeof fetch>((input, init) => {
     const url = new URL(input instanceof Request ? input.url : input, 'http://localhost');
@@ -184,15 +186,16 @@ function createConnectedFetchMock({
         );
       }
       if (dir === '') {
-        return Promise.resolve(
+        const respond = () =>
           Response.json({
             items: [
               { path: 'src', kind: 'directory' },
               { path: 'README.md', kind: 'file' },
             ],
             truncated: false,
-          }),
-        );
+          });
+
+        return onRootDirRequest ? onRootDirRequest().then(respond) : Promise.resolve(respond());
       }
       return Promise.resolve(
         Response.json({
@@ -307,8 +310,10 @@ test('handles non-Git workspace and browses Files tab with file reference insert
   await user.click(screen.getByRole('button', { name: /Add @file/ }));
   await waitFor(() => expect(composer).toHaveValue('@README.md '));
 
-  // Returning to Files restores keyboard focus to the previewed file button after tree mounts
-  await user.click(screen.getByRole('button', { name: 'Back to files' }));
+  // Returning to Files via keyboard restores focus to the previewed file button after tree mounts
+  const backButton = screen.getByRole('button', { name: 'Back to files' });
+  backButton.focus();
+  await user.keyboard('{Enter}');
   await waitFor(() => {
     expect(screen.getByRole('button', { name: 'README.md' })).toHaveFocus();
   });
@@ -489,4 +494,54 @@ test('targets the displayed initialSessionId draft on /chat and refuses workspac
   expect(
     await screen.findByText(/Select or add a workspace to inspect files and Git changes/i),
   ).toBeInTheDocument();
+});
+
+test('does not steal composer focus when a delayed Files tree reload finishes after Back to files', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  let rootLoads = 0;
+  let releaseSecondLoad: (() => void) | undefined;
+  const fetchHost = createConnectedFetchMock({
+    isGitRepo: false,
+    onRootDirRequest: () => {
+      rootLoads += 1;
+      if (rootLoads === 2) {
+        return new Promise<void>((resolve) => {
+          releaseSecondLoad = resolve;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+  const product = await createProduct(true, { fetchHost, draftHostScope: 'delayed-focus-test' });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/sess-1']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  const composer = await screen.findByRole('textbox', { name: 'Message' }, { timeout: 5000 });
+  await user.click(await screen.findByRole('button', { name: 'Open Files' }));
+  await user.click(await screen.findByRole('button', { name: 'Browse files' }));
+  await user.click(await screen.findByText('README.md'));
+  const backButton = await screen.findByRole('button', { name: 'Back to files' });
+  backButton.focus();
+  await user.keyboard('{Enter}');
+
+  // User moves focus to the composer and starts typing before the directory response arrives
+  composer.focus();
+  await user.keyboard('a');
+  releaseSecondLoad?.();
+  expect(await screen.findByRole('button', { name: 'README.md' })).toBeInTheDocument();
+  await user.keyboard('b');
+
+  expect(composer).toHaveFocus();
+  expect(composer).toHaveValue('ab');
 });

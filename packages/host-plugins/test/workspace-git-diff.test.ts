@@ -12,7 +12,11 @@ import {
   readWorkspaceFileContent,
 } from '../src/workspace/file-content.js';
 import { browseWorkspaceDirectory, createWorkspaceFileSearch } from '../src/workspace/files.js';
-import { getWorkspaceChanges, getWorkspaceFileDiff } from '../src/workspace/git-diff.js';
+import {
+  filterDiffSectionsForPair,
+  getWorkspaceChanges,
+  getWorkspaceFileDiff,
+} from '../src/workspace/git-diff.js';
 import { createWorkspaceHost } from '../src/workspace/host.js';
 
 const execFileAsync = promisify(execFile);
@@ -463,23 +467,84 @@ test('handles Git-aware directory browse, >500-file diff lookup, file-to-dir ren
   expect(trailingDiff.patch).toContain('-original   \n');
   expect(trailingDiff.patch).toContain('+replaced\n');
 
-  // 4. diff.renames=false keeps status and numstat counts aligned
-  const renamesOffDir = await mkdtemp(join(tmpdir(), 'beluga-renames-off-'));
+  // 4. Configured diff.noprefix, diff.mnemonicPrefix, status.renames=false, diff.renames=false, and quoted headers
+  const renamesConfigDir = await mkdtemp(join(tmpdir(), 'beluga-renames-cfg-'));
   onTestFinished(async () => {
-    await rm(renamesOffDir, { recursive: true, force: true });
+    await rm(renamesConfigDir, { recursive: true, force: true });
   });
-  await git(renamesOffDir, ['init', '-b', 'main']);
-  await git(renamesOffDir, ['config', 'diff.renames', 'false']);
-  await writeFile(join(renamesOffDir, 'a.txt'), 'one line\n', 'utf8');
-  await git(renamesOffDir, ['add', 'a.txt']);
-  await git(renamesOffDir, ['commit', '-m', 'init']);
-  await git(renamesOffDir, ['mv', 'a.txt', 'b.txt']);
-  const offChanges = await getWorkspaceChanges(renamesOffDir);
-  const offByPath = new Map(offChanges.files.map((item) => [item.path, item]));
-  expect(offByPath.get('a.txt')).toMatchObject({ status: 'deleted', deletions: 1 });
-  expect(offByPath.get('b.txt')).toMatchObject({ status: 'added', additions: 1 });
+  await git(renamesConfigDir, ['init', '-b', 'main']);
+  await git(renamesConfigDir, ['config', 'diff.noprefix', 'true']);
+  await git(renamesConfigDir, ['config', 'diff.mnemonicPrefix', 'true']);
+  await git(renamesConfigDir, ['config', 'status.renames', 'false']);
+  await git(renamesConfigDir, ['config', 'diff.renames', 'false']);
+  await writeFile(join(renamesConfigDir, 'a.txt'), 'line 1\nline 2\nline 3\nline 4\n', 'utf8');
+  await git(renamesConfigDir, ['add', 'a.txt']);
+  await git(renamesConfigDir, ['commit', '-m', 'init']);
+  await git(renamesConfigDir, ['mv', 'a.txt', 'b.txt']);
+  await writeFile(
+    join(renamesConfigDir, 'b.txt'),
+    'line 1\nline 2 edited\nline 3\nline 4\n',
+    'utf8',
+  );
+  const cfgChanges = await getWorkspaceChanges(renamesConfigDir);
+  expect(cfgChanges.files).toHaveLength(1);
+  expect(cfgChanges.files[0]).toMatchObject({
+    path: 'b.txt',
+    previousPath: 'a.txt',
+    status: 'renamed',
+    additions: 1,
+    deletions: 1,
+  });
+  const cfgDiff = await getWorkspaceFileDiff(renamesConfigDir, 'b.txt');
+  expect(cfgDiff.patch).toContain('rename from a.txt');
+  expect(cfgDiff.patch).toContain('+line 2 edited');
 
-  // 5. Targeted diff lookup works even when >500 earlier-sorting untracked files exist
+  // Quoted filename headers in filterDiffSectionsForPair keep the target pair and drop siblings
+  const quotedPatch = [
+    'diff --git a/tools/helper b/tools/helper',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/tools/helper',
+    '@@ -0,0 +1 @@',
+    '+ignore',
+    'diff --git a/old.ts "b/new\\"file.ts"',
+    'similarity index 80%',
+    'rename from old.ts',
+    'rename to "new\\"file.ts"',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    '',
+  ].join('\n');
+  const filteredQuoted = filterDiffSectionsForPair(quotedPatch, 'old.ts', 'new"file.ts');
+  expect(filteredQuoted).toContain('rename to "new\\"file.ts"');
+  expect(filteredQuoted).not.toContain('tools/helper');
+
+  // 5. Populated Git submodule (gitlink) and internal directory symlink stay expandable directories
+  const submodDir = join(repoDir, 'submod');
+  await mkdir(submodDir, { recursive: true });
+  await git(submodDir, ['init', '-b', 'main']);
+  await writeFile(join(submodDir, 'mod.ts'), 'export const m = 1;\n', 'utf8');
+  await git(submodDir, ['add', 'mod.ts']);
+  await git(submodDir, ['commit', '-m', 'sub']);
+  await git(repoDir, ['add', 'submod']);
+
+  let dirSymlinkCreated: boolean;
+  try {
+    await symlink(join(repoDir, 'build'), join(repoDir, 'build-link'), 'dir');
+    await git(repoDir, ['add', 'build-link']);
+    dirSymlinkCreated = true;
+  } catch {
+    dirSymlinkCreated = false;
+  }
+  const gitRootBrowse = await browseWorkspaceDirectory(repoDir, '');
+  const gitRootKinds = new Map(gitRootBrowse.items.map((item) => [item.path, item.kind]));
+  expect(gitRootKinds.get('submod')).toBe('directory');
+  const submodBrowse = await browseWorkspaceDirectory(repoDir, 'submod');
+  expect(submodBrowse.items.map((item) => item.path)).toEqual(['submod/mod.ts']);
+  expect(dirSymlinkCreated ? gitRootKinds.get('build-link') : 'directory').toBe('directory');
+
+  // 6. Changes list stays bounded to 500 entries with truncated=true while targeted diff lookup finds >500th file
   await mkdir(join(repoDir, 'bulk'), { recursive: true });
   await Promise.all(
     Array.from({ length: 505 }, (_, idx) =>
@@ -487,6 +552,10 @@ test('handles Git-aware directory browse, >500-file diff lookup, file-to-dir ren
     ),
   );
   await writeFile(join(repoDir, 'z-after-cap.txt'), 'still visible\n', 'utf8');
+  const cappedChanges = await getWorkspaceChanges(repoDir);
+  expect(cappedChanges.files).toHaveLength(500);
+  expect(cappedChanges.truncated).toBe(true);
+
   const afterCapDiff = await getWorkspaceFileDiff(repoDir, 'z-after-cap.txt');
   expect(afterCapDiff.status).toBe('untracked');
   expect(afterCapDiff.patch).toContain('+still visible');
