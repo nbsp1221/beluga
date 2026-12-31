@@ -160,6 +160,9 @@ export const productRoutes = {
   deleteMcpServer: { method: 'DELETE', path: `${MCP_SERVERS_PATH}/:name` },
   browseFolders: { method: 'GET', path: WORKSPACE_FOLDERS_PATH },
   listWorkspaceFiles: { method: 'GET', path: `${WORKSPACES_PATH}/:id/files` },
+  listWorkspaceChanges: { method: 'GET', path: `${WORKSPACES_PATH}/:id/changes` },
+  readWorkspaceDiff: { method: 'GET', path: `${WORKSPACES_PATH}/:id/diff` },
+  readWorkspaceFile: { method: 'GET', path: `${WORKSPACES_PATH}/:id/file` },
   addWorkspace: { method: 'POST', path: WORKSPACES_PATH },
   removeWorkspace: { method: 'DELETE', path: `${WORKSPACES_PATH}/:id` },
 } as const;
@@ -423,6 +426,49 @@ export const workspaceFileListingSchema = z.object({
   truncated: z.boolean(),
 });
 
+export const workspaceChangeStatusSchema = z.enum([
+  'modified',
+  'added',
+  'deleted',
+  'renamed',
+  'untracked',
+]);
+
+export const workspaceChangeEntrySchema = z.object({
+  path: z.string().min(1),
+  previousPath: z.string().min(1).optional(),
+  status: workspaceChangeStatusSchema,
+  staged: z.boolean(),
+  additions: z.number().int().nonnegative().nullable(),
+  deletions: z.number().int().nonnegative().nullable(),
+  binary: z.boolean(),
+});
+
+export const workspaceChangesSchema = z.object({
+  isGitRepo: z.boolean(),
+  branch: z.string().optional(),
+  files: z.array(workspaceChangeEntrySchema),
+  truncated: z.boolean(),
+});
+
+export const workspaceFileDiffSchema = z.object({
+  path: z.string().min(1),
+  previousPath: z.string().min(1).optional(),
+  status: workspaceChangeStatusSchema,
+  patch: z.string().nullable(),
+  binary: z.boolean(),
+  truncated: z.boolean(),
+  byteLength: z.number().int().nonnegative(),
+});
+
+export const workspaceFileContentSchema = z.object({
+  path: z.string().min(1),
+  content: z.string().nullable(),
+  binary: z.boolean(),
+  truncated: z.boolean(),
+  byteLength: z.number().int().nonnegative(),
+});
+
 export const agentPresetIdSchema = z
   .string()
   .min(1)
@@ -663,6 +709,8 @@ export const DESKTOP_MAX_WORKSPACE_PREFERENCES = 32;
 export const DESKTOP_DYNAMIC_WORKSPACE_PREFERENCE_PREFIX = 'beluga:last-workspace:';
 export const DESKTOP_SIDEBAR_WIDTH_MIN = 220;
 export const DESKTOP_SIDEBAR_WIDTH_MAX = 420;
+export const DESKTOP_PANEL_WIDTH_MIN = 300;
+export const DESKTOP_PANEL_WIDTH_MAX = 960;
 
 export const DESKTOP_FIXED_PREFERENCES = {
   'theme': ['dark', 'light', 'system'],
@@ -672,10 +720,11 @@ export const DESKTOP_FIXED_PREFERENCES = {
   'beluga:work-details': ['compact', 'standard', 'detailed'],
   'beluga:work-collapse': ['after-turn', 'never', 'always'],
   'beluga:sidebar-collapsed': ['true', 'false'],
+  'beluga:diff-style': ['unified', 'split'],
 } as const satisfies Record<string, readonly string[]>;
 
 export const DESKTOP_MAX_PREFERENCE_BATCH =
-  DESKTOP_MAX_WORKSPACE_PREFERENCES + Object.keys(DESKTOP_FIXED_PREFERENCES).length + 2;
+  DESKTOP_MAX_WORKSPACE_PREFERENCES + Object.keys(DESKTOP_FIXED_PREFERENCES).length + 3;
 
 export const desktopPreferenceKeySchema = z.union([
   z.enum([
@@ -687,6 +736,8 @@ export const desktopPreferenceKeySchema = z.union([
     'beluga:work-collapse',
     'beluga:sidebar-collapsed',
     'beluga:sidebar-width',
+    'beluga:panel-width',
+    'beluga:diff-style',
     'beluga:last-workspace',
   ]),
   z.string().regex(/^beluga:last-workspace:[^\s\0]{1,512}$/),
@@ -711,6 +762,13 @@ export function isValidDesktopPreferenceEntry(key: string, value: string): boole
     }
     const width = Number(value);
     return width >= DESKTOP_SIDEBAR_WIDTH_MIN && width <= DESKTOP_SIDEBAR_WIDTH_MAX;
+  }
+  if (key === 'beluga:panel-width') {
+    if (!/^\d{3}$/.test(value)) {
+      return false;
+    }
+    const width = Number(value);
+    return width >= DESKTOP_PANEL_WIDTH_MIN && width <= DESKTOP_PANEL_WIDTH_MAX;
   }
   return value.length > 0;
 }
@@ -813,6 +871,11 @@ export type DesktopConnectionStreamEvent = z.infer<typeof desktopConnectionStrea
 export type WorkspaceFolders = z.infer<typeof workspaceFoldersSchema>;
 export type WorkspaceFileEntry = z.infer<typeof workspaceFileEntrySchema>;
 export type WorkspaceFileListing = z.infer<typeof workspaceFileListingSchema>;
+export type WorkspaceChangeStatus = z.infer<typeof workspaceChangeStatusSchema>;
+export type WorkspaceChangeEntry = z.infer<typeof workspaceChangeEntrySchema>;
+export type WorkspaceChanges = z.infer<typeof workspaceChangesSchema>;
+export type WorkspaceFileDiff = z.infer<typeof workspaceFileDiffSchema>;
+export type WorkspaceFileContent = z.infer<typeof workspaceFileContentSchema>;
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
 export type AgentPresetId = z.infer<typeof agentPresetIdSchema>;
 export type AgentPresetInput = z.infer<typeof agentPresetInputSchema>;

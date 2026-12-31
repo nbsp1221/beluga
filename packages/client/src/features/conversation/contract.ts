@@ -220,6 +220,29 @@ export interface ConversationViews extends ReadStore<readonly ConversationView[]
   register(view: ConversationView): () => void;
 }
 
+export function resolveFallbackConversationSession(
+  sessions: readonly Session[],
+  initialSessionId?: string,
+): Session | undefined {
+  const initialId = initialSessionId ?? 'welcome';
+  return (
+    sessions.find((item) => item.id === initialId && !item.archivedAt) ??
+    sessions.find((item) => !item.archivedAt && item.isDraft) ??
+    sessions.find((item) => !item.archivedAt)
+  );
+}
+
+export function resolveActiveConversationSession(
+  sessions: readonly Session[],
+  routeId: string | undefined,
+  initialSessionId?: string,
+): Session | undefined {
+  if (routeId) {
+    return sessions.find((item) => item.id === routeId);
+  }
+  return resolveFallbackConversationSession(sessions, initialSessionId);
+}
+
 declare module '@workspace/runtime' {
   interface Services {
     conversation: ConversationClient;

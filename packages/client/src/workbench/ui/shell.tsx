@@ -12,11 +12,24 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@workspace/ui/component
 import { readPreference, writePreference } from '@workspace/ui/lib/browser-storage';
 import { sidebarLinkClassName } from '@workspace/ui/lib/sidebar-link';
 import { X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type ComponentType,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router';
 import type { Destinations } from '../destinations.js';
 import { LayoutContext } from '../layout-context.js';
 import {
+  PANEL_CONTENT_MIN,
+  PANEL_DEFAULT,
+  PANEL_MAX,
+  PANEL_MIN,
   SIDEBAR_AUTO_COLLAPSE,
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
@@ -29,10 +42,21 @@ import { useMobile, useMobileViewportHeight } from './use-mobile.js';
 const mobileNavigationButtonClassName =
   'h-auto min-h-12 min-w-0 flex-1 flex-col gap-1 px-1 py-2 text-xs';
 const sidebarPanelId = 'destination-sidebar';
+const contextPanelId = 'context-panel';
 // Layout widths include the divider; the panel library sizes only the content.
 const sidebarDividerWidthPx = 1;
 const sidebarCollapsedKey = 'beluga:sidebar-collapsed';
 const sidebarWidthKey = 'beluga:sidebar-width';
+const panelWidthKey = 'beluga:panel-width';
+
+function readStoredPanelWidth(): number {
+  const raw = readPreference(panelWidthKey);
+  if (!raw || !/^\d{3}$/.test(raw)) {
+    return PANEL_DEFAULT;
+  }
+  const width = Number(raw);
+  return width >= PANEL_MIN && width <= PANEL_MAX ? width : PANEL_DEFAULT;
+}
 
 function readStoredSidebarWidth(): number {
   const raw = readPreference(sidebarWidthKey);
@@ -63,20 +87,26 @@ function overlayDismissSeq(state: unknown) {
     : undefined;
 }
 
-function useWorkbenchShortcuts(onToggleSettings: () => void, onToggleSidebar: () => void) {
-  const callbacksRef = useRef({ onToggleSettings, onToggleSidebar });
+function useWorkbenchShortcuts(
+  onToggleSettings: () => void,
+  onToggleSidebar: () => void,
+  onToggleFilesPanel: () => void,
+) {
+  const callbacksRef = useRef({ onToggleSettings, onToggleSidebar, onToggleFilesPanel });
   useEffect(() => {
-    callbacksRef.current = { onToggleSettings, onToggleSidebar };
+    callbacksRef.current = { onToggleSettings, onToggleSidebar, onToggleFilesPanel };
   });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.isComposing ||
-        event.altKey ||
-        event.shiftKey ||
-        !(event.ctrlKey || event.metaKey)
-      ) {
+      if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) {
+        return;
+      }
+      if (event.shiftKey) {
+        if (event.key.toLowerCase() === 'e') {
+          event.preventDefault();
+          callbacksRef.current.onToggleFilesPanel();
+        }
         return;
       }
       if (event.key === ',') {
@@ -91,6 +121,27 @@ function useWorkbenchShortcuts(onToggleSettings: () => void, onToggleSidebar: ()
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+}
+
+function usePanelWidthPreference() {
+  const [initialWidth] = useState(readStoredPanelWidth);
+  const [panelWidth, setPanelWidth] = useState(initialWidth);
+  const preferredWidthRef = useRef(initialWidth);
+
+  const persistPanelWidth = (rawWidth: number) => {
+    const nextWidth = Math.min(PANEL_MAX, Math.max(PANEL_MIN, Math.round(rawWidth)));
+    preferredWidthRef.current = nextWidth;
+    setPanelWidth(nextWidth);
+    writePreference(panelWidthKey, String(nextWidth));
+  };
+
+  return {
+    initialPanelWidth: initialWidth,
+    panelWidth,
+    setPanelWidth,
+    preferredPanelWidthRef: preferredWidthRef,
+    persistPanelWidth,
+  };
 }
 
 function useSidebarPreferences(defaultSidebarOpen?: boolean) {
@@ -151,9 +202,20 @@ export function Workbench({
     persistCollapsed,
     persistWidth,
   } = useSidebarPreferences(defaultSidebarOpen);
+  const {
+    initialPanelWidth,
+    panelWidth,
+    setPanelWidth,
+    preferredPanelWidthRef,
+    persistPanelWidth,
+  } = usePanelWidthPreference();
   const sidebarPanelRef = useRef<{
     resize: (size: number) => void;
   } | null>(null);
+  const contextPanelRef = useRef<{
+    resize: (size: number) => void;
+  } | null>(null);
+  const workspaceContentRef = useRef<HTMLDivElement>(null);
   const sidebarReturnFocusRef = useRef<HTMLElement | null>(null);
   const panelReturnFocusRef = useRef<HTMLElement | null>(null);
   const restoreSidebarFocusRef = useRef(false);
@@ -192,16 +254,25 @@ export function Workbench({
   const mobileDetail = mobile && Boolean(Sidebar) && !mobileList;
   const panel = panels.find((item) => item.id === activePanel && !item.unavailable);
   const collapsed = collapsedPreference ?? frameWidth < SIDEBAR_AUTO_COLLAPSE;
-  const layout = resolveLayout(frameWidth, collapsed, sidebarWidth, Boolean(panel));
+  const layout = resolveLayout(frameWidth, collapsed, sidebarWidth, Boolean(panel), panelWidth);
   const sidebarVisible = Boolean(Sidebar) && !mobile && !collapsed && !layout.drawer;
+  const panelVisible = Boolean(panel) && !layout.panelOverlay;
 
   useLayoutEffect(() => {
     // Responsive collapse must not overwrite the user's chosen desktop width.
-    const panelWidth = sidebarVisible
+    const nextSidebarWidth = sidebarVisible
       ? preferredSidebarWidthRef.current - sidebarDividerWidthPx
       : 0;
-    sidebarPanelRef.current?.resize(panelWidth);
+    sidebarPanelRef.current?.resize(nextSidebarWidth);
   }, [sidebarVisible, preferredSidebarWidthRef]);
+
+  useLayoutEffect(() => {
+    const nextPanelWidth = panelVisible
+      ? Math.min(layout.maxPanel, Math.max(PANEL_MIN, preferredPanelWidthRef.current)) -
+        sidebarDividerWidthPx
+      : 0;
+    contextPanelRef.current?.resize(nextPanelWidth);
+  }, [panelVisible, layout.maxPanel, preferredPanelWidthRef]);
 
   const focusedElement = () =>
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -218,14 +289,23 @@ export function Workbench({
     }
   };
 
-  useWorkbenchShortcuts(() => setSettingsOpen((current) => !current), toggleSidebar);
-
   const togglePanel = (id: string) => {
     if (activePanel !== id) {
       panelReturnFocusRef.current = focusedElement();
     }
     setActivePanel((current) => (current === id ? null : id));
   };
+
+  useWorkbenchShortcuts(
+    () => setSettingsOpen((current) => !current),
+    toggleSidebar,
+    () => {
+      const target = panels.find((item) => !item.unavailable);
+      if (target) {
+        togglePanel(target.id);
+      }
+    },
+  );
 
   const closePanel = () => {
     setActivePanel(null);
@@ -357,47 +437,22 @@ export function Workbench({
               </ResizablePanel>
               {sidebarVisible && <ResizableHandle aria-label="Sidebar width" disableDoubleClick />}
               <ResizablePanel id="workspace-content" minSize={0}>
-                <div
-                  className="grid h-full min-w-0"
-                  style={{
-                    gridTemplateColumns: `minmax(0, 1fr) ${layout.panel}px`,
-                  }}
-                >
-                  <main
-                    id="main-content"
-                    ref={mainRef}
-                    tabIndex={-1}
-                    className="min-h-0 min-w-0 overflow-hidden focus-visible:outline-none"
-                  >
-                    {mobileList && Sidebar && <Sidebar />}
-                    <div className="h-full" hidden={mobileList}>
-                      <Routes>
-                        {entries.map((entry) => (
-                          <Route
-                            key={entry.id}
-                            path={`${entry.path}/*`}
-                            element={<entry.component />}
-                          />
-                        ))}
-                        <Route
-                          path="*"
-                          element={
-                            entries[0] ? (
-                              <Navigate to={entries[0].path} replace />
-                            ) : (
-                              <p>No views registered.</p>
-                            )
-                          }
-                        />
-                      </Routes>
-                    </div>
-                  </main>
-                  {panel && !layout.panelOverlay && (
-                    <aside className="min-h-0 min-w-0 border-l" aria-label={panel.label}>
-                      {panelBody}
-                    </aside>
-                  )}
-                </div>
+                <WorkspaceContentPane
+                  workspaceContentRef={workspaceContentRef}
+                  mainRef={mainRef}
+                  entries={entries}
+                  Sidebar={Sidebar}
+                  mobileList={mobileList}
+                  panel={panel}
+                  panelVisible={panelVisible}
+                  panelBody={panelBody}
+                  contextPanelRef={contextPanelRef}
+                  initialPanelWidth={initialPanelWidth}
+                  maxPanel={layout.maxPanel}
+                  onClosePanel={closePanel}
+                  onPanelWidthChange={setPanelWidth}
+                  onPersistPanelWidth={persistPanelWidth}
+                />
               </ResizablePanel>
             </ResizablePanelGroup>
           </div>
@@ -437,6 +492,111 @@ export function Workbench({
         {views && <Slot views={views} name="workbench-overlay" />}
       </LayoutContext>
     </Toaster>
+  );
+}
+
+function WorkspaceContentPane({
+  workspaceContentRef,
+  mainRef,
+  entries,
+  Sidebar,
+  mobileList,
+  panel,
+  panelVisible,
+  panelBody,
+  contextPanelRef,
+  initialPanelWidth,
+  maxPanel,
+  onClosePanel,
+  onPanelWidthChange,
+  onPersistPanelWidth,
+}: {
+  workspaceContentRef: RefObject<HTMLDivElement | null>;
+  mainRef: RefObject<HTMLElement | null>;
+  entries: ReturnType<Destinations['getSnapshot']>;
+  Sidebar: ComponentType | undefined;
+  mobileList: boolean;
+  panel: ReturnType<Destinations['getPanels']>[number] | undefined;
+  panelVisible: boolean;
+  panelBody: ReactNode;
+  contextPanelRef: RefObject<{ resize: (size: number) => void } | null>;
+  initialPanelWidth: number;
+  maxPanel: number;
+  onClosePanel: () => void;
+  onPanelWidthChange: (width: number) => void;
+  onPersistPanelWidth: (width: number) => void;
+}) {
+  return (
+    <div ref={workspaceContentRef} className="h-full min-w-0">
+      <ResizablePanelGroup
+        orientation="horizontal"
+        onLayoutChanged={(sizes, { isUserInteraction }) => {
+          if (!isUserInteraction || !panelVisible || !workspaceContentRef.current) {
+            return;
+          }
+          const panelPercent = sizes[contextPanelId] ?? 0;
+          if (panelPercent === 0) {
+            onClosePanel();
+          } else {
+            const areaWidth = workspaceContentRef.current.clientWidth - sidebarDividerWidthPx;
+            onPersistPanelWidth((panelPercent / 100) * areaWidth + sidebarDividerWidthPx);
+          }
+        }}
+      >
+        <ResizablePanel id="main-content-pane" minSize={panelVisible ? PANEL_CONTENT_MIN : 0}>
+          <main
+            id="main-content"
+            ref={mainRef}
+            tabIndex={-1}
+            className="h-full min-h-0 min-w-0 overflow-hidden focus-visible:outline-none"
+          >
+            {mobileList && Sidebar && <Sidebar />}
+            <div className="h-full" hidden={mobileList}>
+              <Routes>
+                {entries.map((entry) => (
+                  <Route key={entry.id} path={`${entry.path}/*`} element={<entry.component />} />
+                ))}
+                <Route
+                  path="*"
+                  element={
+                    entries[0] ? (
+                      <Navigate to={entries[0].path} replace />
+                    ) : (
+                      <p>No views registered.</p>
+                    )
+                  }
+                />
+              </Routes>
+            </div>
+          </main>
+        </ResizablePanel>
+        {panelVisible && <ResizableHandle aria-label="Context panel width" disableDoubleClick />}
+        <ResizablePanel
+          id={contextPanelId}
+          panelRef={(ref) => {
+            contextPanelRef.current = ref;
+          }}
+          defaultSize={panelVisible ? initialPanelWidth - sidebarDividerWidthPx : 0}
+          collapsible
+          minSize={PANEL_MIN - sidebarDividerWidthPx}
+          maxSize={Math.max(PANEL_MIN, maxPanel) - sidebarDividerWidthPx}
+          groupResizeBehavior="preserve-pixel-size"
+          onResize={({ inPixels }) => {
+            if (inPixels > 0) {
+              onPanelWidthChange(inPixels + sidebarDividerWidthPx);
+            }
+          }}
+        >
+          <div className="h-full overflow-hidden">
+            {panel && panelVisible && (
+              <aside className="h-full min-h-0 min-w-0" aria-label={panel.label}>
+                {panelBody}
+              </aside>
+            )}
+          </div>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+    </div>
   );
 }
 

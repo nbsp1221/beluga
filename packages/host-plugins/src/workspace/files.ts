@@ -1,20 +1,30 @@
 import { execFile } from 'node:child_process';
-import { readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WorkspaceFileEntry, WorkspaceFileListing } from '@workspace/protocol/host';
 import fuzzysort from 'fuzzysort';
 import ignore, { type Ignore } from 'ignore';
 import { LRUCache } from 'lru-cache';
+import { normalizeWorkspaceRelativePath, resolveContainedWorkspaceDir } from './file-content.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_INDEX_ENTRIES = 10_000;
+const MAX_BROWSE_ENTRIES = 1_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 2_500;
 const WALK_TIMEOUT_MS = 1_500;
 const CACHE_TTL_MS = 5_000;
 const MAX_CACHED_WORKSPACES = 16;
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_OPTIONAL_LOCKS: '0',
+  LC_ALL: 'C',
+  LANGUAGE: 'C',
+};
 
 const FALLBACK_IGNORED_DIRS = new Set([
   '.git',
@@ -92,14 +102,39 @@ async function indexWithGit(root: string): Promise<WorkspaceFileIndex | null> {
       maxBuffer: GIT_MAX_BUFFER,
       timeout: GIT_TIMEOUT_MS,
       windowsHide: true,
+      env: GIT_ENV,
     };
     const [{ stdout }, { stdout: deletedStdout }] = await Promise.all([
       execFileAsync(
         'git',
-        ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+        [
+          '--literal-pathspecs',
+          '-C',
+          root,
+          '-c',
+          'core.quotepath=false',
+          'ls-files',
+          '--cached',
+          '--others',
+          '--exclude-standard',
+          '-z',
+        ],
         gitOpts,
       ),
-      execFileAsync('git', ['-C', root, 'ls-files', '--deleted', '-z'], gitOpts),
+      execFileAsync(
+        'git',
+        [
+          '--literal-pathspecs',
+          '-C',
+          root,
+          '-c',
+          'core.quotepath=false',
+          'ls-files',
+          '--deleted',
+          '-z',
+        ],
+        gitOpts,
+      ),
     ]);
 
     const deleted = new Set(
@@ -240,6 +275,252 @@ async function indexByWalking(root: string): Promise<WorkspaceFileIndex> {
   return buildIndex(entries, truncated);
 }
 
+async function loadIgnoreLayersForDir(
+  realRoot: string,
+  relativeDir: string,
+): Promise<readonly IgnoreLayer[]> {
+  const layers: IgnoreLayer[] = [];
+  const rootIgnore = await readGitignore(realRoot);
+  if (rootIgnore) {
+    layers.push({ prefix: '', matcher: rootIgnore });
+  }
+  if (!relativeDir) {
+    return layers;
+  }
+  let currentRel = '';
+  for (const segment of relativeDir.split('/')) {
+    currentRel = currentRel ? `${currentRel}/${segment}` : segment;
+    const matcher = await readGitignore(path.join(realRoot, currentRel));
+    if (matcher) {
+      layers.push({ prefix: currentRel, matcher });
+    }
+  }
+  return layers;
+}
+
+async function resolveBrowseChildKind(
+  realRoot: string,
+  parentAbsDir: string,
+  child: {
+    name: string;
+    isDirectory: () => boolean;
+    isFile: () => boolean;
+    isSymbolicLink: () => boolean;
+  },
+): Promise<'directory' | 'file' | null> {
+  if (child.isDirectory()) {
+    return 'directory';
+  }
+  if (child.isFile()) {
+    return 'file';
+  }
+  if (!child.isSymbolicLink()) {
+    return null;
+  }
+  try {
+    const realTarget = await realpath(path.join(parentAbsDir, child.name));
+    const resolvedRelative = path.relative(realRoot, realTarget);
+    if (
+      resolvedRelative.startsWith('..') ||
+      path.isAbsolute(resolvedRelative) ||
+      (resolvedRelative && !normalizeWorkspaceRelativePath(resolvedRelative))
+    ) {
+      return null;
+    }
+    const targetInfo = await stat(realTarget);
+    if (targetInfo.isDirectory()) {
+      return 'directory';
+    }
+    if (targetInfo.isFile()) {
+      return 'file';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveGitBrowseChildKind(
+  realRoot: string,
+  absoluteDir: string,
+  name: string,
+): Promise<'directory' | 'file' | null> {
+  try {
+    const childPath = path.join(absoluteDir, name);
+    const info = await lstat(childPath);
+    if (info.isDirectory()) {
+      return 'directory';
+    }
+    if (info.isFile()) {
+      return 'file';
+    }
+    if (!info.isSymbolicLink()) {
+      return null;
+    }
+    const realTarget = await realpath(childPath);
+    const resolvedRelative = path.relative(realRoot, realTarget);
+    if (
+      resolvedRelative.startsWith('..') ||
+      path.isAbsolute(resolvedRelative) ||
+      (resolvedRelative && !normalizeWorkspaceRelativePath(resolvedRelative))
+    ) {
+      return null;
+    }
+    const targetInfo = await stat(realTarget);
+    if (targetInfo.isDirectory()) {
+      return 'directory';
+    }
+    if (targetInfo.isFile()) {
+      return 'file';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function browseWithGit(
+  realRoot: string,
+  absoluteDir: string,
+  relativeDir: string,
+): Promise<WorkspaceFileListing | null> {
+  try {
+    const gitOpts = {
+      encoding: 'utf8' as const,
+      maxBuffer: GIT_MAX_BUFFER,
+      timeout: GIT_TIMEOUT_MS,
+      windowsHide: true,
+      env: GIT_ENV,
+    };
+    const [{ stdout }, { stdout: deletedStdout }] = await Promise.all([
+      execFileAsync(
+        'git',
+        [
+          '--literal-pathspecs',
+          '-C',
+          absoluteDir,
+          '-c',
+          'core.quotepath=false',
+          'ls-files',
+          '--cached',
+          '--others',
+          '--exclude-standard',
+          '-z',
+        ],
+        gitOpts,
+      ),
+      execFileAsync(
+        'git',
+        [
+          '--literal-pathspecs',
+          '-C',
+          absoluteDir,
+          '-c',
+          'core.quotepath=false',
+          'ls-files',
+          '--deleted',
+          '-z',
+        ],
+        gitOpts,
+      ),
+    ]);
+
+    const deleted = new Set(
+      deletedStdout
+        .split('\0')
+        .filter(Boolean)
+        .map((entry) => normalizeRelativePath(entry))
+        .filter((entry): entry is string => entry !== null),
+    );
+    const visibleNames = new Set<string>();
+    for (const rawPath of stdout.split('\0')) {
+      if (!rawPath) {
+        continue;
+      }
+      const normalized = normalizeRelativePath(rawPath);
+      if (!normalized || deleted.has(normalized)) {
+        continue;
+      }
+      const slash = normalized.indexOf('/');
+      const name = slash > 0 ? normalized.slice(0, slash) : normalized;
+      if (name.toLowerCase() === '.git') {
+        continue;
+      }
+      visibleNames.add(name);
+    }
+
+    const items: WorkspaceFileEntry[] = [];
+    for (const name of visibleNames) {
+      const kind = await resolveGitBrowseChildKind(realRoot, absoluteDir, name);
+      if (!kind) {
+        continue;
+      }
+      const relPath = relativeDir ? `${relativeDir}/${name}` : name;
+      items.push({ path: relPath, kind });
+    }
+
+    items.sort(
+      (left, right) =>
+        (left.kind === right.kind ? 0 : left.kind === 'directory' ? -1 : 1) ||
+        left.path.localeCompare(right.path),
+    );
+
+    const truncated = items.length > MAX_BROWSE_ENTRIES;
+    return {
+      items: truncated ? items.slice(0, MAX_BROWSE_ENTRIES) : items,
+      truncated,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function browseWorkspaceDirectory(
+  root: string,
+  rawDir = '',
+): Promise<WorkspaceFileListing> {
+  const { realRoot, absoluteDir, relativeDir } = await resolveContainedWorkspaceDir(root, rawDir);
+  const gitListing = await browseWithGit(realRoot, absoluteDir, relativeDir);
+  if (gitListing) {
+    return gitListing;
+  }
+
+  const layers = await loadIgnoreLayersForDir(realRoot, relativeDir);
+  const children = await readdir(absoluteDir, { withFileTypes: true });
+  const items: WorkspaceFileEntry[] = [];
+
+  for (const child of children) {
+    if (child.name.toLowerCase() === '.git') {
+      continue;
+    }
+    const kind = await resolveBrowseChildKind(realRoot, absoluteDir, child);
+    if (!kind) {
+      continue;
+    }
+    const isDir = kind === 'directory';
+    if (isDir && FALLBACK_IGNORED_DIRS.has(child.name)) {
+      continue;
+    }
+    const relPath = relativeDir ? `${relativeDir}/${child.name}` : child.name;
+    if (isIgnored(relPath, isDir, layers)) {
+      continue;
+    }
+    items.push({ path: relPath, kind });
+  }
+
+  items.sort(
+    (left, right) =>
+      (left.kind === right.kind ? 0 : left.kind === 'directory' ? -1 : 1) ||
+      left.path.localeCompare(right.path),
+  );
+
+  const truncated = items.length > MAX_BROWSE_ENTRIES;
+  return {
+    items: truncated ? items.slice(0, MAX_BROWSE_ENTRIES) : items,
+    truncated,
+  };
+}
+
 export function createWorkspaceFileSearch() {
   const cache = new LRUCache<string, WorkspaceFileIndex>({
     max: MAX_CACHED_WORKSPACES,
@@ -257,6 +538,9 @@ export function createWorkspaceFileSearch() {
   }
 
   return {
+    browse(root: string, dir = ''): Promise<WorkspaceFileListing> {
+      return browseWorkspaceDirectory(root, dir);
+    },
     async search(root: string, query: string, limit = 30): Promise<WorkspaceFileListing> {
       const clampedLimit = Math.max(1, Math.min(50, Math.floor(limit) || 30));
       const index = await loadIndex(root);
@@ -268,7 +552,7 @@ export function createWorkspaceFileSearch() {
       if (!normalizedQuery) {
         return {
           items: index.defaultOrder.slice(0, clampedLimit),
-          truncated: index.truncated,
+          truncated: index.truncated || index.defaultOrder.length > clampedLimit,
         };
       }
 
@@ -279,7 +563,7 @@ export function createWorkspaceFileSearch() {
 
       return {
         items: results.map(({ obj }) => ({ path: obj.path, kind: obj.kind })),
-        truncated: index.truncated,
+        truncated: index.truncated || results.total > clampedLimit,
       };
     },
     clear() {

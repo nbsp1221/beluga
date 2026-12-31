@@ -22,7 +22,7 @@ import type { ConversationClient, ConversationViews, Session } from '../contract
 import { getEmptySnapshot, subscribeToEmptyStore } from '../../../state/store.js';
 import { useLayout } from '../../../workbench/contract.js';
 import { Composer } from '../composer/composer.js';
-import { sessionTitle } from '../contract.js';
+import { resolveFallbackConversationSession, sessionTitle } from '../contract.js';
 import { resolveConversationView } from '../view-registry.js';
 import {
   ArchivedConversationBar,
@@ -253,10 +253,10 @@ export function Conversation({
   const { mobile } = useLayout();
 
   const initialId = client.initialSessionId ?? 'welcome';
-  const fallbackSession =
-    snapshot.sessions.find((item) => item.id === initialId && !item.archivedAt) ??
-    snapshot.sessions.find((item) => !item.archivedAt && item.isDraft) ??
-    snapshot.sessions.find((item) => !item.archivedAt);
+  const fallbackSession = resolveFallbackConversationSession(
+    snapshot.sessions,
+    client.initialSessionId,
+  );
   const [lastSessionId, setLastSessionId] = useState(routeId || fallbackSession?.id || initialId);
   // Keep the hidden detail mounted when mobile navigation returns to its list.
   const retainedMobileId = snapshot.sessions.some((item) => item.id === lastSessionId)

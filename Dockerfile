@@ -15,10 +15,11 @@ FROM node:24.22.2-trixie-slim
 WORKDIR /opt/beluga
 ENV NODE_ENV=production
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates fd-find ripgrep \
+    && apt-get install -y --no-install-recommends ca-certificates fd-find git ripgrep \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && fd --no-require-git --help >/dev/null \
+    && git --version >/dev/null \
     && install -d -o node -g node -m 0700 /data
 COPY --from=build /out/cli ./cli
 COPY --from=build /src/apps/web/dist ./web
