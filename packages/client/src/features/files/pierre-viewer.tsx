@@ -44,30 +44,38 @@ function PlainTextFallback({ message, text }: { message: string; text: string })
 }
 
 class ViewerErrorBoundary extends Component<
-  { resetKey: string; fallbackText: string; fallbackMessage: string; children: ReactNode },
-  { hasError: boolean; failedKey: string | null }
+  { fallbackText: string; fallbackMessage: string; children: ReactNode },
+  { hasError: boolean }
 > {
-  override state: { hasError: boolean; failedKey: string | null } = {
+  override state: { hasError: boolean } = {
     hasError: false,
-    failedKey: null,
   };
 
   static getDerivedStateFromError(): { hasError: boolean } {
     return { hasError: true };
   }
 
-  override componentDidCatch() {
-    this.setState({ failedKey: this.props.resetKey });
-  }
-
   override render() {
-    if (this.state.hasError && this.state.failedKey === this.props.resetKey) {
+    if (this.state.hasError) {
       return (
         <PlainTextFallback message={this.props.fallbackMessage} text={this.props.fallbackText} />
       );
     }
     return this.props.children;
   }
+}
+
+function metadataOnlySummary(fileDiff: FileDiffMetadata): string {
+  if (fileDiff.prevName && fileDiff.prevName !== fileDiff.name) {
+    return `Renamed from ${fileDiff.prevName} to ${fileDiff.name} with no content changes.`;
+  }
+  if (fileDiff.type === 'new') {
+    return 'Empty file added.';
+  }
+  if (fileDiff.type === 'deleted') {
+    return 'Empty file deleted.';
+  }
+  return 'File mode or metadata changed with no content diff.';
 }
 
 interface KeyedFileDiff {
@@ -132,21 +140,27 @@ export function PierreDiffViewer({
 
   return (
     <ViewerErrorBoundary
-      resetKey={`${diffStyle}:${patch}`}
+      key={`${diffStyle}:${patch}`}
       fallbackMessage="Showing raw patch because formatted diff rendering encountered an error."
       fallbackText={patch}
     >
       <div className="flex flex-col divide-y">
-        {fileDiffs.map(({ key, fileDiff }) => (
-          <FileDiff
-            key={key}
-            fileDiff={fileDiff}
-            selectedLines={fileDiffs.length === 1 ? selectedLines : null}
-            options={options}
-            disableWorkerPool
-            className="block min-w-0 text-xs"
-          />
-        ))}
+        {fileDiffs.map(({ key, fileDiff }) =>
+          fileDiff.hunks.length === 0 ? (
+            <p key={key} role="status" className="p-4 text-xs text-muted-foreground">
+              {metadataOnlySummary(fileDiff)}
+            </p>
+          ) : (
+            <FileDiff
+              key={key}
+              fileDiff={fileDiff}
+              selectedLines={fileDiffs.length === 1 ? selectedLines : null}
+              options={options}
+              disableWorkerPool
+              className="block min-w-0 text-xs"
+            />
+          ),
+        )}
       </div>
     </ViewerErrorBoundary>
   );
@@ -180,7 +194,7 @@ export function PierreFileViewer({
 
   return (
     <ViewerErrorBoundary
-      resetKey={`${path}:${content.length}`}
+      key={`${path}:${content.length}`}
       fallbackMessage="Showing plain text because syntax highlighting encountered an error."
       fallbackText={content}
     >

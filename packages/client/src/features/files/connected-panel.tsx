@@ -707,13 +707,6 @@ function FilesTabView({
     'Could not read file.',
   );
 
-  useEffect(() => {
-    if (!selectedPath && returnFocusRef.current) {
-      buttonsRef.current.get(returnFocusRef.current)?.focus({ preventScroll: true });
-      returnFocusRef.current = null;
-    }
-  }, [selectedPath]);
-
   const fileEntries = useMemo(() => listing?.items ?? [], [listing]);
   const truncated = listing?.truncated ?? false;
 
@@ -732,6 +725,10 @@ function FilesTabView({
   const registerButton = useCallback((path: string, node: HTMLButtonElement | null) => {
     if (node) {
       buttonsRef.current.set(path, node);
+      if (returnFocusRef.current === path) {
+        returnFocusRef.current = null;
+        node.focus({ preventScroll: true });
+      }
     } else {
       buttonsRef.current.delete(path);
     }
@@ -793,7 +790,10 @@ function FilesTabView({
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
+            onChange={(event) => {
+              returnFocusRef.current = null;
+              setSearchQuery(event.target.value);
+            }}
             placeholder={`Search ${workspaceName}…`}
             aria-label="Search workspace files"
             className="h-8 pl-8 text-xs"

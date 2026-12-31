@@ -119,6 +119,7 @@ function pushOrMergeEntry(
   entries: ParsedStatusEntry[],
   byPath: Map<string, ParsedStatusEntry>,
   incoming: ParsedStatusEntry,
+  maxEntries: number,
 ): boolean {
   const existing = byPath.get(incoming.path);
   if (existing) {
@@ -132,7 +133,7 @@ function pushOrMergeEntry(
     }
     return false;
   }
-  if (entries.length >= MAX_CHANGED_FILES) {
+  if (entries.length >= maxEntries) {
     return true;
   }
   byPath.set(incoming.path, incoming);
@@ -140,7 +141,11 @@ function pushOrMergeEntry(
   return false;
 }
 
-function parsePorcelainV2(stdout: string, prefix: string): ParsedStatus {
+function parsePorcelainV2(
+  stdout: string,
+  prefix: string,
+  maxEntries = MAX_CHANGED_FILES,
+): ParsedStatus {
   const tokens = stdout.split('\0');
   let branch: string | undefined;
   let branchOid: string | undefined;
@@ -219,7 +224,7 @@ function parsePorcelainV2(stdout: string, prefix: string): ParsedStatus {
       }
     }
 
-    if (nextEntry && pushOrMergeEntry(entries, byPath, nextEntry)) {
+    if (nextEntry && pushOrMergeEntry(entries, byPath, nextEntry, maxEntries)) {
       truncated = true;
       break;
     }
@@ -325,6 +330,47 @@ function buildUntrackedUnifiedPatch(filePath: string, content: string): string {
   return `${header.join('\n')}\n@@ -0,0 +1,${rawLines.length} @@\n${body.join('\n')}\n`;
 }
 
+function splitGitDiffSections(diffStdout: string): string[] {
+  const sections: string[] = [];
+  let cursor = 0;
+  while (cursor < diffStdout.length) {
+    const start =
+      cursor === 0 && diffStdout.startsWith('diff --git ')
+        ? 0
+        : diffStdout.indexOf('\ndiff --git ', cursor);
+    if (start < 0) {
+      break;
+    }
+    const sectionStart = start === 0 ? 0 : start + 1;
+    const next = diffStdout.indexOf('\ndiff --git ', sectionStart + 1);
+    if (next < 0) {
+      sections.push(diffStdout.slice(sectionStart));
+      break;
+    }
+    sections.push(diffStdout.slice(sectionStart, next + 1));
+    cursor = next;
+  }
+  return sections;
+}
+
+function filterDiffSectionsForPair(
+  diffStdout: string,
+  previousPath: string,
+  targetPath: string,
+): string {
+  const allowedHeaders = new Set([
+    `diff --git a/${previousPath} b/${targetPath}`,
+    `diff --git a/${previousPath} b/${previousPath}`,
+    `diff --git a/${targetPath} b/${targetPath}`,
+  ]);
+  const kept = splitGitDiffSections(diffStdout).filter((section) => {
+    const lineEnd = section.indexOf('\n');
+    const firstLine = (lineEnd >= 0 ? section.slice(0, lineEnd) : section).replace(/\r$/, '');
+    return allowedHeaders.has(firstLine);
+  });
+  return kept.join('');
+}
+
 async function runDiffAgainstBase(
   root: string,
   hasHead: boolean,
@@ -333,7 +379,7 @@ async function runDiffAgainstBase(
   maxBuffer: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  const baseFlags = ['diff', '--no-color', '--no-ext-diff', '--relative', '-M', ...flagArgs];
+  const baseFlags = ['diff', '--no-color', '--no-ext-diff', '--relative', ...flagArgs];
   if (hasHead) {
     return runGit(root, [...baseFlags, 'HEAD', ...pathArgs], maxBuffer, signal);
   }
@@ -367,7 +413,7 @@ export async function getWorkspaceChanges(
     }
     throw new WorkspaceFileError(500, 'Could not inspect Git changes.', error);
   }
-  const parsed = parsePorcelainV2(statusStdout, prefix);
+  const parsed = parsePorcelainV2(statusStdout, prefix, Number.POSITIVE_INFINITY);
 
   let numstat = new Map<string, NumstatEntry>();
   if (parsed.entries.some((entry) => entry.status !== 'untracked')) {
@@ -480,7 +526,7 @@ export async function getWorkspaceFileDiff(
     }
     throw new WorkspaceFileError(500, 'Could not inspect file status.', error);
   }
-  const parsed = parsePorcelainV2(statusStdout, prefix);
+  const parsed = parsePorcelainV2(statusStdout, prefix, Number.POSITIVE_INFINITY);
   const matched = parsed.entries.find((entry) => entry.path === normalized) ?? {
     path: normalized,
     status: 'modified' as const,
@@ -561,6 +607,10 @@ export async function getWorkspaceFileDiff(
     throw new WorkspaceFileError(500, 'Could not generate file diff.', error);
   }
 
+  if (matched.previousPath && diffStdout) {
+    diffStdout = filterDiffSectionsForPair(diffStdout, matched.previousPath, normalized);
+  }
+
   if (matched.replacedAfterDelete) {
     const replacement = await readWorkspaceFileContent(root, normalized, signal);
     if (replacement.binary || replacement.truncated || replacement.content === null) {
@@ -574,7 +624,9 @@ export async function getWorkspaceFileDiff(
       };
     }
     const replacementPatch = buildUntrackedUnifiedPatch(normalized, replacement.content);
-    diffStdout = diffStdout ? `${diffStdout.trimEnd()}\n${replacementPatch}` : replacementPatch;
+    diffStdout = diffStdout
+      ? `${diffStdout.endsWith('\n') ? diffStdout : `${diffStdout}\n`}${replacementPatch}`
+      : replacementPatch;
   }
 
   const byteLength = Buffer.byteLength(diffStdout, 'utf8');

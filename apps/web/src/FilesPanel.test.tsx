@@ -306,6 +306,95 @@ test('handles non-Git workspace and browses Files tab with file reference insert
 
   await user.click(screen.getByRole('button', { name: /Add @file/ }));
   await waitFor(() => expect(composer).toHaveValue('@README.md '));
+
+  // Returning to Files restores keyboard focus to the previewed file button after tree mounts
+  await user.click(screen.getByRole('button', { name: 'Back to files' }));
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'README.md' })).toHaveFocus();
+  });
+});
+
+test('shows explicit rename summary for 0-hunk pure renames and isolates synchronous viewer errors', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const pureRenamePatch = [
+    'diff --git a/src/old.ts b/src/app.ts',
+    'similarity index 100%',
+    'rename from src/old.ts',
+    'rename to src/app.ts',
+    '',
+  ].join('\n');
+  const fetchHost = createConnectedFetchMock({ patchOverride: pureRenamePatch });
+  const product = await createProduct(true, { fetchHost, draftHostScope: 'pure-rename-test' });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/sess-1']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  await user.click(await screen.findByRole('button', { name: 'Open Files' }));
+  await user.click(await screen.findByText('app.ts'));
+  expect(
+    await screen.findByText(/Renamed from src\/old\.ts to src\/app\.ts with no content changes/i),
+  ).toBeInTheDocument();
+
+  // Synchronous throw inside FileDiff must be contained by ViewerErrorBoundary without losing the composer
+  const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const originalCreateElement = document.createElement.bind(document);
+  vi.spyOn(document, 'createElement').mockImplementation(
+    (tagName: string, options?: ElementCreationOptions) => {
+      if (tagName.toLowerCase() === 'diffs-container') {
+        throw new Error('Simulated viewer crash');
+      }
+      return originalCreateElement(tagName, options);
+    },
+  );
+
+  const crashFetchHost = createConnectedFetchMock();
+  const crashProduct = await createProduct(true, {
+    fetchHost: crashFetchHost,
+    draftHostScope: 'viewer-boundary-test',
+  });
+  onTestFinished(() => crashProduct.dispose());
+
+  const { unmount } = render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/sess-1']}>
+          <App views={crashProduct.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  const composers = await screen.findAllByRole('textbox', { name: 'Message' }, { timeout: 5000 });
+  const crashComposer = composers.at(-1);
+  expect(crashComposer).toBeInTheDocument();
+  const openButton = (await screen.findAllByRole('button', { name: 'Open Files' })).at(-1);
+  if (!openButton) {
+    throw new Error('Expected Open Files button.');
+  }
+  await user.click(openButton);
+  const appButton = (await screen.findAllByText('app.ts')).at(-1);
+  if (!appButton) {
+    throw new Error('Expected app.ts change entry.');
+  }
+  await user.click(appButton);
+
+  expect(
+    await screen.findByText(/formatted diff rendering encountered an error/i),
+  ).toBeInTheDocument();
+  expect(screen.getByText(/diff --git a\/src\/app\.ts b\/src\/app\.ts/)).toBeInTheDocument();
+  expect(crashComposer).toBeInTheDocument();
+  unmount();
+  consoleSpy.mockRestore();
 });
 
 test('renders multi-section Git patches without crashing the workbench and preserves the composer', async ({

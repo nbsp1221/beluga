@@ -409,3 +409,85 @@ test('scopes nested workspaces, preserves rename diffs, treats pathspecs literal
   expect(readdedDiff.patch).toContain('-original line');
   expect(readdedDiff.patch).toContain('+replacement line');
 });
+
+test('handles Git-aware directory browse, >500-file diff lookup, file-to-dir rename isolation, diff.renames=false, and trailing whitespace', async ({
+  onTestFinished,
+}) => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'beluga-git-r2-'));
+  onTestFinished(async () => {
+    await rm(repoDir, { recursive: true, force: true });
+  });
+
+  await git(repoDir, ['init', '-b', 'main']);
+  await mkdir(join(repoDir, 'build'), { recursive: true });
+  await writeFile(join(repoDir, 'build', 'tool.py'), 'print(1)\n', 'utf8');
+  await writeFile(join(repoDir, 'schema.json'), '{"ok":true}\n', 'utf8');
+  await writeFile(join(repoDir, 'tools'), 'line1\nline2\nline3\nline4\n', 'utf8');
+  await writeFile(join(repoDir, 'trailing.md'), 'original   \n', 'utf8');
+  await writeFile(join(repoDir, 'moved.txt'), 'move me\n', 'utf8');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'Initial']);
+
+  // 1. Git-aware directory browsing keeps tracked build/tool.py & schema.json and omits .git/info/exclude local.tmp
+  await writeFile(join(repoDir, '.gitignore'), '*.json\n', 'utf8');
+  await writeFile(join(repoDir, '.git', 'info', 'exclude'), 'local.tmp\n', 'utf8');
+  await writeFile(join(repoDir, 'local.tmp'), 'ignored locally\n', 'utf8');
+  await writeFile(join(repoDir, 'ignored.json'), '{}', 'utf8');
+
+  const rootBrowse = await browseWorkspaceDirectory(repoDir, '');
+  const rootPaths = rootBrowse.items.map((item) => item.path);
+  expect(rootPaths).toContain('build');
+  expect(rootPaths).toContain('schema.json');
+  expect(rootPaths).not.toContain('local.tmp');
+  expect(rootPaths).not.toContain('ignored.json');
+
+  const buildBrowse = await browseWorkspaceDirectory(repoDir, 'build');
+  expect(buildBrowse.items.map((item) => item.path)).toEqual(['build/tool.py']);
+
+  // 2. File-to-directory rename tools -> tools/run excludes unrelated tools/helper
+  await git(repoDir, ['rm', 'tools']);
+  await mkdir(join(repoDir, 'tools'), { recursive: true });
+  await writeFile(join(repoDir, 'tools', 'run'), 'line1\nline2 edited\nline3\nline4\n', 'utf8');
+  await writeFile(join(repoDir, 'tools', 'helper'), 'unrelated helper\n', 'utf8');
+  await git(repoDir, ['add', 'tools/run', 'tools/helper']);
+
+  const renameDirDiff = await getWorkspaceFileDiff(repoDir, 'tools/run');
+  expect(renameDirDiff.status).toBe('renamed');
+  expect(renameDirDiff.patch).toContain('rename from tools');
+  expect(renameDirDiff.patch).not.toContain('tools/helper');
+
+  // 3. Staged delete + untracked replacement preserves trailing spaces on final deleted line
+  await git(repoDir, ['rm', 'trailing.md']);
+  await writeFile(join(repoDir, 'trailing.md'), 'replaced\n', 'utf8');
+  const trailingDiff = await getWorkspaceFileDiff(repoDir, 'trailing.md');
+  expect(trailingDiff.patch).toContain('-original   \n');
+  expect(trailingDiff.patch).toContain('+replaced\n');
+
+  // 4. diff.renames=false keeps status and numstat counts aligned
+  const renamesOffDir = await mkdtemp(join(tmpdir(), 'beluga-renames-off-'));
+  onTestFinished(async () => {
+    await rm(renamesOffDir, { recursive: true, force: true });
+  });
+  await git(renamesOffDir, ['init', '-b', 'main']);
+  await git(renamesOffDir, ['config', 'diff.renames', 'false']);
+  await writeFile(join(renamesOffDir, 'a.txt'), 'one line\n', 'utf8');
+  await git(renamesOffDir, ['add', 'a.txt']);
+  await git(renamesOffDir, ['commit', '-m', 'init']);
+  await git(renamesOffDir, ['mv', 'a.txt', 'b.txt']);
+  const offChanges = await getWorkspaceChanges(renamesOffDir);
+  const offByPath = new Map(offChanges.files.map((item) => [item.path, item]));
+  expect(offByPath.get('a.txt')).toMatchObject({ status: 'deleted', deletions: 1 });
+  expect(offByPath.get('b.txt')).toMatchObject({ status: 'added', additions: 1 });
+
+  // 5. Targeted diff lookup works even when >500 earlier-sorting untracked files exist
+  await mkdir(join(repoDir, 'bulk'), { recursive: true });
+  await Promise.all(
+    Array.from({ length: 505 }, (_, idx) =>
+      writeFile(join(repoDir, 'bulk', `f-${String(idx).padStart(3, '0')}.txt`), 'x\n', 'utf8'),
+    ),
+  );
+  await writeFile(join(repoDir, 'z-after-cap.txt'), 'still visible\n', 'utf8');
+  const afterCapDiff = await getWorkspaceFileDiff(repoDir, 'z-after-cap.txt');
+  expect(afterCapDiff.status).toBe('untracked');
+  expect(afterCapDiff.patch).toContain('+still visible');
+});
