@@ -68,6 +68,10 @@ export function createWorkspaceHost(catalogPath: string): Plugin {
               409,
             );
           }
+          const dir = c.req.query('dir');
+          if (dir !== undefined) {
+            return c.json(await fileSearch.browse(workspace.path, dir));
+          }
           return c.json(await fileSearch.search(workspace.path, query, limit));
         },
       );

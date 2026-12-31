@@ -14,9 +14,28 @@ afterEach(() => {
 
 function createConnectedFetchMock({
   isGitRepo = true,
+  patchOverride,
+  workspaces = [{ id: 'ws-1', name: 'beluga', path: '/repo/beluga' }],
+  sessions = [
+    {
+      id: 'sess-1',
+      title: 'Inspect diff',
+      workspaceId: 'ws-1',
+      agentPresetId: 'preset-1',
+      agentPresetName: 'Standard',
+      agentPresetVersion: 1,
+      agentPresetCapabilities: ['file.read'],
+      runSettings: { model: 'provider/model', effort: 'low' },
+      accessMode: 'read-only',
+      createdOrder: 1,
+    },
+  ],
   onListChanges,
 }: {
   isGitRepo?: boolean;
+  patchOverride?: string;
+  workspaces?: Array<{ id: string; name: string; path: string }>;
+  sessions?: Array<Record<string, unknown>>;
   onListChanges?: () => void;
 } = {}) {
   const fetchHost = vi.fn<typeof fetch>((input, init) => {
@@ -27,21 +46,8 @@ function createConnectedFetchMock({
     if (path === '/api/conversations' && method === 'GET') {
       return Promise.resolve(
         Response.json({
-          workspaces: [{ id: 'ws-1', name: 'beluga', path: '/repo/beluga' }],
-          sessions: [
-            {
-              id: 'sess-1',
-              title: 'Inspect diff',
-              workspaceId: 'ws-1',
-              agentPresetId: 'preset-1',
-              agentPresetName: 'Standard',
-              agentPresetVersion: 1,
-              agentPresetCapabilities: ['file.read'],
-              runSettings: { model: 'provider/model', effort: 'low' },
-              accessMode: 'read-only',
-              createdOrder: 1,
-            },
-          ],
+          workspaces,
+          sessions,
           models: [
             { id: 'provider/model', name: 'Model', providerName: 'Provider', efforts: ['low'] },
           ],
@@ -154,18 +160,40 @@ function createConnectedFetchMock({
       );
     }
     if (path === '/api/workspaces/ws-1/diff' && method === 'GET') {
+      const patch =
+        patchOverride ?? 'diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n';
       return Promise.resolve(
         Response.json({
           path: url.searchParams.get('path') ?? 'src/app.ts',
           status: 'modified',
-          patch: 'diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n',
+          patch,
           binary: false,
           truncated: false,
-          byteLength: 60,
+          byteLength: patch.length,
         }),
       );
     }
     if (path === '/api/workspaces/ws-1/files' && method === 'GET') {
+      const dir = url.searchParams.get('dir');
+      if (dir === 'src') {
+        return Promise.resolve(
+          Response.json({
+            items: [{ path: 'src/app.ts', kind: 'file' }],
+            truncated: false,
+          }),
+        );
+      }
+      if (dir === '') {
+        return Promise.resolve(
+          Response.json({
+            items: [
+              { path: 'src', kind: 'directory' },
+              { path: 'README.md', kind: 'file' },
+            ],
+            truncated: false,
+          }),
+        );
+      }
       return Promise.resolve(
         Response.json({
           items: [
@@ -267,6 +295,10 @@ test('handles non-Git workspace and browses Files tab with file reference insert
   await user.click(screen.getByRole('button', { name: 'Browse files' }));
 
   expect(await screen.findByText('README.md')).toBeInTheDocument();
+  // Expanding a folder lazily loads its directory entries via ?dir=src
+  await user.click(screen.getByRole('button', { name: 'src' }));
+  expect(await screen.findByText('app.ts')).toBeInTheDocument();
+
   await user.click(screen.getByText('README.md'));
   await waitFor(() => expect(document.querySelector('diffs-container')).not.toBeNull(), {
     timeout: 5000,
@@ -274,4 +306,98 @@ test('handles non-Git workspace and browses Files tab with file reference insert
 
   await user.click(screen.getByRole('button', { name: /Add @file/ }));
   await waitFor(() => expect(composer).toHaveValue('@README.md '));
+});
+
+test('renders multi-section Git patches without crashing the workbench and preserves the composer', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const multiSectionPatch = [
+    'diff --git a/src/app.ts b/src/app.ts',
+    'deleted file mode 100644',
+    '--- a/src/app.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-old file content',
+    'diff --git a/src/app.ts b/src/app.ts',
+    'new file mode 120000',
+    '--- /dev/null',
+    '+++ b/src/app.ts',
+    '@@ -0,0 +1 @@',
+    '+target.ts',
+    '',
+  ].join('\n');
+  const fetchHost = createConnectedFetchMock({ patchOverride: multiSectionPatch });
+  const product = await createProduct(true, { fetchHost, draftHostScope: 'multi-section-test' });
+  onTestFinished(() => product.dispose());
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat/sess-1']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  const composer = await screen.findByRole('textbox', { name: 'Message' }, { timeout: 5000 });
+  await user.click(await screen.findByRole('button', { name: 'Open Files' }));
+  await user.click(await screen.findByText('app.ts'));
+
+  await waitFor(() => expect(document.querySelectorAll('diffs-container').length).toBe(2), {
+    timeout: 5000,
+  });
+  expect(composer).toBeInTheDocument();
+});
+
+test('targets the displayed initialSessionId draft on /chat and refuses workspace substitution for detached drafts', async ({
+  onTestFinished,
+}) => {
+  const user = userEvent.setup();
+  const fetchHost = createConnectedFetchMock({
+    workspaces: [
+      { id: 'ws-1', name: 'beluga', path: '/repo/beluga' },
+      { id: 'ws-2', name: 'other', path: '/repo/other' },
+    ],
+    sessions: [],
+  });
+  const product = await createProduct(true, { fetchHost, draftHostScope: 'multi-draft-test' });
+  onTestFinished(() => product.dispose());
+
+  const conversations = product.get('conversation');
+  // Configure the initialSessionId draft with ws-1, then prepend a second draft on ws-2
+  const initialDraftId = conversations.initialSessionId;
+  if (!initialDraftId) {
+    throw new Error('Expected initialSessionId to be defined.');
+  }
+  conversations.setDraftConfiguration?.(initialDraftId, 'ws-1');
+  const draft2 = await conversations.createSession('ws-2');
+  expect(initialDraftId).not.toBe(draft2);
+
+  render(
+    <ThemeProvider>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <App views={product.get('views')} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </ThemeProvider>,
+  );
+
+  const composer = await screen.findByRole('textbox', { name: 'Message' }, { timeout: 5000 });
+  await user.click(await screen.findByRole('button', { name: 'Open Files' }));
+  await user.click(await screen.findByText('app.ts'));
+  await user.click(await screen.findByRole('button', { name: /Add @file/ }));
+
+  // The visible composer on /chat (initialSessionId draft) must receive the reference
+  await waitFor(() => expect(composer).toHaveValue('@src/app.ts '));
+  const afterInsert = conversations.getSnapshot().sessions;
+  expect(afterInsert.find((item) => item.id === draft2)?.draft ?? '').toBe('');
+
+  // Pruning ws-1 detaches the active draft; panel must not silently switch to ws-2
+  conversations.pruneWorkspaceSessions?.('ws-1');
+  expect(
+    await screen.findByText(/Select or add a workspace to inspect files and Git changes/i),
+  ).toBeInTheDocument();
 });

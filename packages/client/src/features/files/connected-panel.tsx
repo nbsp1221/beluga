@@ -43,8 +43,11 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { useLocation } from 'react-router';
-import type { ConversationClient, Session } from '../conversation/contract.js';
 import type { WorkspaceClient } from '../workspaces/contract.js';
+import {
+  type ConversationClient,
+  resolveActiveConversationSession,
+} from '../conversation/contract.js';
 import type { WorkspaceFilesClient } from './files-client.js';
 import type { SelectedLineRange } from './pierre-viewer.js';
 import { type DiffStyle, diffStylePreference } from './diff-style-preference.js';
@@ -56,7 +59,7 @@ const LazyPierreFileViewer = lazy(() =>
   import('./pierre-viewer.js').then((module) => ({ default: module.PierreFileViewer })),
 );
 
-const MAX_LIST_FILES = 500;
+const MAX_SEARCH_FILES = 50;
 
 function useAsyncResource<T>(
   requestKey: string | null,
@@ -102,70 +105,6 @@ function useAsyncResource<T>(
     error: exact?.error ?? null,
     loading: Boolean(requestKey && !exact),
   };
-}
-
-interface TreeFolderNode {
-  kind: 'directory';
-  name: string;
-  path: string;
-  children: TreeNode[];
-}
-
-interface TreeFileNode {
-  kind: 'file';
-  name: string;
-  path: string;
-}
-
-type TreeNode = TreeFolderNode | TreeFileNode;
-
-function buildFileTree(entries: readonly WorkspaceFileEntry[]): TreeNode[] {
-  const root: TreeFolderNode = { kind: 'directory', name: '', path: '', children: [] };
-  const dirs = new Map<string, TreeFolderNode>([['', root]]);
-
-  const ensureDir = (dirPath: string): TreeFolderNode => {
-    const existing = dirs.get(dirPath);
-    if (existing) {
-      return existing;
-    }
-    const slash = dirPath.lastIndexOf('/');
-    const parentPath = slash > 0 ? dirPath.slice(0, slash) : '';
-    const name = slash > 0 ? dirPath.slice(slash + 1) : dirPath;
-    const parent = ensureDir(parentPath);
-    const created: TreeFolderNode = { kind: 'directory', name, path: dirPath, children: [] };
-    parent.children.push(created);
-    dirs.set(dirPath, created);
-    return created;
-  };
-
-  for (const entry of entries) {
-    if (entry.kind === 'directory') {
-      ensureDir(entry.path);
-    } else {
-      const slash = entry.path.lastIndexOf('/');
-      const parentPath = slash > 0 ? entry.path.slice(0, slash) : '';
-      const name = slash > 0 ? entry.path.slice(slash + 1) : entry.path;
-      const parent = ensureDir(parentPath);
-      parent.children.push({ kind: 'file', name, path: entry.path });
-    }
-  }
-
-  const sortNodes = (nodes: TreeNode[]) => {
-    nodes.sort((left, right) => {
-      if (left.kind !== right.kind) {
-        return left.kind === 'directory' ? -1 : 1;
-      }
-      return left.name.localeCompare(right.name);
-    });
-    for (const node of nodes) {
-      if (node.kind === 'directory') {
-        sortNodes(node.children);
-      }
-    }
-  };
-
-  sortNodes(root.children);
-  return root.children;
 }
 
 function statusBadgeMeta(status: WorkspaceChangeStatus): {
@@ -244,15 +183,19 @@ function splitFilePath(filePath: string): { name: string; directory: string } {
   };
 }
 
-function resolveActiveSession(pathname: string, sessions: readonly Session[]): Session | undefined {
-  if (pathname.startsWith('/chat/')) {
-    const id = decodeURIComponent(pathname.slice('/chat/'.length));
-    const found = sessions.find((session) => session.id === id);
-    if (found) {
-      return found;
-    }
+function chatRouteSessionId(pathname: string): string | undefined {
+  if (!pathname.startsWith('/chat/')) {
+    return undefined;
   }
-  return sessions.find((session) => session.isDraft) ?? sessions.at(0);
+  const raw = pathname.slice('/chat/'.length);
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 function ViewerFallback() {
@@ -264,28 +207,91 @@ function ViewerFallback() {
   );
 }
 
-function DirectoryTree({
-  nodes,
+function DirectoryBranch({
+  workspaceId,
+  dir,
   depth,
+  active,
+  refreshToken,
+  filesClient,
   expanded,
   onToggleDir,
   onSelectFile,
   registerButton,
 }: {
-  nodes: readonly TreeNode[];
+  workspaceId: string;
+  dir: string;
   depth: number;
+  active: boolean;
+  refreshToken: string;
+  filesClient: WorkspaceFilesClient;
   expanded: ReadonlySet<string>;
   onToggleDir: (path: string) => void;
   onSelectFile: (path: string) => void;
   registerButton: (path: string, node: HTMLButtonElement | null) => void;
 }) {
+  const loadDir = useCallback(
+    (signal: AbortSignal) => filesClient.browseDirectory(workspaceId, dir, signal),
+    [filesClient, workspaceId, dir],
+  );
+  const { data, error, loading } = useAsyncResource(
+    active ? `${workspaceId}:dir:${dir}:${refreshToken}` : null,
+    active ? `${workspaceId}:dir:${dir}` : null,
+    loadDir,
+    'Could not list workspace files.',
+  );
+
+  const items = data?.items ?? [];
+
+  if (loading && items.length === 0) {
+    return depth === 0 ? (
+      <ViewerFallback />
+    ) : (
+      <div
+        style={{ paddingLeft: `${26 + depth * 14}px` }}
+        className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground"
+      >
+        <Spinner className="size-3" />
+        <span>Loading…</span>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <p
+        role="alert"
+        style={depth > 0 ? { paddingLeft: `${26 + depth * 14}px` } : undefined}
+        className="p-2 text-xs text-destructive"
+      >
+        {error}
+      </p>
+    );
+  }
+
+  if (items.length === 0) {
+    return (
+      <p
+        style={depth > 0 ? { paddingLeft: `${26 + depth * 14}px` } : undefined}
+        className="p-2 text-xs text-muted-foreground"
+      >
+        {depth === 0 ? 'No files found in this workspace.' : 'Empty folder.'}
+      </p>
+    );
+  }
+
   return (
     <>
-      {nodes.map((node) => {
-        if (node.kind === 'directory') {
-          const isOpen = expanded.has(node.path);
+      {items.map((entry: WorkspaceFileEntry) => {
+        const { name } = splitFilePath(entry.path);
+        if (entry.kind === 'directory') {
+          const isOpen = expanded.has(entry.path);
           return (
-            <Collapsible key={node.path} open={isOpen} onOpenChange={() => onToggleDir(node.path)}>
+            <Collapsible
+              key={entry.path}
+              open={isOpen}
+              onOpenChange={() => onToggleDir(entry.path)}
+            >
               <CollapsibleTrigger
                 render={<DisclosureButton style={{ paddingLeft: `${8 + depth * 14}px` }} />}
               >
@@ -293,36 +299,50 @@ function DirectoryTree({
                   className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${isOpen ? '' : '-rotate-90'}`}
                 />
                 <Folder className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate text-left text-xs">{node.name}</span>
+                <span className="min-w-0 flex-1 truncate text-left text-xs">{name}</span>
               </CollapsibleTrigger>
               <CollapsibleContent className="flex flex-col">
-                <DirectoryTree
-                  nodes={node.children}
-                  depth={depth + 1}
-                  expanded={expanded}
-                  onToggleDir={onToggleDir}
-                  onSelectFile={onSelectFile}
-                  registerButton={registerButton}
-                />
+                {isOpen && (
+                  <DirectoryBranch
+                    workspaceId={workspaceId}
+                    dir={entry.path}
+                    depth={depth + 1}
+                    active={active}
+                    refreshToken={refreshToken}
+                    filesClient={filesClient}
+                    expanded={expanded}
+                    onToggleDir={onToggleDir}
+                    onSelectFile={onSelectFile}
+                    registerButton={registerButton}
+                  />
+                )}
               </CollapsibleContent>
             </Collapsible>
           );
         }
         return (
           <Button
-            key={node.path}
-            ref={(button) => registerButton(node.path, button)}
+            key={entry.path}
+            ref={(button) => registerButton(entry.path, button)}
             variant="ghost"
             size="sm"
             style={{ paddingLeft: `${26 + depth * 14}px` }}
             className="h-7 touch-target justify-start gap-1.5 px-2 text-xs font-normal"
-            onClick={() => onSelectFile(node.path)}
+            onClick={() => onSelectFile(entry.path)}
           >
             <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 truncate">{node.name}</span>
+            <span className="min-w-0 truncate">{name}</span>
           </Button>
         );
       })}
+      {data?.truncated && (
+        <p
+          style={depth > 0 ? { paddingLeft: `${26 + depth * 14}px` } : undefined}
+          className="px-2 pt-2 text-[0.6875rem] text-muted-foreground"
+        >
+          Showing partial folder contents. Refine with search.
+        </p>
+      )}
     </>
   );
 }
@@ -656,9 +676,9 @@ function FilesTabView({
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  const loadList = useCallback(
+  const loadSearch = useCallback(
     (signal: AbortSignal) =>
-      filesClient.listFiles(workspaceId, debouncedQuery, MAX_LIST_FILES, signal),
+      filesClient.listFiles(workspaceId, debouncedQuery, MAX_SEARCH_FILES, signal),
     [filesClient, workspaceId, debouncedQuery],
   );
   const {
@@ -666,9 +686,9 @@ function FilesTabView({
     error: listError,
     loading,
   } = useAsyncResource(
-    active ? `${workspaceId}:${debouncedQuery}:${refreshToken}` : null,
-    active ? `${workspaceId}:${debouncedQuery}` : null,
-    loadList,
+    active && debouncedQuery ? `${workspaceId}:search:${debouncedQuery}:${refreshToken}` : null,
+    active && debouncedQuery ? `${workspaceId}:search:${debouncedQuery}` : null,
+    loadSearch,
     'Could not list workspace files.',
   );
 
@@ -696,10 +716,6 @@ function FilesTabView({
 
   const fileEntries = useMemo(() => listing?.items ?? [], [listing]);
   const truncated = listing?.truncated ?? false;
-  const treeNodes = useMemo(
-    () => (debouncedQuery ? [] : buildFileTree(fileEntries)),
-    [debouncedQuery, fileEntries],
-  );
 
   const handleToggleDir = useCallback((dirPath: string) => {
     setExpandedDirs((current) => {
@@ -785,52 +801,63 @@ function FilesTabView({
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
-        {loading && fileEntries.length === 0 ? (
-          <ViewerFallback />
-        ) : listError ? (
-          <p role="alert" className="p-2 text-xs text-destructive">
-            {listError}
-          </p>
-        ) : fileEntries.length === 0 ? (
-          <p className="p-2 text-xs text-muted-foreground">
-            {debouncedQuery ? 'No matching files.' : 'No files found in this workspace.'}
-          </p>
-        ) : debouncedQuery ? (
-          <nav aria-label="Matching files" className="flex flex-col gap-0.5">
-            {fileEntries
-              .filter((entry) => entry.kind === 'file')
-              .map((entry) => {
-                const { name, directory } = splitFilePath(entry.path);
-                return (
-                  <Button
-                    key={entry.path}
-                    ref={(node) => registerButton(entry.path, node)}
-                    variant="ghost"
-                    size="sm"
-                    className="h-auto touch-target min-h-8 w-full justify-start gap-2 px-2 py-1 text-left font-normal"
-                    onClick={() => {
-                      setSelection(null);
-                      setSelectedPath(entry.path);
-                    }}
-                  >
-                    <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-medium">{name}</span>
-                      {directory && (
-                        <span className="block truncate text-[0.6875rem] text-muted-foreground">
-                          {directory}
+        {debouncedQuery ? (
+          loading && fileEntries.length === 0 ? (
+            <ViewerFallback />
+          ) : listError ? (
+            <p role="alert" className="p-2 text-xs text-destructive">
+              {listError}
+            </p>
+          ) : fileEntries.length === 0 ? (
+            <p className="p-2 text-xs text-muted-foreground">No matching files.</p>
+          ) : (
+            <>
+              <nav aria-label="Matching files" className="flex flex-col gap-0.5">
+                {fileEntries
+                  .filter((entry) => entry.kind === 'file')
+                  .map((entry) => {
+                    const { name, directory } = splitFilePath(entry.path);
+                    return (
+                      <Button
+                        key={entry.path}
+                        ref={(node) => registerButton(entry.path, node)}
+                        variant="ghost"
+                        size="sm"
+                        className="h-auto touch-target min-h-8 w-full justify-start gap-2 px-2 py-1 text-left font-normal"
+                        onClick={() => {
+                          setSelection(null);
+                          setSelectedPath(entry.path);
+                        }}
+                      >
+                        <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium">{name}</span>
+                          {directory && (
+                            <span className="block truncate text-[0.6875rem] text-muted-foreground">
+                              {directory}
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                  </Button>
-                );
-              })}
-          </nav>
+                      </Button>
+                    );
+                  })}
+              </nav>
+              {truncated && (
+                <p className="px-2 pt-2 text-[0.6875rem] text-muted-foreground">
+                  Showing top search matches. Refine your query for more files.
+                </p>
+              )}
+            </>
+          )
         ) : (
           <nav aria-label="Workspace files" className="flex flex-col">
-            <DirectoryTree
-              nodes={treeNodes}
+            <DirectoryBranch
+              workspaceId={workspaceId}
+              dir=""
               depth={0}
+              active={active}
+              refreshToken={refreshToken}
+              filesClient={filesClient}
               expanded={expandedDirs}
               onToggleDir={handleToggleDir}
               onSelectFile={(path) => {
@@ -840,11 +867,6 @@ function FilesTabView({
               registerButton={registerButton}
             />
           </nav>
-        )}
-        {truncated && (
-          <p className="px-2 pt-2 text-[0.6875rem] text-muted-foreground">
-            Showing partial workspace file list. Refine with search.
-          </p>
         )}
       </div>
     </>
@@ -867,10 +889,20 @@ function ConnectedFilesPanelView({
   );
   const workspaceList = useSyncExternalStore(workspaces.subscribe, workspaces.getSnapshot);
 
-  const activeSession = resolveActiveSession(location.pathname, conversationSnapshot.sessions);
-  const workspaceId = activeSession?.workspaceId ?? workspaceList.at(0)?.id ?? null;
+  const routeId = chatRouteSessionId(location.pathname);
+  const activeSession = resolveActiveConversationSession(
+    conversationSnapshot.sessions,
+    routeId,
+    conversations.initialSessionId,
+  );
+  const workspaceId = activeSession ? activeSession.workspaceId : (workspaceList.at(0)?.id ?? null);
   const activeWorkspace = workspaceList.find((item) => item.id === workspaceId);
-  const canInsert = Boolean(activeSession && !activeSession.archivedAt);
+  const canInsert = Boolean(
+    activeSession &&
+    !activeSession.archivedAt &&
+    workspaceId &&
+    activeSession.workspaceId === workspaceId,
+  );
 
   const [tab, setTab] = useState<'changes' | 'files'>('changes');
   const [refreshSeq, setRefreshSeq] = useState(0);

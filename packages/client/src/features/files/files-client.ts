@@ -12,6 +12,11 @@ import {
 import type { HostRequest } from '../../transport/host-http.js';
 
 export interface WorkspaceFilesClient {
+  browseDirectory(
+    workspaceId: string,
+    dir: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceFileListing>;
   listFiles(
     workspaceId: string,
     query: string,
@@ -28,6 +33,16 @@ export function createWorkspaceFilesClient(request: HostRequest): WorkspaceFiles
     `${WORKSPACES_PATH}/${encodeURIComponent(workspaceId)}${suffix}`;
 
   return {
+    async browseDirectory(workspaceId, dir, signal) {
+      const params = new URLSearchParams({ dir });
+      const data = await request(
+        `${base(workspaceId, '/files')}?${params.toString()}`,
+        undefined,
+        'GET',
+        signal,
+      );
+      return workspaceFileListingSchema.parse(data);
+    },
     async listFiles(workspaceId, query, limit, signal) {
       const params = new URLSearchParams();
       if (query) {

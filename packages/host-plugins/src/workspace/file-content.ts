@@ -84,8 +84,49 @@ export async function resolveContainedWorkspacePath(
   if (resolvedRelative.startsWith('..') || path.isAbsolute(resolvedRelative)) {
     throw new WorkspaceFileError(403, 'Path escapes the workspace.');
   }
+  if (resolvedRelative && !normalizeWorkspaceRelativePath(resolvedRelative)) {
+    throw new WorkspaceFileError(403, 'Path is not allowed in the workspace.');
+  }
 
   return realTarget;
+}
+
+export async function resolveContainedWorkspaceDir(
+  root: string,
+  rawDir = '',
+): Promise<{ realRoot: string; absoluteDir: string; relativeDir: string }> {
+  let realRoot: string;
+  try {
+    realRoot = await realpath(root);
+  } catch (error) {
+    throw new WorkspaceFileError(404, 'Workspace root is unavailable.', error);
+  }
+
+  if (!rawDir) {
+    return { realRoot, absoluteDir: realRoot, relativeDir: '' };
+  }
+
+  const normalized = normalizeWorkspaceRelativePath(rawDir);
+  if (!normalized) {
+    throw new WorkspaceFileError(400, 'Invalid workspace directory path.');
+  }
+
+  const absoluteDir = await resolveContainedWorkspacePath(realRoot, normalized);
+  let info: Awaited<ReturnType<typeof stat>>;
+  try {
+    info = await stat(absoluteDir);
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new WorkspaceFileError(404, 'Directory not found.', error);
+    }
+    throw new WorkspaceFileError(500, 'Could not inspect the directory.', error);
+  }
+  if (!info.isDirectory()) {
+    throw new WorkspaceFileError(400, 'Path is not a directory.');
+  }
+
+  return { realRoot, absoluteDir, relativeDir: normalized };
 }
 
 export async function readWorkspaceFileContent(

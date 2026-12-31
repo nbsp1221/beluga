@@ -26,6 +26,9 @@ const EMPTY_TREE_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const GIT_ENV = {
   ...process.env,
   GIT_TERMINAL_PROMPT: '0',
+  GIT_OPTIONAL_LOCKS: '0',
+  LC_ALL: 'C',
+  LANGUAGE: 'C',
 };
 
 async function runGit(
@@ -36,7 +39,7 @@ async function runGit(
 ): Promise<string> {
   const { stdout } = await execFileAsync(
     'git',
-    ['-C', root, '-c', 'core.quotepath=false', ...args],
+    ['--literal-pathspecs', '-C', root, '-c', 'core.quotepath=false', ...args],
     {
       encoding: 'utf8',
       maxBuffer,
@@ -49,14 +52,40 @@ async function runGit(
   return stdout;
 }
 
-function isNotAGitRepoError(error: unknown): boolean {
+function isGitUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
   }
+  const code = 'code' in error ? error.code : undefined;
+  if (code === 'ENOENT') {
+    return true;
+  }
   const stderr = 'stderr' in error && typeof error.stderr === 'string' ? error.stderr : '';
   const message = error instanceof Error ? error.message : '';
-  const combined = `${stderr}\n${message}`;
-  return /not a git repository/i.test(combined);
+  return /not a git repository/i.test(`${stderr}\n${message}`);
+}
+
+async function resolveGitPrefix(root: string, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const raw = await runGit(root, ['rev-parse', '--show-prefix'], GIT_STATUS_MAX_BUFFER, signal);
+    return raw.replace(/\r?\n$/, '').replaceAll('\\', '/');
+  } catch (error) {
+    if (isGitUnavailableError(error)) {
+      return null;
+    }
+    throw new WorkspaceFileError(500, 'Could not inspect Git repository.', error);
+  }
+}
+
+function stripRepoPrefix(repoRelativePath: string, prefix: string): string | null {
+  const normalizedRaw = repoRelativePath.replaceAll('\\', '/');
+  if (!prefix) {
+    return normalizeWorkspaceRelativePath(normalizedRaw);
+  }
+  if (!normalizedRaw.startsWith(prefix)) {
+    return null;
+  }
+  return normalizeWorkspaceRelativePath(normalizedRaw.slice(prefix.length));
 }
 
 function sliceAfterSpaces(record: string, spaceCount: number): string | null {
@@ -76,6 +105,7 @@ interface ParsedStatusEntry {
   previousPath?: string;
   status: WorkspaceChangeStatus;
   staged: boolean;
+  replacedAfterDelete?: boolean;
 }
 
 interface ParsedStatus {
@@ -85,12 +115,38 @@ interface ParsedStatus {
   truncated: boolean;
 }
 
-function parsePorcelainV2(stdout: string): ParsedStatus {
+function pushOrMergeEntry(
+  entries: ParsedStatusEntry[],
+  byPath: Map<string, ParsedStatusEntry>,
+  incoming: ParsedStatusEntry,
+): boolean {
+  const existing = byPath.get(incoming.path);
+  if (existing) {
+    const isDeleteAndUntracked =
+      (existing.status === 'deleted' && incoming.status === 'untracked') ||
+      (existing.status === 'untracked' && incoming.status === 'deleted');
+    if (isDeleteAndUntracked) {
+      existing.status = 'modified';
+      existing.staged = true;
+      existing.replacedAfterDelete = true;
+    }
+    return false;
+  }
+  if (entries.length >= MAX_CHANGED_FILES) {
+    return true;
+  }
+  byPath.set(incoming.path, incoming);
+  entries.push(incoming);
+  return false;
+}
+
+function parsePorcelainV2(stdout: string, prefix: string): ParsedStatus {
   const tokens = stdout.split('\0');
   let branch: string | undefined;
   let branchOid: string | undefined;
   let hasHead = true;
   const entries: ParsedStatusEntry[] = [];
+  const byPath = new Map<string, ParsedStatusEntry>();
   let truncated = false;
 
   for (let index = 0; index < tokens.length; index += 1) {
@@ -116,69 +172,56 @@ function parsePorcelainV2(stdout: string): ParsedStatus {
       continue;
     }
 
-    if (entries.length >= MAX_CHANGED_FILES) {
-      truncated = true;
-      break;
-    }
-
+    let nextEntry: ParsedStatusEntry | null = null;
     if (token.startsWith('? ')) {
-      const rawPath = token.slice(2);
-      const normalized = normalizeWorkspaceRelativePath(rawPath);
+      const normalized = stripRepoPrefix(token.slice(2), prefix);
       if (normalized) {
-        entries.push({ path: normalized, status: 'untracked', staged: false });
+        nextEntry = { path: normalized, status: 'untracked', staged: false };
       }
-      continue;
-    }
-
-    if (token.startsWith('1 ')) {
+    } else if (token.startsWith('1 ')) {
       const xy = token.slice(2, 4);
       const x = xy.charAt(0) || '.';
       const y = xy.charAt(1) || '.';
       const rawPath = sliceAfterSpaces(token, 8);
-      const normalized = rawPath ? normalizeWorkspaceRelativePath(rawPath) : null;
-      if (!normalized) {
-        continue;
+      const normalized = rawPath ? stripRepoPrefix(rawPath, prefix) : null;
+      if (normalized) {
+        let status: WorkspaceChangeStatus = 'modified';
+        if (x === 'A' && y === 'D') {
+          status = 'deleted';
+        } else if (x === 'A') {
+          status = 'added';
+        } else if (x === 'D' || y === 'D') {
+          status = 'deleted';
+        }
+        nextEntry = { path: normalized, status, staged: x !== '.' };
       }
-      let status: WorkspaceChangeStatus = 'modified';
-      if (x === 'A' && y === 'D') {
-        status = 'deleted';
-      } else if (x === 'A') {
-        status = 'added';
-      } else if (x === 'D' || y === 'D') {
-        status = 'deleted';
-      }
-      entries.push({ path: normalized, status, staged: x !== '.' });
-      continue;
-    }
-
-    if (token.startsWith('2 ')) {
+    } else if (token.startsWith('2 ')) {
       const xy = token.slice(2, 4);
       const x = xy.charAt(0) || '.';
       const rawPath = sliceAfterSpaces(token, 9);
       const rawPreviousPath = tokens[index + 1];
       index += 1;
-      const normalized = rawPath ? normalizeWorkspaceRelativePath(rawPath) : null;
-      const normalizedPrevious = rawPreviousPath
-        ? normalizeWorkspaceRelativePath(rawPreviousPath)
-        : null;
-      if (!normalized) {
-        continue;
+      const normalized = rawPath ? stripRepoPrefix(rawPath, prefix) : null;
+      const normalizedPrevious = rawPreviousPath ? stripRepoPrefix(rawPreviousPath, prefix) : null;
+      if (normalized) {
+        nextEntry = {
+          path: normalized,
+          previousPath: normalizedPrevious ?? undefined,
+          status: 'renamed',
+          staged: x !== '.',
+        };
       }
-      entries.push({
-        path: normalized,
-        previousPath: normalizedPrevious ?? undefined,
-        status: 'renamed',
-        staged: x !== '.',
-      });
-      continue;
+    } else if (token.startsWith('u ')) {
+      const rawPath = sliceAfterSpaces(token, 10);
+      const normalized = rawPath ? stripRepoPrefix(rawPath, prefix) : null;
+      if (normalized) {
+        nextEntry = { path: normalized, status: 'modified', staged: false };
+      }
     }
 
-    if (token.startsWith('u ')) {
-      const rawPath = sliceAfterSpaces(token, 10);
-      const normalized = rawPath ? normalizeWorkspaceRelativePath(rawPath) : null;
-      if (normalized) {
-        entries.push({ path: normalized, status: 'modified', staged: false });
-      }
+    if (nextEntry && pushOrMergeEntry(entries, byPath, nextEntry)) {
+      truncated = true;
+      break;
     }
   }
 
@@ -290,28 +333,14 @@ async function runDiffAgainstBase(
   maxBuffer: number,
   signal?: AbortSignal,
 ): Promise<string> {
+  const baseFlags = ['diff', '--no-color', '--no-ext-diff', '--relative', '-M', ...flagArgs];
   if (hasHead) {
-    return runGit(
-      root,
-      ['diff', '--no-ext-diff', ...flagArgs, 'HEAD', ...pathArgs],
-      maxBuffer,
-      signal,
-    );
+    return runGit(root, [...baseFlags, 'HEAD', ...pathArgs], maxBuffer, signal);
   }
   try {
-    return await runGit(
-      root,
-      ['diff', '--no-ext-diff', ...flagArgs, EMPTY_TREE_SHA1, ...pathArgs],
-      maxBuffer,
-      signal,
-    );
+    return await runGit(root, [...baseFlags, EMPTY_TREE_SHA1, ...pathArgs], maxBuffer, signal);
   } catch {
-    return runGit(
-      root,
-      ['diff', '--no-ext-diff', ...flagArgs, '--cached', ...pathArgs],
-      maxBuffer,
-      signal,
-    );
+    return runGit(root, [...baseFlags, '--cached', ...pathArgs], maxBuffer, signal);
   }
 }
 
@@ -319,21 +348,26 @@ export async function getWorkspaceChanges(
   root: string,
   signal?: AbortSignal,
 ): Promise<WorkspaceChanges> {
+  const prefix = await resolveGitPrefix(root, signal);
+  if (prefix === null) {
+    return { isGitRepo: false, files: [], truncated: false };
+  }
+
   let statusStdout: string;
   try {
     statusStdout = await runGit(
       root,
-      ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
+      ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--', '.'],
       GIT_STATUS_MAX_BUFFER,
       signal,
     );
   } catch (error) {
-    if (isNotAGitRepoError(error)) {
+    if (isGitUnavailableError(error)) {
       return { isGitRepo: false, files: [], truncated: false };
     }
     throw new WorkspaceFileError(500, 'Could not inspect Git changes.', error);
   }
-  const parsed = parsePorcelainV2(statusStdout);
+  const parsed = parsePorcelainV2(statusStdout, prefix);
 
   let numstat = new Map<string, NumstatEntry>();
   if (parsed.entries.some((entry) => entry.status !== 'untracked')) {
@@ -342,7 +376,7 @@ export async function getWorkspaceChanges(
         root,
         parsed.hasHead,
         ['--numstat', '-z'],
-        [],
+        ['--', '.'],
         GIT_STATUS_MAX_BUFFER,
         signal,
       );
@@ -355,29 +389,52 @@ export async function getWorkspaceChanges(
   let untrackedMeasured = 0;
   const files: WorkspaceChangeEntry[] = [];
   for (const entry of parsed.entries) {
-    if (entry.status === 'untracked') {
+    if (entry.status === 'untracked' || entry.replacedAfterDelete) {
+      const stat = entry.replacedAfterDelete ? numstat.get(entry.path) : undefined;
       if (untrackedMeasured < MAX_UNTRACKED_LINE_COUNTS) {
         untrackedMeasured += 1;
         try {
           const readResult = await readWorkspaceFileContent(root, entry.path, signal);
           files.push({
-            ...entry,
+            path: entry.path,
+            previousPath: entry.previousPath,
+            status: entry.status,
+            staged: entry.staged,
             additions: readResult.content !== null ? countTextLines(readResult.content) : null,
-            deletions: 0,
-            binary: readResult.binary,
+            deletions: stat?.deletions ?? 0,
+            binary: readResult.binary || Boolean(stat?.binary),
           });
         } catch {
-          files.push({ ...entry, additions: null, deletions: 0, binary: false });
+          files.push({
+            path: entry.path,
+            previousPath: entry.previousPath,
+            status: entry.status,
+            staged: entry.staged,
+            additions: null,
+            deletions: stat?.deletions ?? 0,
+            binary: Boolean(stat?.binary),
+          });
         }
       } else {
-        files.push({ ...entry, additions: null, deletions: 0, binary: false });
+        files.push({
+          path: entry.path,
+          previousPath: entry.previousPath,
+          status: entry.status,
+          staged: entry.staged,
+          additions: null,
+          deletions: stat?.deletions ?? 0,
+          binary: Boolean(stat?.binary),
+        });
       }
       continue;
     }
 
     const stat = numstat.get(entry.path);
     files.push({
-      ...entry,
+      path: entry.path,
+      previousPath: entry.previousPath,
+      status: entry.status,
+      staged: entry.staged,
       additions: stat?.additions ?? null,
       deletions: stat?.deletions ?? null,
       binary: stat?.binary ?? false,
@@ -404,27 +461,31 @@ export async function getWorkspaceFileDiff(
     throw new WorkspaceFileError(400, 'Invalid workspace file path.');
   }
 
+  const prefix = await resolveGitPrefix(root, signal);
+  if (prefix === null) {
+    throw new WorkspaceFileError(400, 'Workspace is not a Git repository.');
+  }
+
   let statusStdout: string;
   try {
     statusStdout = await runGit(
       root,
-      ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--', normalized],
+      ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--', '.'],
       GIT_STATUS_MAX_BUFFER,
       signal,
     );
   } catch (error) {
-    if (isNotAGitRepoError(error)) {
+    if (isGitUnavailableError(error)) {
       throw new WorkspaceFileError(400, 'Workspace is not a Git repository.', error);
     }
     throw new WorkspaceFileError(500, 'Could not inspect file status.', error);
   }
-  const parsed = parsePorcelainV2(statusStdout);
-  const matched = parsed.entries.find((entry) => entry.path === normalized) ??
-    parsed.entries.at(0) ?? {
-      path: normalized,
-      status: 'modified' as const,
-      staged: false,
-    };
+  const parsed = parsePorcelainV2(statusStdout, prefix);
+  const matched = parsed.entries.find((entry) => entry.path === normalized) ?? {
+    path: normalized,
+    status: 'modified' as const,
+    staged: false,
+  };
 
   if (matched.status === 'untracked') {
     const file = await readWorkspaceFileContent(root, normalized, signal);
@@ -498,6 +559,22 @@ export async function getWorkspaceFileDiff(
       };
     }
     throw new WorkspaceFileError(500, 'Could not generate file diff.', error);
+  }
+
+  if (matched.replacedAfterDelete) {
+    const replacement = await readWorkspaceFileContent(root, normalized, signal);
+    if (replacement.binary || replacement.truncated || replacement.content === null) {
+      return {
+        path: normalized,
+        status: matched.status,
+        patch: null,
+        binary: replacement.binary,
+        truncated: replacement.truncated,
+        byteLength: replacement.byteLength,
+      };
+    }
+    const replacementPatch = buildUntrackedUnifiedPatch(normalized, replacement.content);
+    diffStdout = diffStdout ? `${diffStdout.trimEnd()}\n${replacementPatch}` : replacementPatch;
   }
 
   const byteLength = Buffer.byteLength(diffStdout, 'utf8');

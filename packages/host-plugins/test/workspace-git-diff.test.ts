@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,6 +11,7 @@ import {
   WORKSPACE_FILE_MAX_BYTES,
   readWorkspaceFileContent,
 } from '../src/workspace/file-content.js';
+import { browseWorkspaceDirectory, createWorkspaceFileSearch } from '../src/workspace/files.js';
 import { getWorkspaceChanges, getWorkspaceFileDiff } from '../src/workspace/git-diff.js';
 import { createWorkspaceHost } from '../src/workspace/host.js';
 
@@ -283,4 +284,128 @@ test('enforces path normalization, symlink containment, binary detection, size c
     new Request(`http://localhost/api/workspaces/${workspace.id}/file?path=../secret.txt`),
   );
   expect(badFileRes.status).toBe(400);
+
+  // Symlink resolving into .git metadata inside the workspace must be rejected with 403
+  await mkdir(join(workspaceDir, '.git'), { recursive: true });
+  await writeFile(join(workspaceDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+  let gitLinkCreated: boolean;
+  try {
+    await symlink(join(workspaceDir, '.git', 'HEAD'), join(workspaceDir, 'sneaky-head.txt'));
+    gitLinkCreated = true;
+  } catch {
+    gitLinkCreated = false;
+  }
+  const gitLinkStatus = gitLinkCreated
+    ? await readWorkspaceFileContent(workspaceDir, 'sneaky-head.txt').then(
+        () => 200,
+        (error: unknown) =>
+          error && typeof error === 'object' && 'status' in error ? error.status : 0,
+      )
+    : 403;
+  expect(gitLinkStatus).toBe(403);
+
+  // Directory lazy browse returns all 71 entries without silent 50-entry truncation
+  const bigDir = join(workspaceDir, 'many');
+  await mkdir(bigDir, { recursive: true });
+  await Promise.all(
+    Array.from({ length: 71 }, (_, idx) =>
+      writeFile(join(bigDir, `file-${String(idx).padStart(2, '0')}.txt`), `n=${idx}\n`, 'utf8'),
+    ),
+  );
+  const browsed = await browseWorkspaceDirectory(workspaceDir, 'many');
+  expect(browsed.truncated).toBe(false);
+  expect(browsed.items).toHaveLength(71);
+
+  const browseHttpRes = await http.fetch(
+    new Request(`http://localhost/api/workspaces/${workspace.id}/files?dir=many`),
+  );
+  expect(browseHttpRes.status).toBe(200);
+  expect(await browseHttpRes.json()).toMatchObject({ truncated: false });
+
+  const search = createWorkspaceFileSearch();
+  const capped = await search.search(workspaceDir, '', 50);
+  expect(capped.items).toHaveLength(50);
+  expect(capped.truncated).toBe(true);
+});
+
+test('scopes nested workspaces, preserves rename diffs, treats pathspecs literally, strips ANSI, merges D+?, and avoids index lock writes', async ({
+  onTestFinished,
+}) => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'beluga-git-nested-'));
+  onTestFinished(async () => {
+    await rm(repoDir, { recursive: true, force: true });
+  });
+
+  await git(repoDir, ['init', '-b', 'main']);
+  await git(repoDir, ['config', 'color.ui', 'always']);
+  const uiDir = join(repoDir, 'ui');
+  const apiDir = join(repoDir, 'api');
+  await mkdir(join(uiDir, 'pages', '[id]'), { recursive: true });
+  await mkdir(join(uiDir, 'pages', 'i'), { recursive: true });
+  await mkdir(apiDir, { recursive: true });
+
+  await writeFile(join(apiDir, 'server.ts'), 'export const api = 1;\n', 'utf8');
+  await writeFile(join(uiDir, 'button.ts'), 'export const label = "old";\n', 'utf8');
+  await writeFile(join(uiDir, 'rename-src.ts'), 'line 1\nline 2\nline 3\nline 4\nline 5\n', 'utf8');
+  await writeFile(join(uiDir, 'pages', '[id]', 'page.ts'), 'export const dyn = 1;\n', 'utf8');
+  await writeFile(join(uiDir, 'pages', 'i', 'page.ts'), 'export const lit = 1;\n', 'utf8');
+  await writeFile(join(uiDir, 'readded.txt'), 'original line\n', 'utf8');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'Initial']);
+
+  // Sibling change outside registered ui workspace
+  await writeFile(join(apiDir, 'server.ts'), 'export const api = 2;\n', 'utf8');
+  // Normal edit inside ui
+  await writeFile(join(uiDir, 'button.ts'), 'export const label = "new";\n', 'utf8');
+  // Staged rename + 1-line edit inside ui
+  await git(repoDir, ['mv', 'ui/rename-src.ts', 'ui/rename-dst.ts']);
+  await writeFile(
+    join(uiDir, 'rename-dst.ts'),
+    'line 1\nline 2 edited\nline 3\nline 4\nline 5\n',
+    'utf8',
+  );
+  // Bracketed path + matching single-char sibling
+  await writeFile(join(uiDir, 'pages', '[id]', 'page.ts'), 'export const dyn = 2;\n', 'utf8');
+  await writeFile(join(uiDir, 'pages', 'i', 'page.ts'), 'export const lit = 2;\n', 'utf8');
+  // Staged deletion + untracked replacement at the same path
+  await git(repoDir, ['rm', 'ui/readded.txt']);
+  await writeFile(join(uiDir, 'readded.txt'), 'replacement line\n', 'utf8');
+
+  const indexPath = join(repoDir, '.git', 'index');
+  const beforeMtime = (await stat(indexPath)).mtimeMs;
+
+  const changes = await getWorkspaceChanges(uiDir);
+  const afterMtime = (await stat(indexPath)).mtimeMs;
+  expect(afterMtime).toBe(beforeMtime);
+
+  // Sibling api/server.ts must not appear, paths must be ui-relative, no duplicate readded.txt
+  const paths = changes.files.map((file) => file.path);
+  expect(paths).not.toContain('api/server.ts');
+  expect(paths).toContain('button.ts');
+  expect(paths).toContain('rename-dst.ts');
+  expect(paths.filter((item) => item === 'readded.txt')).toHaveLength(1);
+
+  // Nested file diff works and contains no ANSI escape sequences despite color.ui=always
+  const buttonDiff = await getWorkspaceFileDiff(uiDir, 'button.ts');
+  expect(buttonDiff.patch).toContain('-export const label = "old";');
+  expect(buttonDiff.patch).toContain('+export const label = "new";');
+  expect(buttonDiff.patch).not.toContain('\u001b[');
+
+  // Rename diff preserves original path and edits instead of full addition
+  const renameDiff = await getWorkspaceFileDiff(uiDir, 'rename-dst.ts');
+  expect(renameDiff.status).toBe('renamed');
+  expect(renameDiff.previousPath).toBe('rename-src.ts');
+  expect(renameDiff.patch).toContain('rename from rename-src.ts');
+  expect(renameDiff.patch).toContain('+line 2 edited');
+
+  // Bracketed pathspec matches only pages/[id]/page.ts and not pages/i/page.ts
+  const bracketDiff = await getWorkspaceFileDiff(uiDir, 'pages/[id]/page.ts');
+  expect(bracketDiff.patch).toContain('pages/[id]/page.ts');
+  expect(bracketDiff.patch).not.toContain('pages/i/page.ts');
+
+  // Staged deletion + untracked replacement exposes both deletion and new content
+  const readdedDiff = await getWorkspaceFileDiff(uiDir, 'readded.txt');
+  expect(readdedDiff.status).toBe('modified');
+  expect(readdedDiff.patch).toContain('-original line');
+  expect(readdedDiff.patch).toContain('+replacement line');
 });
